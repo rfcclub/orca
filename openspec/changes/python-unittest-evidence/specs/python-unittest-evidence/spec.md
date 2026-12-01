@@ -19,12 +19,16 @@ The executable verifier MUST run selected Python unittest TestCase methods direc
 - **THEN** outcome = red
 
 #### Scenario: Uncertain result
-- **WHEN** the selected test is skipped, absent, ambiguous, assertion-free, invalid or raises an unexpected error
+- **WHEN** the selected test is skipped, absent, ambiguous, assertion-free, invalid, raises an unexpected error, or a unittest class or module fixture errors or skips
 - **THEN** outcome = inconclusive
+
+Fixture errors and skips MUST retain their diagnostic reason and any completed test results. At timeout, the verifier MUST send SIGKILL to the direct Python child, including when it ignores SIGTERM; a timeout remains inconclusive. This does not assert termination of subprocess descendants or a deadline for closing their inherited pipes.
 
 ### Requirement: Evidence binding
 
 Python evidence MUST be bound to the interpreter, source, selected test bytes and structured report.
+
+The local interpreter and test code are trusted. Tests run inside the reporting process and can tamper with its instrumentation or report; the receipt does not prove test honesty. The embedded runner script is not separately hashed in the receipt. Acceptance reruns the currently installed runner; it does not prove which script produced an earlier receipt.
 
 #### Scenario: Changed or malformed evidence
 - **WHEN** inputs change during execution or a receipt does not match its report

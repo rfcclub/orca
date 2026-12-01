@@ -73,6 +73,15 @@ hashed by this adapter. A receipt is not proof that external or ignored
 fixtures are unchanged. Keep required fixtures within independently verified
 inputs before treating a result as acceptance evidence.
 
+Python test code is trusted. It runs in the same process as the reporting
+instrumentation and can alter that instrumentation or its report. The receipt
+records the result Orca observed; it does not prove that the test or report is
+honest. The embedded runner script is not separately hashed in the receipt.
+Acceptance reruns the currently installed runner, but cannot establish which
+script produced an earlier receipt. At timeout Orca sends SIGKILL to the direct
+Python child, even if it ignores SIGTERM. This does not promise to terminate
+subprocess descendants or bound when they close inherited pipes.
+
 ## Assertion mapping
 
 The current spec defines the required SHALL/MUST scenario IDs. The conventional

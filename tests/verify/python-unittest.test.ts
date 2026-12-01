@@ -132,6 +132,38 @@ describe('Python unittest executable evidence', () => {
     expect(validateExecutionReceipt(root, receipt)).toBe(false);
   }, 30000);
 
+  it.each([
+    ['class setup error', 'class BadTest(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        raise RuntimeError("class setup failed")\n    def test_bad(self):\n        self.assertTrue(True)\n', 'fixture error: RuntimeError: class setup failed'],
+    ['class setup skip', 'class BadTest(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        raise unittest.SkipTest("class setup skipped")\n    def test_bad(self):\n        self.assertTrue(True)\n', 'fixture skipped: class setup skipped'],
+    ['class teardown error', 'class BadTest(unittest.TestCase):\n    @classmethod\n    def tearDownClass(cls):\n        raise RuntimeError("class teardown failed")\n    def test_bad(self):\n        self.assertTrue(True)\n', 'fixture error: RuntimeError: class teardown failed'],
+    ['module teardown error', 'def tearDownModule():\n    raise RuntimeError("module teardown failed")\n', 'fixture error: RuntimeError: module teardown failed'],
+  ])('[python-runner-uncertain-result] preserves fixture errors and other results: %s', (_name, prefix, diagnostic) => {
+    const root = project(prefix + testCase('        self.assertTrue(True)'));
+    const receipt = executeTests(root, selection);
+    expect(receipt.outcome).toBe('inconclusive');
+    expect(receipt.report, `${receipt.reasons.join('; ')}\n${receipt.command.stderr}`).not.toBe('');
+    const report = JSON.parse(receipt.report);
+    expect(report.errors).toContain(diagnostic);
+    expect(report.cases).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'ValueTest.test_value', status: 'passed' })]));
+    expect(receipt.reasons.join('\n')).toContain(diagnostic);
+    expect(validateExecutionReceipt(root, receipt)).toBe(false);
+  }, 30000);
+
+  it.each([
+    ['module setup error', 'raise RuntimeError("module setup failed")', 'fixture error: RuntimeError: module setup failed'],
+    ['module setup skip', 'raise unittest.SkipTest("module setup skipped")', 'fixture skipped: module setup skipped'],
+  ])('[python-runner-uncertain-result] reports fixture setup without executed cases: %s', (_name, statement, diagnostic) => {
+    const root = project(`def setUpModule():\n    ${statement}\n${testCase('        self.assertTrue(True)')}`);
+    const receipt = executeTests(root, selection);
+    expect(receipt.outcome).toBe('inconclusive');
+    expect(receipt.report, `${receipt.reasons.join('; ')}\n${receipt.command.stderr}`).not.toBe('');
+    const report = JSON.parse(receipt.report);
+    expect(report.errors).toContain(diagnostic);
+    expect(report.cases).toEqual([]);
+    expect(receipt.reasons.join('\n')).toContain(diagnostic);
+    expect(validateExecutionReceipt(root, receipt)).toBe(false);
+  }, 30000);
+
   it('[evidence-binding-changed-or-malformed-evidence] rejects a modified structured report and assertion list', () => {
     const root = project(testCase('        self.assertTrue(True)'));
     const receipt = executeTests(root, selection);

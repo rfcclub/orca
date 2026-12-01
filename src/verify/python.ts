@@ -148,12 +148,20 @@ class Result(unittest.TestResult):
 
     def addError(self, test, err):
         super().addError(test, err)
-        self.events[id(test)].append(('unverified', ''))
+        events = self.events.get(id(test))
+        if events is None:
+            errors.append('fixture error: ' + type(err[1]).__name__ + ': ' + str(err[1]))
+        else:
+            events.append(('unverified', ''))
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
         parent = getattr(test, 'test_case', test)
-        self.events[id(parent)].append(('skipped', ''))
+        events = self.events.get(id(parent))
+        if events is None:
+            errors.append('fixture skipped: ' + str(reason))
+        else:
+            events.append(('skipped', ''))
 
     def addExpectedFailure(self, test, err):
         super().addExpectedFailure(test, err)
@@ -220,7 +228,7 @@ export function pythonEvidence(root: string, selection: TestSelection[], report:
     const data = reportSchema.parse(JSON.parse(report));
     if (data.success !== (data.errors.length === 0 && data.cases.every(c => !c.failed)) ||
         exitCode !== (data.success ? 0 : 1)) reasons.push('Python result and exit status are inconsistent');
-    if (data.errors.length) reasons.push('Python could not load all selected test files');
+    if (data.errors.length) reasons.push(`Python collection or fixture error: ${data.errors.join('; ')}`);
     for (const c of data.cases) {
       if ((c.status === 'passed' && (c.failed || c.calls === 0 || c.failures.length > 0)) ||
           (c.status === 'failed' && (!c.failed || c.calls === 0 || c.failures.length === 0)) ||
@@ -267,7 +275,7 @@ export function executePythonTests(root: string, selection: TestSelection[]): Ex
   const args = ['-I', '-B', script, base, output, JSON.stringify(files)];
   const started_at = new Date().toISOString();
   try {
-    const run = spawnSync(runner.entry, args, { cwd: root, encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 });
+    const run = spawnSync(runner.entry, args, { cwd: root, encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
     const report = existsSync(output) ? readFileSync(output, 'utf8') : '';
     const evidence = pythonEvidence(root, selection, report, run.status);
     const reasons = [...evidence.reasons];

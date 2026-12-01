@@ -16,6 +16,10 @@ Extend the tests for fresh acceptance, explicit rejection of unsupported propert
 
 Add real CLI fixtures for orca verify and orca record-red using a Python project with a mapped unittest method. Capture RED first, then implement any necessary bounded integration. Document python-unittest, method selection and limitations in docs/executable-evidence.md.
 
+## Task 5: Review regressions and evidence boundaries
+
+Before changing production code, run real-child RED tests for a SIGTERM-ignoring timeout and for class/module fixture errors or skips, including a completed neighboring case. Preserve the RED output. Send SIGKILL to the timed-out direct child and report fixture diagnostics without discarding completed cases; confirm each regression turns GREEN and remains inconclusive. Document that Python test code is trusted and that the embedded runner script is not independently hashed. Record that the timeout does not guarantee descendant cleanup or closure of their inherited pipes.
+
 ## Success criteria traceability
 
 - SC-1: Task 1 proves GREEN through execution; Task 3 checks fresh acceptance against the interpreter and input bindings.
