@@ -13,6 +13,7 @@ import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, vali
   type ExecutionReceipt, type TestSelection } from './execution.js';
 import { replayTests } from './replay.js';
 import { bunRunnerIdentity } from './bun.js';
+import { readApprovedSpecSource, type SpecSourceBinding } from './spec-source.js';
 
 const mappingSchema = z.object({
   scenario: z.string().min(1), test: z.string().min(1).optional(),
@@ -22,9 +23,13 @@ const mappingSchema = z.object({
 
 /** Derive requirements from current files rather than a cached assertion list. */
 export function readTestContract(root: string, changeDir: string, name: string) {
-  const specFiles = findChangeSpecFiles(changeDir, name);
-  if (!specFiles.length) throw new Error('No spec.md found');
-  const mandatory: string[] = [];
+  const intent = join(changeDir, 'intent.md');
+  const intentBytes = existsSync(intent) ? readFileSync(intent) : null;
+  const selected = readApprovedSpecSource(changeDir, intentBytes?.toString('utf8') ?? '');
+  const specFiles = selected ? [] : findChangeSpecFiles(changeDir, name);
+  if (!selected && !specFiles.length) throw new Error('No spec.md found');
+  const mandatory: string[] = [...(selected?.ids ?? [])];
+  const specSource = selected ? { source: selected.source, sha256: selected.sha256 } : undefined;
   const defaults: Record<string, string> = {};
   const properties = new Map<string, Property>();
   const inputs: Record<string, string | null> = {};
@@ -61,6 +66,8 @@ export function readTestContract(root: string, changeDir: string, name: string) 
       const entry = mappingSchema.parse(raw);
       if (!mandatory.includes(entry.scenario)) continue;
       if (mappings.has(entry.scenario)) throw new Error(`Duplicate mapping: ${entry.scenario}`);
+      if (specSource && !entry.test) throw new Error(`Lightweight criterion needs an explicit test mapping: ${entry.scenario}`);
+      if (specSource && (entry.generators || entry.corpus)) throw new Error('Property mappings require the full workflow');
       const selected: TestSelection = { id: entry.scenario, test: entry.test ?? defaults[entry.scenario],
         ...(entry.assertion ? { assertion: entry.assertion } : {}) };
       const property = properties.get(entry.scenario);
@@ -77,10 +84,12 @@ export function readTestContract(root: string, changeDir: string, name: string) 
       if (entry.status === 'passing') bookkeepingPassing.push(entry.scenario);
     }
   }
-  const intent = join(changeDir, 'intent.md');
-  inputs[relative(root, intent)] = existsSync(intent) ? hashBytes(readFileSync(intent)) : null;
+  inputs[relative(root, intent)] = intentBytes ? hashBytes(intentBytes) : null;
+  if (selected) for (const id of mandatory) if (!mappings.has(id)) {
+    throw new Error(`Lightweight criterion needs an explicit test mapping: ${id}`);
+  }
   for (const id of properties.keys()) if (!mappings.has(id)) throw new Error(`Property needs generator source mappings: ${id}`);
-  return { mandatory, inputs, bookkeepingPassing,
+  return { mandatory, inputs, bookkeepingPassing, specSource,
     selection: mandatory.map(id => mappings.get(id) ?? { id, test: defaults[id] }) };
 }
 
@@ -89,6 +98,7 @@ const receiptSchema = z.object({
   passed: z.literal(true), execution_verified: z.literal(true),
   inputs: z.record(z.string(), z.string().nullable()),
   execution: z.unknown(),
+  spec_source: z.object({ source: z.string(), sha256: z.string() }).optional(),
   replay: z.object({
     passed: z.literal(true), base_revision: z.string().regex(/^[a-f0-9]{40,64}$/),
     setup: z.object({ harness: z.record(z.string(), z.string()) }),
@@ -96,11 +106,20 @@ const receiptSchema = z.object({
 });
 
 /** Cached flags are insufficient: validate freshness and execute the current contract again. */
-export function checkChangeEvidence(root: string, changeDir: string, name: string, opts: { execute?: boolean } = {}): { valid: boolean; reasons: string[] } {
+export function checkChangeEvidence(root: string, changeDir: string, name: string, opts: { execute?: boolean; specSource?: SpecSourceBinding } = {}): { valid: boolean; reasons: string[] } {
   try {
     const receipt = receiptSchema.parse(JSON.parse(readFileSync(join(changeDir, '.orca-verify.json'), 'utf8')));
     const current = readTestContract(root, changeDir, name);
+    if (opts.specSource && (current.specSource?.source !== opts.specSource.source ||
+        current.specSource.sha256 !== opts.specSource.sha256)) {
+      throw new Error('The approved spec binding changed before verification');
+    }
     const execution = receipt.execution as ExecutionReceipt;
+    if (current.specSource && (!receipt.replay ||
+        JSON.stringify(current.specSource) !== JSON.stringify(receipt.spec_source))) {
+      throw new Error('Lightweight spec source verification receipt is stale or lacks RED/GREEN replay');
+    }
+    if (receipt.spec_source && !current.specSource) throw new Error('Approved spec source was removed');
     if (receipt.change !== name || !validateExecutionReceipt(root, execution) || execution.outcome !== 'green' ||
         JSON.stringify(current.inputs) !== JSON.stringify(receipt.inputs) ||
         JSON.stringify(current.selection) !== JSON.stringify(execution.selection) ||
@@ -132,7 +151,9 @@ export function checkChangeEvidence(root: string, changeDir: string, name: strin
       const rerun = executeTests(root, current.selection);
       if (rerun.outcome !== 'green') throw new Error(`Execution did not establish GREEN: ${rerun.reasons.join('; ')}`);
     }
-    if (JSON.stringify(readTestContract(root, changeDir, name).inputs) !== JSON.stringify(current.inputs)) {
+    const after = readTestContract(root, changeDir, name);
+    if (JSON.stringify(after.inputs) !== JSON.stringify(current.inputs) ||
+        JSON.stringify(after.specSource) !== JSON.stringify(current.specSource)) {
       throw new Error('Verification input changed during acceptance execution');
     }
     return { valid: true, reasons: [] };

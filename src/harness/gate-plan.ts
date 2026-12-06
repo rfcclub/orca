@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
 import { normalizeGateVerdict, type GateVerdict } from './types.js'
+import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-source.js'
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
 
 export class GatePlanError extends Error {}
@@ -88,9 +89,15 @@ export async function runGatePlan(opts: {
   llmProvider?: string
   sealReviewFn?: (input: unknown) => Promise<unknown>
   wireLlm?: (provider: string | undefined) => Promise<void>
-}): Promise<GatePlanResult> {
+}): Promise<GatePlanResult | { verdict: 'NOT_APPLICABLE'; spec_source: SpecSourceBinding; criteria_count: number }> {
   const intentPath = join(opts.changeDir, 'intent.md')
   const intentText = existsSync(intentPath) ? readFileSync(intentPath, 'utf-8') : ''
+  const lightweight = readApprovedSpecSource(opts.changeDir, intentText)
+  if (lightweight) return {
+    verdict: 'NOT_APPLICABLE',
+    spec_source: { source: lightweight.source, sha256: lightweight.sha256 },
+    criteria_count: lightweight.ids.length,
+  }
   const approved = hasApprovalRecord(intentText)
   const exemptBug = !approved && isApprovalExemptBugIntent(intentText)
   if (!approved && !exemptBug) {
@@ -156,7 +163,7 @@ export async function runGatePlan(opts: {
 }
 
 export interface LatestVerdicts {
-  code?: { verdict: GateVerdict; trust_score?: number }
+  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding }
   plan?: { verdict: GateVerdict; trust_score?: number }
 }
 

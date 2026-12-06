@@ -8,6 +8,7 @@ import { extractLessons, formatLessonsMarkdown, generatePolicyDiff } from '../..
 import type { GateHistoryEntry } from '../../harness/learn-loop.js';
 import { verifyFilePath } from '../../legacy.js';
 import { checkChangeEvidence } from '../../verify/change.js';
+import { hasSpecSource, readApprovedSpecSource } from '../../verify/spec-source.js';
 
 export function cmdArchive(name: string, options: { force?: boolean; reason?: string }): void {
   if (!changeExists(name)) {
@@ -43,7 +44,19 @@ export function cmdArchive(name: string, options: { force?: boolean; reason?: st
 
   // Step 1: Merge spec into living specs
   const specsDir = getSpecsDir();
-  mergeSpecIntoLiving(name, changeDir, specsDir);
+  const intentPath = join(changeDir, 'intent.md');
+  const intent = existsSync(intentPath) ? readFileSync(intentPath, 'utf8') : '';
+  const lightweight = hasSpecSource(intent);
+  if (lightweight && options.force) {
+    // Force can skip executable verification, not change the selected workflow.
+    try {
+      readApprovedSpecSource(changeDir, intent);
+    } catch (error) {
+      console.error(`✗  ${(error as Error).message}`);
+      process.exit(1);
+    }
+  }
+  if (!lightweight) mergeSpecIntoLiving(name, changeDir, specsDir);
 
   // Step 2: Bump version
   const pkgPath = join(getChangeDir(name), '..', '..', '..', 'package.json');
