@@ -338,3 +338,18 @@ it('does not treat a self-check as a substitute for the Lightweight code diff', 
   const p = project();
   await expect(gate(p)).rejects.toThrow('requires a non-empty change against Git HEAD');
 }, 30000);
+
+it('retains Lightweight approval fields with trailing HTML annotations', () => {
+  const p = project();
+  const path = join(p.change, 'intent.md');
+  writeFileSync(path, readFileSync(path, 'utf8')
+    .replace(/^Spec Source: .+$/m, '$& <!-- reviewed source -->')
+    .replace(/^Spec SHA-256: .+$/m, '$& <!-- reviewed digest -->'));
+  p.fix();
+  const missingBase = p.run('verify', 'value-fix');
+  expect(missingBase.status).toBe(1);
+  expect(missingBase.combined).toContain('--base is required for lightweight spec RED/GREEN replay');
+  const verified = p.run('verify', 'value-fix', '--base', p.base);
+  expect(verified.status, verified.combined).toBe(0);
+  expect(p.receipt().spec_source).toEqual({ source: 'local:spec.md', sha256: hash(spec) });
+}, 30000);

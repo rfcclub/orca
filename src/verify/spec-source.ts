@@ -46,7 +46,8 @@ function visibleLines(lines: string[], keepCommentPrefix = false): string[] {
 }
 
 function approvalSection(intent: string): string[] {
-  const lines = visibleLines(intent.split(/\r?\n/));
+  // Keep metadata that begins outside a comment even when annotated at end of line.
+  const lines = visibleLines(intent.split(/\r?\n/), true);
   const fromEnd = [...lines].reverse().findIndex(line => /^##[ \t]+Intent Approval[ \t]*$/.test(line));
   if (fromEnd === -1) return [];
   const start = lines.length - 1 - fromEnd;

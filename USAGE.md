@@ -656,6 +656,8 @@ return to Standard for review. This checklist is guidance, not an automatic clas
    `orca spec-digest value-fix 'github:owner/repo#123'`. The command is read-only.
    The reviewer reviews the criteria and puts the two output lines in the
    existing `## Intent Approval` section next to its `Status: APPROVED` record.
+   Trailing HTML annotations on those approval lines do not change the
+   binding. Keep notes outside the criteria section itself.
    This records the source and digest, not a copy of the criteria. For local
    mode the digest binds the entire file; for issue mode it binds the exact
    section body. Issue mode uses your existing `gh` sign-in and reopens the
