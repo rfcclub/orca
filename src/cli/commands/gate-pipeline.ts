@@ -1,6 +1,10 @@
 import { join } from 'path'
 import { existsSync, readFileSync } from 'fs'
-import { listChanges, getChangeDir } from '../utils.js'
+import { listChanges, getChangeDir, getProjectRoot } from '../utils.js'
+import { hasSpecSource, readApprovedSpecSource } from '../../verify/spec-source.js'
+import { checkChangeEvidence } from '../../verify/change.js'
+import { reviewedCodeDiff } from '../../harness/code-diff.js'
+import { sha256String } from '../../harness/phase-json.js'
 import { hasApprovalRecord, readLatestVerdicts } from '../../harness/gate-plan.js'
 import { runPipelineGate } from '../../harness/pipeline-gate.js'
 import type { PipelineVerdictEntry } from '../../harness/pipeline-gate.js'
@@ -19,7 +23,30 @@ export function cmdGatePipeline(): void {
     const changeDir = getChangeDir(change)
     const latest = readLatestVerdicts(changeDir)
     const intentPath = join(changeDir, 'intent.md')
-    const required = existsSync(intentPath) && hasApprovalRecord(readFileSync(intentPath, 'utf-8'))
+    const intent = existsSync(intentPath) ? readFileSync(intentPath, 'utf-8') : ''
+    if (hasSpecSource(intent)) {
+      try {
+        const approved = readApprovedSpecSource(changeDir, intent)!
+        const code = latest.code
+        if (!code || code.spec_source?.source !== approved.source || code.spec_source.sha256 !== approved.sha256) {
+          throw new Error('No code verdict bound to the approved Lightweight spec; rerun gate-code')
+        }
+        if (code.verdict !== 'PASS' && code.verdict !== 'PASS_WITH_WARNINGS') {
+          throw new Error(`Lightweight code gate returned ${code.verdict}, not a passing verdict`)
+        }
+        const evidence = checkChangeEvidence(getProjectRoot(), changeDir, change, { specSource: approved })
+        if (!evidence.valid) throw new Error(evidence.reasons.join('; '))
+        if (code.bound_diff_sha256 !== sha256String(reviewedCodeDiff(changeDir))) {
+          throw new Error('Lightweight code verdict no longer matches the current diff; rerun gate-code')
+        }
+        verdicts.push({ change, verdict: code.verdict, trust_score: code.trust_score })
+      } catch (error) {
+        console.log(`  ${change}: ${(error as Error).message}`)
+        verdicts.push({ change, verdict: 'BLOCK' })
+      }
+      continue
+    }
+    const required = hasApprovalRecord(intent)
     verdicts.push({
       verdict: (latest.code?.verdict ?? undefined) as unknown as 'PASS',
       change,

@@ -8,7 +8,7 @@ import { VERIFY_FILE } from '../../legacy.js';
 import { hasApprovalRecord } from '../../harness/gate-plan.js';
 import { executeTests, hashBytes, type ExecutionReceipt, type TestSelection } from '../../verify/execution.js';
 import { replayTests, type ReplayReceipt } from '../../verify/replay.js';
-import { readTestContract } from '../../verify/change.js';
+import { checkChangeEvidence, readTestContract } from '../../verify/change.js';
 import { hasSpecSource, type SpecSourceBinding } from '../../verify/spec-source.js';
 
 export interface VerifyOptions {
@@ -38,6 +38,19 @@ export function cmdVerify(name?: string, opts: VerifyOptions = {}): void {
     // Explicit selection and approved/malformed executable work remain fail-closed.
     const dir = getChangeDir(changeName);
     const intentFile = join(dir, 'intent.md');
+    if (!name && existsSync(intentFile) && hasSpecSource(readFileSync(intentFile, 'utf8'))) {
+      // Bulk verification has no per-change base. Replay the existing binding read-only
+      // rather than overwriting the receipt or silently treating missing evidence as a pass.
+      const evidence = !opts.base && !opts.coverageOnly && !opts.skip && !opts.harness?.length
+        ? checkChangeEvidence(getProjectRoot(), dir, changeName)
+        : { valid: false, reasons: ['Select Lightweight changes individually when specifying verification options'] };
+      if (evidence.valid) console.log(`✓ ${changeName}: Lightweight RED/GREEN replay confirmed`);
+      else {
+        console.log(`✗ ${changeName}: ${evidence.reasons.join('; ')}. Run orca verify ${changeName} --base <pre-change-commit>.`);
+        process.exitCode = 1;
+      }
+      continue;
+    }
     if (!name && !findChangeSpecFiles(dir, changeName).length && existsSync(intentFile) &&
         !['proposal.md', 'design.md', 'tasks.md', 'plan.json'].some(file => existsSync(join(dir, file)))) {
       const intent = readFileSync(intentFile, 'utf8');

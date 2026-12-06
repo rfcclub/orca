@@ -7,9 +7,13 @@ export async function cmdGatePlan(name: string, opts: { llm?: string } = {}): Pr
     process.exit(1)
   }
 
-  console.log(`Running SEAL plan review on "${name}"...`)
   try {
     const result = await runGatePlan({ changeDir: getChangeDir(name), llmProvider: opts.llm })
+    if (result.verdict === 'NOT_APPLICABLE') {
+      console.log(`Plan review not applicable: approved Lightweight spec (${result.criteria_count} criteria).`)
+      console.log(`  Next: orca record-red ${name}; then implement, gate-code and verify --base.`)
+      return
+    }
     const ok = result.verdict === 'PASS' || result.verdict === 'PASS_WITH_WARNINGS'
     console.log(`\n${ok ? '✓' : '✗'}  Plan verdict: ${result.verdict}`)
     console.log(`  Trust score: ${result.trust_score}`)

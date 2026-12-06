@@ -630,6 +630,17 @@ OpenSpec workflow in place for changes with cross-cutting design, task
 dependencies, mandatory Properties or a durable contract. Lightweight mode
 does not replace any gate on an existing full-workflow change.
 
+Before opting in, the reviewer should be able to answer **yes** to all three:
+
+- Can we agree on the observable behavior before coding and map each criterion
+  to an assertion that should fail on the pre-change code?
+- Is this one independent change we can revert without a coordinated rollback?
+- Does it leave stored schemas, permissions and shared contracts unchanged?
+
+When any answer is no or unknown, use Standard. File count and model choice
+do not decide the mode. If implementation reveals a wider contract, stop and
+return to Standard for review. This checklist is guidance, not an automatic classifier.
+
 1. Keep the problem, desired outcome and scope in a separate `intent.md`. Put
    observable, stable-ID criteria under one `## Acceptance Criteria` heading
    in **either** `spec.md` beside the intent (no GitHub needed) **or** a chosen issue:
@@ -650,6 +661,10 @@ does not replace any gate on an existing full-workflow change.
    section body. Issue mode uses your existing `gh` sign-in and reopens the
    selected issue read-only each time it checks the binding. An edit to the
    approved bytes needs a new approval; unavailable GitHub access does not pass.
+   The recorded approval and hash are repository text, not proof of the
+   approver's identity. The reviewer should run `spec-digest` against the
+   selected source and compare it with the record. Orca does not treat the GitHub
+   issue's state or labels as approval.
 3. Map each ID in the existing `.traceability.yaml` file to a test, for example:
 
    ```yaml
@@ -667,6 +682,15 @@ does not replace any gate on an existing full-workflow change.
    the pre-change code and GREEN on the final code. The receipt includes the
    approved source binding; coverage-only status is not verification. Replay
    verifies behavior against that base; it is not proof of when edits were made.
+
+On this path `orca gate-plan <name>` checks the approved binding and reports
+that plan review is not applicable; it does not emit a plan PASS. Run
+`orca self-check <name>` and `orca gate-code <name>` for code review against
+the approved criteria. `orca gate-pipeline` requires a current passing code
+verdict and executable RED/GREEN evidence for Lightweight. Bare `orca verify`
+rechecks existing Lightweight evidence without replacing its receipt; use the
+named command with `--base` to generate or refresh that receipt. The
+task-driven `orca loop` is for Standard plans.
 
 Do not add `proposal.md`, `design.md`, `tasks.md`, `plan.json`, `phase.json`,
 or a nested `specs/` tree to this lightweight change; mixed artifacts are

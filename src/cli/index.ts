@@ -73,10 +73,16 @@ switch (command) {
     break;
   case 'spec-digest': {
     if (args.length !== 2 || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(args[0])) {
-      throw new Error('Usage: orca spec-digest <name> <local:spec.md | github:owner/repo#number>');
+      console.error('Usage: orca spec-digest <name> <local:spec.md | github:owner/repo#number>');
+      process.exit(1);
     }
-    const { source, sha256 } = resolveSpecSource(getChangeDir(args[0]), args[1]);
-    console.log(`Spec Source: ${source}\nSpec SHA-256: ${sha256}`);
+    try {
+      const { source, sha256 } = resolveSpecSource(getChangeDir(args[0]), args[1]);
+      console.log(`Spec Source: ${source}\nSpec SHA-256: ${sha256}`);
+    } catch (error) {
+      console.error((error as Error).message);
+      process.exit(1);
+    }
     break;
   }
   case 'record-red':

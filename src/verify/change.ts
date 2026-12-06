@@ -13,7 +13,7 @@ import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, vali
   type ExecutionReceipt, type TestSelection } from './execution.js';
 import { replayTests } from './replay.js';
 import { bunRunnerIdentity } from './bun.js';
-import { readApprovedSpecSource } from './spec-source.js';
+import { readApprovedSpecSource, type SpecSourceBinding } from './spec-source.js';
 
 const mappingSchema = z.object({
   scenario: z.string().min(1), test: z.string().min(1).optional(),
@@ -106,10 +106,14 @@ const receiptSchema = z.object({
 });
 
 /** Cached flags are insufficient: validate freshness and execute the current contract again. */
-export function checkChangeEvidence(root: string, changeDir: string, name: string, opts: { execute?: boolean } = {}): { valid: boolean; reasons: string[] } {
+export function checkChangeEvidence(root: string, changeDir: string, name: string, opts: { execute?: boolean; specSource?: SpecSourceBinding } = {}): { valid: boolean; reasons: string[] } {
   try {
     const receipt = receiptSchema.parse(JSON.parse(readFileSync(join(changeDir, '.orca-verify.json'), 'utf8')));
     const current = readTestContract(root, changeDir, name);
+    if (opts.specSource && (current.specSource?.source !== opts.specSource.source ||
+        current.specSource.sha256 !== opts.specSource.sha256)) {
+      throw new Error('The approved spec binding changed before verification');
+    }
     const execution = receipt.execution as ExecutionReceipt;
     if (current.specSource && (!receipt.replay ||
         JSON.stringify(current.specSource) !== JSON.stringify(receipt.spec_source))) {

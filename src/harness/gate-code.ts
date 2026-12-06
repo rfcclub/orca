@@ -8,6 +8,7 @@ import { TransitionGuard } from './transition-guard.js'
 import { reviewedCodeDiff, reviewedCodeFiles } from './code-diff.js'
 import { selectTestEvidence } from './test-evidence.js'
 import { parseSpec } from '../spec/parser.js'
+import { readApprovedSpecSource } from '../verify/spec-source.js'
 import { createPropertySealBridge } from './property-seal.js'
 import { normalizeGateVerdict, type GateVerdict, type VerdictEntry } from './types.js'
 import { executeTests, sourceBinding, validateExecutionReceipt, type ExecutionReceipt } from '../verify/execution.js'
@@ -71,8 +72,13 @@ export async function runGateCode(opts: {
   /** Test seam for the Level 2b mutation probe (defaults to seal-gate's). */
   probeDeps?: ProbePlanTasksDeps
 }): Promise<GateCodeResult> {
-  const guard = new TransitionGuard(opts.changeDir)
-  guard.canEnter(opts.taskId ? 'apply' : 'gate-code', opts.skipStateCheck)
+  const readLightweight = () => {
+    const path = join(opts.changeDir, 'intent.md')
+    return existsSync(path) ? readApprovedSpecSource(opts.changeDir, readFileSync(path, 'utf8')) : undefined
+  }
+  const lightweight = readLightweight()
+  if (lightweight && opts.taskId) throw new Error('Lightweight code review does not accept a Standard plan task')
+  if (!lightweight) new TransitionGuard(opts.changeDir).canEnter(opts.taskId ? 'apply' : 'gate-code', opts.skipStateCheck)
   if (opts.taskId) {
     const task = readPlanJson(opts.changeDir).tasks.find(t => t.id === opts.taskId)
     const root = opts.projectRoot ?? process.cwd()
@@ -90,8 +96,7 @@ export async function runGateCode(opts: {
 
   const selfCheck = parseSelfCheck(readFileSync(selfCheckPath, 'utf-8'))
 
-  // Find spec file
-  const specContent = findSpecContent(opts.changeDir)
+  const specContent = lightweight ? `## Acceptance Criteria\n${lightweight.criteria}` : findSpecContent(opts.changeDir)
 
   // Capture current diff — binds this verdict to exact code state
   // A collection failure (oversized diff, git error, git missing) throws DiffCollectionError
@@ -174,12 +179,6 @@ export async function runGateCode(opts: {
     advisory_notes?: string[]
   }
 
-  // Persist TrustMemory
-  if (trustMemory) {
-    mkdirSync(join(opts.changeDir, '.harness'), { recursive: true })
-    writeFileSync(trustMemoryPath, JSON.stringify(trustMemory.toJSON(), null, 2))
-  }
-
   // Level 2b — mutation-probe each plan task's test to confirm it pins its behavior.
   // Unpinned tests (mutation survived) fold a SPEC_UNTESTED advisory + trust drop into the result.
   const resultWithProbe = await probePlanTasks(sealResult, opts.changeDir, {
@@ -192,6 +191,19 @@ export async function runGateCode(opts: {
   // bound to a diff that no longer exists, so stop instead of recording it.
   if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput) {
     throw new Error('Reviewed diff changed during gate-code (a test or tool modified tracked files); no verdict recorded — rerun the gate')
+  }
+
+  if (lightweight) {
+    const fresh = readLightweight()
+    if (fresh?.source !== lightweight.source || fresh.sha256 !== lightweight.sha256) {
+      throw new Error('Approved Lightweight spec binding changed during gate-code; no verdict recorded')
+    }
+  }
+
+  // Persist TrustMemory
+  if (trustMemory) {
+    mkdirSync(join(opts.changeDir, '.harness'), { recursive: true })
+    writeFileSync(trustMemoryPath, JSON.stringify(trustMemory.toJSON(), null, 2))
   }
 
   // Build verdict entry for phase.json
@@ -210,6 +222,7 @@ export async function runGateCode(opts: {
   mkdirSync(verdictDir, { recursive: true })
   writeFileSync(join(verdictDir, `${Date.now()}.json`), JSON.stringify({ ...resultWithProbe.result, ...verdictEntry,
     reviewed_files, regression_evidence: Boolean(regression),
+    ...(lightweight ? { spec_source: { source: lightweight.source, sha256: lightweight.sha256 } } : {}),
     ...(opts.taskId ? { task_id: opts.taskId } : {}) }, null, 2))
 
   // Update phase.json

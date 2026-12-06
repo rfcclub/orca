@@ -1,7 +1,6 @@
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { GhCliPort } from '../issue/gh-cli.js';
-import { hasApprovalRecord } from '../harness/gate-plan.js';
 import { hashBytes } from './execution.js';
 
 export interface SpecSourceBinding {
@@ -11,6 +10,7 @@ export interface SpecSourceBinding {
 
 interface ResolvedSpecSource extends SpecSourceBinding {
   ids: string[];
+  criteria: string;
 }
 
 const ISSUE_SOURCE = /^github:([\w.-]+\/[\w.-]+)#([1-9]\d*)$/;
@@ -110,13 +110,13 @@ export function resolveSpecSource(changeDir: string, source: string): ResolvedSp
     ids.push(match[1]);
   }
   if (!ids.length) throw new Error('Spec source has no acceptance criteria');
-  return { source, sha256: hashBytes(source === LOCAL ? text : section), ids };
+  return { source, sha256: hashBytes(source === LOCAL ? text : section), ids, criteria: section };
 }
 
 export function readApprovedSpecSource(changeDir: string, intent: string): ResolvedSpecSource | undefined {
   const approved = approvalSection(intent);
   if (!hasBindingField(approved)) return undefined;
-  if (!hasApprovalRecord('## Intent Approval\n' + approved.join('\n'))) {
+  if (!approved.some(line => /^Status:[ \t]*APPROVED[ \t]*$/.test(line))) {
     throw new Error('Lightweight spec source needs an approved intent');
   }
   const field = (name: string) => {

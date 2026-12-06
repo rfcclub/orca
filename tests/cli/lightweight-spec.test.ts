@@ -1,10 +1,11 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runGateCode } from '../../src/harness/gate-code.ts';
 
 const cli = fileURLToPath(new URL('../../dist/cli/index.js', import.meta.url));
 const modules = fileURLToPath(new URL('../../node_modules', import.meta.url));
@@ -50,7 +51,7 @@ function project(mode: 'local' | 'github' = 'local', overrides: { test?: string;
   };
   const fix = () => writeFileSync(join(root, 'source.js'), 'export const value = 2;\n');
   const receipt = (file = '.orca-verify.json') => JSON.parse(readFileSync(join(change, file), 'utf8'));
-  return { root, change, base, run, fix, issue, issueFile, receipt };
+  return { root, change, base, run, fix, issue, issueFile, receipt, bin };
 }
 
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
@@ -140,3 +141,94 @@ it('detects an issue edit during the same execution', () => {
   expect(verification.combined).toContain('approved spec source changed');
   expect(verification.status).toBe(1);
 }, 30000);
+
+it('admits an approved lightweight spec without a plan verdict but holds shipping until code and executable evidence pass', async () => {
+  const p = project();
+  const plan = p.run('gate-plan', 'value-fix');
+  expect(plan.status, plan.combined).toBe(0);
+  expect(plan.combined).toContain('not applicable');
+  expect(() => readFileSync(join(p.change, '.harness', 'locked-criteria.json'))).toThrow();
+  p.fix();
+  await gate(p);
+  const withoutReplay = p.run('gate-pipeline');
+  expect(withoutReplay.status, withoutReplay.combined).toBe(1);
+  const verified = p.run('verify', 'value-fix', '--base', p.base);
+  expect(verified.status, verified.combined).toBe(0);
+  const pipeline = p.run('gate-pipeline');
+  expect(pipeline.status, pipeline.combined).toBe(0);
+  expect(pipeline.combined).toContain('Pipeline decision: SHIP');
+  await gate(p, undefined, 'REVISE');
+  expect(p.run('gate-pipeline').combined).toContain('not a passing verdict');
+  await gate(p);
+  writeFileSync(join(p.root, 'source.js'), 'export const value = 2; // new diff\n');
+  const reverified = p.run('verify', 'value-fix', '--base', p.base);
+  expect(reverified.status, reverified.combined).toBe(0);
+  expect(p.run('gate-pipeline').combined).toContain('no longer matches the current diff');
+  writeFileSync(join(p.change, 'spec.md'), spec.replace('two', 'three'));
+  expect(p.run('gate-plan', 'value-fix').combined).toContain('approved spec source changed');
+  expect(p.run('gate-pipeline').status).toBe(1);
+}, 40000);
+
+async function gate(p: ReturnType<typeof project>, duringReview?: () => void, verdict = 'PASS') {
+  writeFileSync(join(p.change, 'self-check.md'),
+    '# Self-Check\n\n## Claims\n- fix: value is two\n\n## Evidence\n```json\n[]\n```\n');
+  let specSeen: unknown;
+  await runGateCode({ changeDir: p.change, projectRoot: p.root, sealReviewFn: async (input: unknown) => {
+    specSeen = (input as { spec: unknown }).spec;
+    duringReview?.();
+    return { verdict, trust_score: 100, blocking_issues: [], next_action: 'none' };
+  } });
+  return specSeen;
+}
+
+it('passes the approved local criteria to the code reviewer', async () => {
+  const p = project();
+  p.fix();
+  expect(await gate(p)).toContain(line);
+}, 30000);
+
+it.skipIf(process.platform === 'win32')('passes only the approved issue criteria to code review and refuses changing issue text', async () => {
+  const p = project('github');
+  vi.stubEnv('PATH', p.bin + delimiter + process.env.PATH);
+  vi.stubEnv('GH_FIXTURE_ISSUE', p.issueFile);
+  vi.stubEnv('GH_FIXTURE_CALLS', join(p.root, 'gh-calls'));
+  try {
+    p.fix();
+    p.issue('# Issue\nUnapproved prose.\n## Acceptance Criteria\n' + line + '\n## Outro\nOther prose.\n');
+    const seen = await gate(p);
+    expect(seen).toContain(line);
+    expect(seen).not.toContain('Unapproved prose');
+    const dir = join(p.change, '.harness', 'gate-verdicts');
+    const before = readdirSync(dir);
+    await expect(gate(p, () => p.issue('## Acceptance Criteria\n' + line.replace('two', 'three') + '\n')))
+      .rejects.toThrow('approved spec source changed');
+    expect(readdirSync(dir)).toEqual(before);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}, 30000);
+
+it('bulk verify replays a valid lightweight receipt without replacing it and refuses stale evidence', () => {
+  const p = project();
+  p.fix();
+  const verified = p.run('verify', 'value-fix', '--base', p.base);
+  expect(verified.status, verified.combined).toBe(0);
+  const path = join(p.change, '.orca-verify.json');
+  const before = readFileSync(path, 'utf8');
+  const bulk = p.run('verify');
+  expect(bulk.status, bulk.combined).toBe(0);
+  expect(bulk.combined).toContain('RED/GREEN');
+  expect(readFileSync(path, 'utf8')).toBe(before);
+  writeFileSync(join(p.change, 'spec.md'), spec.replace('two', 'three'));
+  const stale = p.run('verify');
+  expect(stale.status).toBe(1);
+  expect(stale.combined).toContain('approved spec source changed');
+  expect(readFileSync(path, 'utf8')).toBe(before);
+}, 40000);
+
+it('prints usage instead of a stack trace for missing spec-digest arguments', () => {
+  const p = project();
+  const result = p.run('spec-digest');
+  expect(result.status).toBe(1);
+  expect(result.combined.trim()).toBe('Usage: orca spec-digest <name> <local:spec.md | github:owner/repo#number>');
+});
