@@ -18,8 +18,47 @@ const LOCAL = 'local:spec.md';
 const heading = /^##[ \t]+Acceptance Criteria[ \t]*\r?$/;
 const criterion = /^- (AC-[1-9]\d*): WHEN (\S.*) THEN (\S.*)$/;
 
+/** Preserve line positions, but let only Markdown outside literals define headings and metadata. */
+function visibleLines(lines: string[]): string[] {
+  let fence: string | undefined;
+  let comment = false;
+  return lines.map(line => {
+    const mark = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line);
+    if (fence) {
+      if (mark && mark[1][0] === fence[0] && mark[1].length >= fence.length && !mark[2].trim()) {
+        fence = undefined;
+      }
+      return '';
+    }
+    if (comment || line.includes('<!--')) {
+      const opened = line.lastIndexOf('<!--');
+      const closed = line.lastIndexOf('-->');
+      comment = opened > closed || (comment && opened === -1 && closed === -1);
+      return '';
+    }
+    if (mark) {
+      fence = mark[1];
+      return '';
+    }
+    return line;
+  });
+}
+
+function approvalSection(intent: string): string[] {
+  const lines = visibleLines(intent.split(/\r?\n/));
+  const fromEnd = [...lines].reverse().findIndex(line => /^##[ \t]+Intent Approval[ \t]*$/.test(line));
+  if (fromEnd === -1) return [];
+  const start = lines.length - 1 - fromEnd;
+  const end = lines.findIndex((line, i) => i > start && /^#{1,2}[ \t]+/.test(line));
+  return lines.slice(start + 1, end === -1 ? undefined : end);
+}
+
+function hasBindingField(section: string[]): boolean {
+  return section.some(line => /^(?:Spec Source|Spec SHA-256):/.test(line));
+}
+
 export function hasSpecSource(intent: string): boolean {
-  return /^(?:Spec Source|Spec SHA-256):/m.test(intent);
+  return hasBindingField(approvalSection(intent));
 }
 
 /** Extract only the exact bytes under the explicitly named, unique heading. */
@@ -27,22 +66,8 @@ function criteriaSection(text: string): string {
   const lines = text.split('\n');
   const starts: number[] = [];
   const sections: number[] = [];
-  let fence: string | undefined;
-  let comment = false;
-  lines.forEach((line, index) => {
-    if (comment || line.includes('<!--')) {
-      const opened = line.lastIndexOf('<!--');
-      const closed = line.lastIndexOf('-->');
-      comment = opened > closed || (comment && opened === -1 && closed === -1);
-      return;
-    }
-    const mark = /^ {0,3}(`{3,}|~{3,})(.*)/.exec(line);
-    if (mark) {
-      if (!fence) fence = mark[1];
-      else if (mark[1][0] === fence[0] && mark[1].length >= fence.length && !mark[2].trim()) fence = undefined;
-      return;
-    }
-    if (fence || !/^#{1,2}[ \t]+/.test(line)) return;
+  visibleLines(lines).forEach((line, index) => {
+    if (!/^#{1,2}[ \t]+/.test(line)) return;
     sections.push(index);
     if (heading.test(line)) starts.push(index);
   });
@@ -89,15 +114,16 @@ export function resolveSpecSource(changeDir: string, source: string): ResolvedSp
 }
 
 export function readApprovedSpecSource(changeDir: string, intent: string): ResolvedSpecSource | undefined {
-  if (!hasSpecSource(intent)) return undefined;
-  if (!hasApprovalRecord(intent)) throw new Error('Lightweight spec source needs an approved intent');
-  const approvals = [...intent.matchAll(/^##\s+Intent Approval\s*$([\s\S]*?)(?=^##\s|(?![\s\S]))/gm)];
-  const approved = approvals.at(-1)![1];
+  const approved = approvalSection(intent);
+  if (!hasBindingField(approved)) return undefined;
+  if (!hasApprovalRecord('## Intent Approval\n' + approved.join('\n'))) {
+    throw new Error('Lightweight spec source needs an approved intent');
+  }
   const field = (name: string) => {
-    const whole = [...intent.matchAll(new RegExp(`^${name}:[ \\t]*(.*)$`, 'gm'))];
-    const local = [...approved.matchAll(new RegExp(`^${name}:[ \\t]*(.*)$`, 'gm'))];
-    if (whole.length !== 1 || local.length !== 1) throw new Error(`Exactly one ${name} is required inside ## Intent Approval`);
-    return local[0][1].trim();
+    const prefix = name + ':';
+    const matches = approved.filter(line => line.startsWith(prefix));
+    if (matches.length !== 1) throw new Error(`Exactly one ${name} is required inside ## Intent Approval`);
+    return matches[0].slice(prefix.length).trim();
   };
   const source = field('Spec Source');
   const expected = field('Spec SHA-256');
