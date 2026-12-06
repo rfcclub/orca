@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'fs'
 import { listChanges, getChangeDir, getProjectRoot } from '../utils.js'
 import { hasSpecSource, readApprovedSpecSource } from '../../verify/spec-source.js'
 import { checkChangeEvidence } from '../../verify/change.js'
-import { reviewedCodeDiff } from '../../harness/code-diff.js'
+import { reviewedCodeDiff, reviewedCodeHead } from '../../harness/code-diff.js'
 import { sha256String } from '../../harness/phase-json.js'
 import { hasApprovalRecord, readLatestVerdicts } from '../../harness/gate-plan.js'
 import { runPipelineGate } from '../../harness/pipeline-gate.js'
@@ -34,11 +34,14 @@ export function cmdGatePipeline(): void {
         if (code.verdict !== 'PASS' && code.verdict !== 'PASS_WITH_WARNINGS') {
           throw new Error(`Lightweight code gate returned ${code.verdict}, not a passing verdict`)
         }
+        const headMatches = () => code.bound_head_sha === reviewedCodeHead(changeDir)
+        if (!headMatches()) throw new Error('Lightweight code verdict no longer matches the current Git revision; rerun gate-code')
         const evidence = checkChangeEvidence(getProjectRoot(), changeDir, change, { specSource: approved })
         if (!evidence.valid) throw new Error(evidence.reasons.join('; '))
         if (code.bound_diff_sha256 !== sha256String(reviewedCodeDiff(changeDir))) {
           throw new Error('Lightweight code verdict no longer matches the current diff; rerun gate-code')
         }
+        if (!headMatches()) throw new Error('Git revision changed during Lightweight pipeline verification; rerun gate-code')
         verdicts.push({ change, verdict: code.verdict, trust_score: code.trust_score })
       } catch (error) {
         console.log(`  ${change}: ${(error as Error).message}`)

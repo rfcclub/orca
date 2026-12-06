@@ -51,7 +51,7 @@ function project(mode: 'local' | 'github' = 'local', overrides: { test?: string;
   };
   const fix = () => writeFileSync(join(root, 'source.js'), 'export const value = 2;\n');
   const receipt = (file = '.orca-verify.json') => JSON.parse(readFileSync(join(change, file), 'utf8'));
-  return { root, change, base, run, fix, issue, issueFile, receipt, bin };
+  return { root, change, base, run, fix, issue, issueFile, receipt, bin, git };
 }
 
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
@@ -232,3 +232,35 @@ it('prints usage instead of a stack trace for missing spec-digest arguments', ()
   expect(result.status).toBe(1);
   expect(result.combined.trim()).toBe('Usage: orca spec-digest <name> <local:spec.md | github:owner/repo#number>');
 });
+
+it('requires a new lightweight code review after the Git revision changes', async () => {
+  const p = project();
+  p.fix();
+  await gate(p);
+  const diff = p.git('diff', 'HEAD', '--', 'source.js');
+  expect(diff).not.toBe('');
+  p.git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--allow-empty', '-qm', 'update review baseline');
+  expect(p.git('diff', 'HEAD', '--', 'source.js')).toBe(diff);
+
+  const verified = p.run('verify', 'value-fix', '--base', p.base);
+  expect(verified.status, verified.combined).toBe(0);
+  const stale = p.run('gate-pipeline');
+  expect(stale.status).toBe(1);
+  expect(stale.combined).toContain('no longer matches the current Git revision');
+
+  await gate(p);
+  const current = p.run('gate-pipeline');
+  expect(current.status, current.combined).toBe(0);
+  expect(current.combined).toContain('Pipeline decision: SHIP');
+}, 40000);
+
+it('does not record a lightweight code verdict if the Git revision changes during review', async () => {
+  const p = project();
+  p.fix();
+  await expect(gate(p, () => {
+    p.git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+      'commit', '--allow-empty', '-qm', 'update review baseline');
+  })).rejects.toThrow('Reviewed revision changed during gate-code');
+  expect(() => readdirSync(join(p.change, '.harness', 'gate-verdicts'))).toThrow();
+}, 30000);

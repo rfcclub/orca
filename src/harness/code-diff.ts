@@ -67,6 +67,11 @@ export function reviewedCodeDiff(changeDir: string, opts: CodeDiffOptions = {}):
   return reviewedGitDiff(changeDir, [], opts);
 }
 
+/** The immutable commit that a review of the working-tree diff was based on. */
+export function reviewedCodeHead(changeDir: string): string {
+  return runGit(['rev-parse', '--verify', 'HEAD'], changeDir, MAX_REVIEWED_DIFF_BYTES).trim();
+}
+
 /** The paths in reviewedCodeDiff, NUL-delimited so Git never quotes them. */
 export function reviewedCodeFiles(changeDir: string, opts: CodeDiffOptions = {}): string[] {
   return reviewedGitDiff(changeDir, ['--name-only', '-z'], opts).split('\0').filter(Boolean);

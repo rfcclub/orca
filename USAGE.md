@@ -687,7 +687,8 @@ On this path `orca gate-plan <name>` checks the approved binding and reports
 that plan review is not applicable; it does not emit a plan PASS. Run
 `orca self-check <name>` and `orca gate-code <name>` for code review against
 the approved criteria. `orca gate-pipeline` requires a current passing code
-verdict and executable RED/GREEN evidence for Lightweight. Bare `orca verify`
+verdict bound to the Git revision and diff, plus executable RED/GREEN evidence
+for Lightweight. Bare `orca verify`
 rechecks existing Lightweight evidence without replacing its receipt; use the
 named command with `--base` to generate or refresh that receipt. The
 task-driven `orca loop` is for Standard plans.

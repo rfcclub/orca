@@ -5,7 +5,7 @@ import { parseSelfCheck } from './self-check.js'
 import { readPhaseJson, recordGateVerdict, sha256String } from './phase-json.js'
 import { readPlanJson } from './plan-json.js'
 import { TransitionGuard } from './transition-guard.js'
-import { reviewedCodeDiff, reviewedCodeFiles } from './code-diff.js'
+import { reviewedCodeDiff, reviewedCodeFiles, reviewedCodeHead } from './code-diff.js'
 import { selectTestEvidence } from './test-evidence.js'
 import { parseSpec } from '../spec/parser.js'
 import { readApprovedSpecSource } from '../verify/spec-source.js'
@@ -102,10 +102,14 @@ export async function runGateCode(opts: {
   // A collection failure (oversized diff, git error, git missing) throws DiffCollectionError
   // here, before anything is reviewed or recorded: never fall back to an empty diff or the claims.
   const diffOpts = { maxBytes: opts.diffMaxBytes }
+  const reviewedHead = lightweight ? reviewedCodeHead(opts.changeDir) : undefined
   const diffOutput = reviewedCodeDiff(opts.changeDir, diffOpts)
   const diffSha256 = sha256String(diffOutput)
   const reviewed_files = reviewedCodeFiles(opts.changeDir, diffOpts)
-  if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput) throw new Error('Working tree changed while gate-code read the reviewed diff')
+  if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput ||
+      (reviewedHead !== undefined && reviewedCodeHead(opts.changeDir) !== reviewedHead)) {
+    throw new Error('Working tree or revision changed while gate-code read the reviewed diff')
+  }
 
   // Load SEAL and TrustMemory
   const sealGate = await import('seal-gate')
@@ -198,6 +202,9 @@ export async function runGateCode(opts: {
     if (fresh?.source !== lightweight.source || fresh.sha256 !== lightweight.sha256) {
       throw new Error('Approved Lightweight spec binding changed during gate-code; no verdict recorded')
     }
+    if (reviewedCodeHead(opts.changeDir) !== reviewedHead) {
+      throw new Error('Reviewed revision changed during gate-code; no verdict recorded')
+    }
   }
 
   // Persist TrustMemory
@@ -222,7 +229,10 @@ export async function runGateCode(opts: {
   mkdirSync(verdictDir, { recursive: true })
   writeFileSync(join(verdictDir, `${Date.now()}.json`), JSON.stringify({ ...resultWithProbe.result, ...verdictEntry,
     reviewed_files, regression_evidence: Boolean(regression),
-    ...(lightweight ? { spec_source: { source: lightweight.source, sha256: lightweight.sha256 } } : {}),
+    ...(lightweight ? {
+      spec_source: { source: lightweight.source, sha256: lightweight.sha256 },
+      bound_head_sha: reviewedHead,
+    } : {}),
     ...(opts.taskId ? { task_id: opts.taskId } : {}) }, null, 2))
 
   // Update phase.json

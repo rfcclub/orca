@@ -163,7 +163,7 @@ export async function runGatePlan(opts: {
 }
 
 export interface LatestVerdicts {
-  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; spec_source?: SpecSourceBinding }
+  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding }
   plan?: { verdict: GateVerdict; trust_score?: number }
 }
 
