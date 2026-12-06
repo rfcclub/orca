@@ -101,9 +101,12 @@ export async function runGateCode(opts: {
   // Capture current diff — binds this verdict to exact code state
   // A collection failure (oversized diff, git error, git missing) throws DiffCollectionError
   // here, before anything is reviewed or recorded: never fall back to an empty diff or the claims.
-  const diffOpts = { maxBytes: opts.diffMaxBytes }
+  const diffOpts = { maxBytes: opts.diffMaxBytes, lightweight: Boolean(lightweight) }
   const reviewedHead = lightweight ? reviewedCodeHead(opts.changeDir) : undefined
   const diffOutput = reviewedCodeDiff(opts.changeDir, diffOpts)
+  if (lightweight && !diffOutput) {
+    throw new Error('Lightweight code review requires a non-empty change against Git HEAD; run gate-code before committing')
+  }
   const diffSha256 = sha256String(diffOutput)
   const reviewed_files = reviewedCodeFiles(opts.changeDir, diffOpts)
   if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput ||

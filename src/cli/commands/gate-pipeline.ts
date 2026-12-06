@@ -36,11 +36,16 @@ export function cmdGatePipeline(): void {
         }
         const headMatches = () => code.bound_head_sha === reviewedCodeHead(changeDir)
         if (!headMatches()) throw new Error('Lightweight code verdict no longer matches the current Git revision; rerun gate-code')
+        const assertMatchingDiff = () => {
+          const diff = reviewedCodeDiff(changeDir, { lightweight: true })
+          if (!diff || code.bound_diff_sha256 !== sha256String(diff)) {
+            throw new Error('Lightweight code verdict no longer matches the current diff; rerun gate-code')
+          }
+        }
+        assertMatchingDiff()
         const evidence = checkChangeEvidence(getProjectRoot(), changeDir, change, { specSource: approved })
         if (!evidence.valid) throw new Error(evidence.reasons.join('; '))
-        if (code.bound_diff_sha256 !== sha256String(reviewedCodeDiff(changeDir))) {
-          throw new Error('Lightweight code verdict no longer matches the current diff; rerun gate-code')
-        }
+        assertMatchingDiff()
         if (!headMatches()) throw new Error('Git revision changed during Lightweight pipeline verification; rerun gate-code')
         verdicts.push({ change, verdict: code.verdict, trust_score: code.trust_score })
       } catch (error) {

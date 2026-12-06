@@ -686,7 +686,10 @@ return to Standard for review. This checklist is guidance, not an automatic clas
 On this path `orca gate-plan <name>` checks the approved binding and reports
 that plan review is not applicable; it does not emit a plan PASS. Run
 `orca self-check <name>` and `orca gate-code <name>` for code review against
-the approved criteria. `orca gate-pipeline` requires a current passing code
+the approved criteria. Stage new source and test files before code review,
+but do not commit the change first: the gate reviews the non-empty diff
+against Git HEAD. Non-ignored untracked files outside generated review
+artifacts must be staged or removed before the code or pipeline gate. `orca gate-pipeline` requires a current passing code
 verdict bound to the Git revision and diff, plus executable RED/GREEN evidence
 for Lightweight. Bare `orca verify`
 rechecks existing Lightweight evidence without replacing its receipt; use the

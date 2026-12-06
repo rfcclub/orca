@@ -306,3 +306,35 @@ it('preserves Standard trust memory when a later diff check refuses the verdict'
   expect(readFileSync(join(p.change, '.harness', 'trust-memory.json'), 'utf8').trim()).not.toBe('');
   expect(() => readdirSync(join(p.change, '.harness', 'gate-verdicts'))).toThrow();
 }, 30000);
+
+it('reviews staged new files and refuses untracked paths or a changed diff in the pipeline', async () => {
+  const p = project();
+  const added = join(p.root, 'helper.js');
+  writeFileSync(added, 'export const label = "value";\n');
+  await expect(gate(p)).rejects.toThrow('Untracked paths are not in the Lightweight code diff');
+  expect(() => readdirSync(join(p.change, '.harness', 'gate-verdicts'))).toThrow();
+
+  p.git('add', 'helper.js');
+  p.fix();
+  await gate(p);
+  const verified = p.run('verify', 'value-fix', '--base', p.base);
+  expect(verified.status, verified.combined).toBe(0);
+  expect(p.run('gate-pipeline').combined).toContain('Pipeline decision: SHIP');
+
+  const extra = join(p.root, 'another-helper.js');
+  writeFileSync(extra, 'export const label = "other";\n');
+  const untracked = p.run('gate-pipeline');
+  expect(untracked.status).toBe(1);
+  expect(untracked.combined).toContain('Untracked paths are not in the Lightweight code diff');
+  rmSync(extra);
+
+  writeFileSync(added, 'export const label = "changed";\n');
+  const stale = p.run('gate-pipeline');
+  expect(stale.status).toBe(1);
+  expect(stale.combined).toContain('no longer matches the current diff');
+}, 40000);
+
+it('does not treat a self-check as a substitute for the Lightweight code diff', async () => {
+  const p = project();
+  await expect(gate(p)).rejects.toThrow('requires a non-empty change against Git HEAD');
+}, 30000);

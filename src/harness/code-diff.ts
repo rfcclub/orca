@@ -55,6 +55,8 @@ export function boundDiagnostic(text: string): string {
 export interface CodeDiffOptions {
   /** Byte ceiling for git stdout; defaults to MAX_REVIEWED_DIFF_BYTES. */
   maxBytes?: number;
+  /** Lightweight review requires all non-ignored authored paths in the Git diff. */
+  lightweight?: boolean;
 }
 
 /**
@@ -113,7 +115,17 @@ function reviewedGitDiff(changeDir: string, options: string[], opts: CodeDiffOpt
     throw new DiffCollectionError('not_in_project', 'Change directory must be inside the project',
       { command: 'git rev-parse', status: 0, signal: null, errorCode: null, stderr: '', partialBytes: 0, maxBytes });
   }
-  const excluded = ['phase.json', '.harness', '.orca-verify.json'].map(path =>
+  const artifacts = ['phase.json', '.harness', '.orca-verify.json',
+    ...(opts.lightweight ? ['.orca-red.json', 'self-check.md'] : [])];
+  const excluded = artifacts.map(path =>
     `:(top,exclude,literal)${prefix}/${path}`);
+  if (opts.lightweight) {
+    const untracked = runGit(['ls-files', '--others', '--exclude-standard', '-z', '--', '.', ...excluded], root, maxBytes)
+      .split('\0').filter(Boolean);
+    if (untracked.length) {
+      const sample = JSON.stringify(untracked.slice(0, 5));
+      throw new Error(`Untracked paths are not in the Lightweight code diff. Stage intended files before review: ${sample}${untracked.length > 5 ? ' …' : ''}`);
+    }
+  }
   return runGit(['diff', 'HEAD', ...options, '--', '.', ...excluded], root, maxBytes);
 }
