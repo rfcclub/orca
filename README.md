@@ -77,6 +77,15 @@ intent → brainstorm → spec → design → plan → tdd → verify → archiv
             .md                 .md      .md    +tests  .json   merged specs
 ```
 
+### Choose a workflow
+
+Use the **standard workflow** above by default for multi-step, cross-cutting,
+high-risk, or long-lived changes. For one bounded behavior with independently
+testable criteria, opt in to the **lightweight workflow**: separate approved
+intent, one issue or local spec as the authoritative source, then the same RED
+and GREEN assertions replayed against the pre-change commit and final code.
+It does not require design or task files. See [Lightweight spec source](./USAGE.md#lightweight-spec-source).
+
 ## Commands
 
 | Command | Description |

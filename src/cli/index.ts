@@ -27,6 +27,8 @@ import { cmdReviewOutcome } from './commands/review-outcome.js';
 import { cmdPropertyProbe } from './commands/property-probe.js';
 import { cmdLoop, cmdLoopWatch } from './commands/loop.js';
 import { readFileSync } from 'node:fs';
+import { getChangeDir } from './utils.js';
+import { resolveSpecSource } from '../verify/spec-source.js';
 
 const command = process.argv[2];
 const args = process.argv.slice(3);
@@ -69,6 +71,14 @@ switch (command) {
       harness: argumentValue(args, '--harness')?.split(',').map(s => s.trim()).filter(Boolean),
     });
     break;
+  case 'spec-digest': {
+    if (args.length !== 2 || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(args[0])) {
+      throw new Error('Usage: orca spec-digest <name> <local:spec.md | github:owner/repo#number>');
+    }
+    const { source, sha256 } = resolveSpecSource(getChangeDir(args[0]), args[1]);
+    console.log(`Spec Source: ${source}\nSpec SHA-256: ${sha256}`);
+    break;
+  }
   case 'record-red':
     if (!args[0]) { console.error('Usage: orca record-red <name>'); process.exit(1); }
     cmdVerify(args[0], { expected: 'red' });
@@ -187,6 +197,10 @@ Workflow commands:
                           --phase-json also creates phase.json (phase enforcement on)
   phase init <name>       Create phase.json for a change: turns phase enforcement on
                           (a change without phase.json runs in degraded mode)
+  spec-digest <name> <src>
+                          Lightweight workflow: show binding for local:spec.md
+                          or github:owner/repo#number; approval remains human
+                          Standard spec/design/plan workflow stays the default
   spec <name>             Create a new change with proposal + spec
   design <name>           Add design.md to existing change
   plan <name>             Add tasks.md to existing change

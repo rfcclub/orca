@@ -622,3 +622,53 @@ rm -rf orca/changes/<name>
 ---
 
 *Intent → Spec → TDD → Trust*
+
+## Lightweight spec source
+
+Choose this opt-in workflow for one bounded behavior. Leave the standard
+OpenSpec workflow in place for changes with cross-cutting design, task
+dependencies, mandatory Properties or a durable contract. Lightweight mode
+does not replace any gate on an existing full-workflow change.
+
+1. Keep the problem, desired outcome and scope in a separate `intent.md`. Put
+   observable, stable-ID criteria under one `## Acceptance Criteria` heading
+   in **either** `spec.md` beside the intent (no GitHub needed) **or** a chosen issue:
+
+   ```markdown
+   ## Acceptance Criteria
+   - AC-1: WHEN the value is read THEN it is two.
+   ```
+
+   Use one line per criterion. This is not the full Requirement/Scenario/
+   Property grammar. If you need that grammar, use the standard workflow.
+2. Run `orca spec-digest value-fix local:spec.md` or
+   `orca spec-digest value-fix 'github:owner/repo#123'`. The command is read-only.
+   The reviewer reviews the criteria and puts the two output lines in the
+   existing `## Intent Approval` section next to its `Status: APPROVED` record.
+   This records the source and digest, not a copy of the criteria. For local
+   mode the digest binds the entire file; for issue mode it binds the exact
+   section body. Issue mode uses your existing `gh` sign-in and reopens the
+   selected issue read-only each time it checks the binding. An edit to the
+   approved bytes needs a new approval; unavailable GitHub access does not pass.
+3. Map each ID in the existing `.traceability.yaml` file to a test, for example:
+
+   ```yaml
+   scenarios:
+     - scenario: AC-1
+       test: tests/value.test.ts
+   ```
+
+   Use the ID in the assertion name (for example, `[AC-1] reads the value`) or
+   an explicit `assertion` mapping. Run `orca record-red value-fix` before
+   implementing. RED must be a failing mapped assertion, not a timeout,
+   missing or skipped test, or a setup or unrelated test failure.
+4. Implement and run `orca verify value-fix --base <pre-change-commit>`.
+   Executable verification requires the same test bytes to establish RED on
+   the pre-change code and GREEN on the final code. The receipt includes the
+   approved source binding; coverage-only status is not verification. Replay
+   verifies behavior against that base; it is not proof of when edits were made.
+
+Do not add `proposal.md`, `design.md`, `tasks.md`, `plan.json`, `phase.json`,
+or a nested `specs/` tree to this lightweight change; mixed artifacts are
+rejected rather than silently ignored. Archive revalidates the executable
+receipt but does not promote a lightweight spec to the living specifications.
