@@ -697,3 +697,5 @@ Do not add `proposal.md`, `design.md`, `tasks.md`, `plan.json`, `phase.json`,
 or a nested `specs/` tree to this lightweight change; mixed artifacts are
 rejected rather than silently ignored. Archive revalidates the executable
 receipt but does not promote a lightweight spec to the living specifications.
+Force archive can skip the executable receipt check, but a Lightweight change
+still needs a valid approved source and cannot contain mixed workflow artifacts.

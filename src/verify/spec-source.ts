@@ -19,7 +19,7 @@ const heading = /^##[ \t]+Acceptance Criteria[ \t]*\r?$/;
 const criterion = /^- (AC-[1-9]\d*): WHEN (\S.*) THEN (\S.*)$/;
 
 /** Preserve line positions, but let only Markdown outside literals define headings and metadata. */
-function visibleLines(lines: string[]): string[] {
+function visibleLines(lines: string[], keepCommentPrefix = false): string[] {
   let fence: string | undefined;
   let comment = false;
   return lines.map(line => {
@@ -31,10 +31,11 @@ function visibleLines(lines: string[]): string[] {
       return '';
     }
     if (comment || line.includes('<!--')) {
+      const prefix = !comment && keepCommentPrefix ? line.slice(0, line.indexOf('<!--')) : '';
       const opened = line.lastIndexOf('<!--');
       const closed = line.lastIndexOf('-->');
       comment = opened > closed || (comment && opened === -1 && closed === -1);
-      return '';
+      return prefix;
     }
     if (mark) {
       fence = mark[1];
@@ -86,7 +87,7 @@ export function resolveSpecSource(changeDir: string, source: string): ResolvedSp
     const file = join(changeDir, 'spec.md');
     if (!existsSync(file) || !lstatSync(file).isFile()) throw new Error('Local spec source requires a regular spec.md');
     text = readFileSync(file, 'utf8');
-    if (/^#{3,4}\s+(?:Requirement|Scenario|Property):/m.test(text)) {
+    if (visibleLines(text.split(/\r?\n/), true).some(line => /^#{3,4}[ \t]+(?:Requirement|Scenario|Property):/.test(line))) {
       throw new Error('A full local spec must use the full workflow');
     }
   } else {

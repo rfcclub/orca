@@ -183,6 +183,14 @@ export async function runGateCode(opts: {
     advisory_notes?: string[]
   }
 
+  const persistTrustMemory = () => {
+    if (!trustMemory) return
+    mkdirSync(join(opts.changeDir, '.harness'), { recursive: true })
+    writeFileSync(trustMemoryPath, JSON.stringify(trustMemory.toJSON(), null, 2))
+  }
+  // Preserve Standard's review history even when later checks abort the gate.
+  if (!lightweight) persistTrustMemory()
+
   // Level 2b — mutation-probe each plan task's test to confirm it pins its behavior.
   // Unpinned tests (mutation survived) fold a SPEC_UNTESTED advisory + trust drop into the result.
   const resultWithProbe = await probePlanTasks(sealResult, opts.changeDir, {
@@ -205,12 +213,8 @@ export async function runGateCode(opts: {
     if (reviewedCodeHead(opts.changeDir) !== reviewedHead) {
       throw new Error('Reviewed revision changed during gate-code; no verdict recorded')
     }
-  }
-
-  // Persist TrustMemory
-  if (trustMemory) {
-    mkdirSync(join(opts.changeDir, '.harness'), { recursive: true })
-    writeFileSync(trustMemoryPath, JSON.stringify(trustMemory.toJSON(), null, 2))
+    // Lightweight observations must be based on the final validated binding.
+    persistTrustMemory()
   }
 
   // Build verdict entry for phase.json

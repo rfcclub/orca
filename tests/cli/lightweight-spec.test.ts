@@ -264,3 +264,45 @@ it('does not record a lightweight code verdict if the Git revision changes durin
   })).rejects.toThrow('Reviewed revision changed during gate-code');
   expect(() => readdirSync(join(p.change, '.harness', 'gate-verdicts'))).toThrow();
 }, 30000);
+
+it('permits full-workflow headings in examples but rejects actual headings in a local spec', () => {
+  const p = project();
+  const example = ['# Example', '```markdown', '### Requirement: Example', '```',
+    '<!--', '#### Property: Illustration', '-->', ''].join('\n');
+  const file = join(p.change, 'spec.md');
+  writeFileSync(file, example + spec);
+  const literal = p.run('spec-digest', 'value-fix', 'local:spec.md');
+  expect(literal.status, literal.combined).toBe(0);
+  expect(literal.combined).toContain(hash(example + spec));
+  writeFileSync(file, '### Requirement: Actual <!-- note -->\n' + spec);
+  const actual = p.run('spec-digest', 'value-fix', 'local:spec.md');
+  expect(actual.status).toBe(1);
+  expect(actual.combined).toContain('must use the full workflow');
+});
+
+it('refuses to force-archive mixed Lightweight and Standard artifacts', () => {
+  const p = project();
+  const dir = join(p.change, 'specs', 'shared');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'spec.md'), '# Shared Specification\n');
+  const mixed = p.run('archive', 'value-fix', '--force', '--reason', 'fixture');
+  expect(mixed.status).toBe(1);
+  expect(mixed.combined).toContain('cannot be combined with full-workflow artifacts');
+  expect(readdirSync(p.change)).toContain('specs');
+
+  rmSync(join(p.change, 'specs'), { recursive: true });
+  const clean = p.run('archive', 'value-fix', '--force', '--reason', 'fixture');
+  expect(clean.status, clean.combined).toBe(0);
+  expect(clean.combined).toContain('Forced archive');
+});
+
+it('preserves Standard trust memory when a later diff check refuses the verdict', async () => {
+  const p = project();
+  writeFileSync(join(p.change, 'intent.md'), '# Intent\n');
+  p.fix();
+  await expect(gate(p, () => {
+    writeFileSync(join(p.root, 'source.js'), 'export const value = 3;\n');
+  })).rejects.toThrow('Reviewed diff changed');
+  expect(readFileSync(join(p.change, '.harness', 'trust-memory.json'), 'utf8').trim()).not.toBe('');
+  expect(() => readdirSync(join(p.change, '.harness', 'gate-verdicts'))).toThrow();
+}, 30000);
