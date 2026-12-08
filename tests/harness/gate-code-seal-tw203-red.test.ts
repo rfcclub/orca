@@ -450,6 +450,9 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     ['TASK-ONLY ESCALATE_TO_REVIEWER', [{ file: '1000.json', verdict: 'ESCALATE_TO_REVIEWER', task_id: 'T11' }], 'ESCALATE_TO_REVIEWER', 'ESCALATE_TO_REVIEWER', true],
     ['TASK-ONLY ESCALATE -> TASK BLOCK', [{ file: '1000.json', verdict: 'ESCALATE_TO_REVIEWER', task_id: 'T12' }, { file: '2000.json', verdict: 'BLOCK', task_id: 'T13' }], 'BLOCK', 'HOLD', true],
     ['TASK-ONLY BLOCK', [{ file: '1000.json', verdict: 'BLOCK', task_id: 'T14' }], 'BLOCK', 'HOLD', true],
+    ['CHANGE PASS -> TASK UNKNOWN (BOGUS)', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'BOGUS', task_id: 'T15' }], 'BLOCK', 'HOLD', true],
+    ['TASK-ONLY UNKNOWN (BOGUS)', [{ file: '1000.json', verdict: 'BOGUS', task_id: 'T16' }], 'BLOCK', 'HOLD', true],
+    ['CHANGE UNKNOWN (BOGUS)', [{ file: '1000.json', verdict: 'BOGUS' }], 'BLOCK', 'HOLD', true],
   ]
 
   it.each(sequenceMatrix)('verdict-order: %s', (_label, records, expectedLatest, expectedDecision, finishThrows) => {
@@ -475,5 +478,88 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     expect(decision).toBe(expectedDecision)
     if (finishThrows) expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK|ESCALATE_TO_REVIEWER/i)
     else expect(() => new TransitionGuard(change).canEnter('finish')).not.toThrow()
+  })
+
+  it('publication-failure-unwritable-verdict-dir-blocks-finish-and-cli-pipeline', async () => {
+    const { root, change } = createRepoFixture()
+    const { verdictDir, priorPath, priorContent } = seedBoundPass(change)
+    chmodSync(verdictDir, 0o555)
+    try {
+      const error = await runGateCode({
+        changeDir: change,
+        projectRoot: root,
+        skipStateCheck: true,
+        sealReviewFn: async () => ({ verdict: 'BLOCK', trust_score: 0, blocking_issues: [{ type: 'TEST_GAP', severity: 'HIGH', evidence: 'blocked' }], next_action: 'fix' }),
+      }).then(() => null, (e: Error) => e)
+      expect(error).not.toBeNull()
+      assertStalePassBlocked(change, priorPath, priorContent, root)
+    } finally {
+      chmodSync(verdictDir, 0o755)
+    }
+  }, 90000)
+
+  it('publication-failure-readonly-phase-on-pass-does-not-expose-pass', async () => {
+    const { root, change } = createRepoFixture()
+    const { priorPath, priorContent } = seedBoundPass(change)
+    const phasePath = join(change, 'phase.json')
+    chmodSync(phasePath, 0o444)
+    try {
+      const error = await runGateCode({
+        changeDir: change,
+        projectRoot: root,
+        skipStateCheck: true,
+        sealReviewFn: async () => ({ verdict: 'PASS', trust_score: 100, blocking_issues: [], next_action: 'none' }),
+      }).then(() => null, (e: Error) => e)
+      expect(error).not.toBeNull()
+      assertStalePassBlocked(change, priorPath, priorContent, root)
+    } finally {
+      chmodSync(phasePath, 0o644)
+    }
+  }, 90000)
+
+  it('lightweight-publication-failure-readonly-trust-memory-blocks-finish-and-cli-pipeline', async () => {
+    const { root, change } = createRepoFixture({ testLog: KEYWORD_LOG })
+    const { diffHash, verdictDir, priorPath, priorContent } = seedBoundPass(change)
+    writeFileSync(join(change, 'intent.md'), [
+      '# Intent: discount-fix',
+      '## Success Criteria',
+      '- [discount-correct] discount returns 9 for 10',
+      '## Intent Approval',
+      'Status: APPROVED',
+      'Approved by: reviewer',
+      'Date: 2026-12-08',
+      'Spec source: intent.md',
+      '',
+    ].join('\n'))
+    const tmPath = join(change, '.harness/trust-memory.json')
+    writeFileSync(tmPath, '{}')
+    chmodSync(tmPath, 0o444)
+    try {
+      const error = await runGateCode({
+        changeDir: change,
+        projectRoot: root,
+        sealReviewFn: async () => ({ verdict: 'PASS', trust_score: 100, blocking_issues: [], next_action: 'none' }),
+      }).then(() => null, (e: Error) => e)
+      expect(error).not.toBeNull()
+      expect(readFileSync(priorPath, 'utf8')).toBe(priorContent)
+      expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+      expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK/i)
+      const cliAfter = spawnSync(process.execPath, [cli, 'gate-pipeline'], { cwd: root, encoding: 'utf8' })
+      expect(cliAfter.status, cliAfter.stdout + cliAfter.stderr).not.toBe(0)
+      expect(diffHash).toBeTruthy()
+      expect(existsSync(verdictDir)).toBe(true)
+    } finally {
+      chmodSync(tmPath, 0o644)
+    }
+  }, 90000)
+
+  it('corrupt-json-receipt-normalizes-to-block-while-missing-history-stays-empty', () => {
+    const { change } = createRepoFixture()
+    expect(readLatestVerdicts(change)).toEqual({})
+    const { verdictDir } = seedBoundPass(change)
+    writeFileSync(join(verdictDir, '2000.json'), '{corrupt json')
+    expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK/i)
+    expect(runPipelineGate([{ change: 'discount-fix', verdict: readLatestVerdicts(change).code!.verdict, plan: { verdict: 'PASS', required: true } }]).decision).toBe('HOLD')
   })
 })

@@ -1,0 +1,31 @@
+scenarios:
+  - scenario: monotonic-strictness-preserves-all-seal-findings-and-verdicts-change-1-option-b-prime-valid-live-replay-leaves-seal-revise-or-block-unchanged
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate valid-replay-leaves-seal-revise-unchanged"
+  - scenario: monotonic-strictness-preserves-all-seal-findings-and-verdicts-change-1-option-b-prime-valid-live-replay-with-an-independent-blocker-preserves-seal-verdict-and-blocker
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate valid-replay-with-independent-blocker-preserves-seal-verdict"
+  - scenario: missing-stale-setup-error-and-mismatched-runs-produce-block-on-tw203-across-return-receipt-phase-and-pipeline-missing-replay-blocks-tw203-under-neutral-keyword-and-fake-red-green-logs
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate missing-replay blocks TW203 (keyword-log)"
+  - scenario: missing-stale-setup-error-and-mismatched-runs-produce-block-on-tw203-across-return-receipt-phase-and-pipeline-stale-binding-after-a-real-replay-blocks-tw203-under-neutral-keyword-and-fake-red-green-logs
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate stale-after-real-replay blocks TW203 (keyword-log)"
+  - scenario: missing-stale-setup-error-and-mismatched-runs-produce-block-on-tw203-across-return-receipt-phase-and-pipeline-base-setup-or-import-error-blocks-tw203-under-neutral-keyword-and-fake-red-green-logs
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate base-setup-import-error blocks TW203 (keyword-log)"
+  - scenario: missing-stale-setup-error-and-mismatched-runs-produce-block-on-tw203-across-return-receipt-phase-and-pipeline-mismatched-assertion-mapping-blocks-tw203-under-neutral-keyword-and-fake-red-green-logs
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate mismatched-assertion-mapping blocks TW203 (keyword-log)"
+  - scenario: orca-seal-adapter-behavior-check-fails-closed-on-every-adapter-failure-unverifiable-or-malformed-seal-adapter-response-throws-an-explicit-error
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate adapter-failure malformed-missing-blocking-issues blocks stale PASS across finish and CLI pipeline"
+  - scenario: orca-seal-adapter-behavior-check-fails-closed-on-every-adapter-failure-rejected-or-thrown-seal-review-call-supersedes-prior-pass-across-digit-width-boundaries
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate adapter-failure review-api-throws-with-digit-boundary-999 blocks stale PASS across finish and CLI pipeline"
+  - scenario: fail-closed-throw-prevents-reuse-of-a-prior-pass-for-the-same-diff-without-mutating-historical-artifacts-prior-pass-for-the-same-diff-cannot-authorize-finish-or-standard-pipeline-after-fail-closed-throw
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate finish-honors-latest-block-receipt-when-phase-json-write-fails-with-eacces"
+  - scenario: known-scope-limit-on-diff-keyword-bug-classification-is-documented-and-pinned-bug-fix-diff-without-diff-keyword-is-outside-current-tw203-classification
+    test: tests/harness/gate-code-seal-tw203-red.test.ts
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate scope-limit-bug-fix-without-diff-keyword-not-classified-by-tw203"

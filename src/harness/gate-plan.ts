@@ -163,8 +163,20 @@ export async function runGatePlan(opts: {
 }
 
 export interface LatestVerdicts {
-  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding }
+  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding; invalid_receipt?: boolean; raw_verdict?: unknown }
   plan?: { verdict: GateVerdict; trust_score?: number }
+}
+
+export const KNOWN_GATE_VERDICTS: ReadonlySet<string> = new Set([
+  'PASS',
+  'PASS_WITH_WARNINGS',
+  'REVISE',
+  'ESCALATE_TO_REVIEWER',
+  'BLOCK',
+])
+
+export function recheckPendingPath(changeDir: string): string {
+  return join(changeDir, '.harness', '.gate-code-recheck-pending')
 }
 
 /** Numeric-prefix ordering so timestamp filenames sort chronologically across digit-width boundaries. */
@@ -197,32 +209,56 @@ function verdictSeverity(verdict: string | undefined): number {
 
 /**
  * Latest code verdict and latest plan verdict of a change; plan records carry `kind: "plan"`.
- * A change-level record (no task_id) always sets latest.code as on base. Before any change-level
- * record exists, a nested task record sets latest.code only if its verdict is BLOCK (leaving
- * task-only PASS/PASS_WITH_WARNINGS/REVISE ungated -> HOLD). Once a change-level record exists,
- * a nested task record replaces latest.code only when its verdict is strictly more severe.
+ * Distinguishes missing history (returns `{}`) from present-but-invalid history (unrecognized
+ * verdict or corrupt JSON receipt is normalized to an explicit BLOCK state). An in-progress
+ * recheck marker (`.harness/.gate-code-recheck-pending`) always resolves `latest.code` to BLOCK.
  */
 export function readLatestVerdicts(changeDir: string): LatestVerdicts {
   const verdictDir = join(changeDir, '.harness', 'gate-verdicts')
-  if (!existsSync(verdictDir)) return {}
   const latest: LatestVerdicts = {}
-  let hasChangeLevel = false
-  for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
-    const record = JSON.parse(readFileSync(join(verdictDir, file), 'utf-8'))
-    if (record.verdict !== undefined) record.verdict = normalizeGateVerdict(record.verdict)
-    if (record.kind === 'plan') {
-      latest.plan = record
-    } else if (!record.task_id) {
-      hasChangeLevel = true
-      latest.code = record
-    } else if (!hasChangeLevel) {
-      if ((record.verdict === 'BLOCK' || record.verdict === 'ESCALATE_TO_REVIEWER') &&
-          verdictSeverity(record.verdict) > verdictSeverity(latest.code?.verdict)) {
-        latest.code = record
+  if (existsSync(verdictDir)) {
+    let hasChangeLevel = false
+    for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
+      let raw: unknown
+      try {
+        raw = JSON.parse(readFileSync(join(verdictDir, file), 'utf-8'))
+      } catch {
+        latest.code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true }
+        continue
       }
-    } else if (verdictSeverity(record.verdict) > verdictSeverity(latest.code?.verdict)) {
-      latest.code = record
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        latest.code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true }
+        continue
+      }
+      const record = raw as Record<string, unknown>
+      if (record.kind === 'plan') {
+        if (typeof record.verdict === 'string') record.verdict = normalizeGateVerdict(record.verdict)
+        latest.plan = record as LatestVerdicts['plan']
+        continue
+      }
+
+      const rawVerdict = record.verdict
+      const normalized = typeof rawVerdict === 'string' ? normalizeGateVerdict(rawVerdict) : undefined
+      const isKnown = normalized !== undefined && KNOWN_GATE_VERDICTS.has(normalized)
+      const effective: NonNullable<LatestVerdicts['code']> = isKnown
+        ? ({ ...record, verdict: normalized } as NonNullable<LatestVerdicts['code']>)
+        : ({ ...record, verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, raw_verdict: rawVerdict } as NonNullable<LatestVerdicts['code']>)
+
+      if (!record.task_id) {
+        hasChangeLevel = true
+        latest.code = effective
+      } else if (!hasChangeLevel) {
+        if ((effective.verdict === 'BLOCK' || effective.verdict === 'ESCALATE_TO_REVIEWER') &&
+            verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+          latest.code = effective
+        }
+      } else if (verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+        latest.code = effective
+      }
     }
+  }
+  if (existsSync(recheckPendingPath(changeDir))) {
+    latest.code = { verdict: 'BLOCK', trust_score: 0 }
   }
   return latest
 }

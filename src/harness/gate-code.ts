@@ -1,5 +1,5 @@
 import { createHash } from 'crypto'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from 'fs'
 import { basename, join, resolve } from 'path'
 import { parseSelfCheck } from './self-check.js'
 import { readPhaseJson, recordGateVerdict, sha256String } from './phase-json.js'
@@ -7,6 +7,7 @@ import { readPlanJson } from './plan-json.js'
 import { TransitionGuard } from './transition-guard.js'
 import { reviewedCodeDiff, reviewedCodeFiles, reviewedCodeHead } from './code-diff.js'
 import { selectTestEvidence } from './test-evidence.js'
+import { recheckPendingPath } from './gate-plan.js'
 import { parseSpec } from '../spec/parser.js'
 import { readApprovedSpecSource } from '../verify/spec-source.js'
 import { createPropertySealBridge } from './property-seal.js'
@@ -265,10 +266,27 @@ export async function runGateCode(opts: {
     .map(e => ({ type: 'command' as const, command: e.command ?? '', exit_code: e.exit_code ?? 0, output: e.output ?? '' }))
 
   let hasRegressionEvidence = false
+  const pendingPath = recheckPendingPath(opts.changeDir)
+  const hadPriorVerdict =
+    existsSync(join(opts.changeDir, '.harness', 'gate-verdicts')) ||
+    existsSync(join(opts.changeDir, 'phase.json'))
+  const markRecheckPending = () => {
+    mkdirSync(join(opts.changeDir, '.harness'), { recursive: true })
+    writeFileSync(pendingPath, JSON.stringify({
+      bound_diff_sha256: diffSha256,
+      started_at: new Date().toISOString(),
+      ...(opts.taskId ? { task_id: opts.taskId } : {}),
+    }, null, 2))
+  }
+  const clearRecheckPending = () => {
+    rmSync(pendingPath, { force: true })
+  }
+
   const recordFailClosedBlock = (reason: string) => {
     // Supersede any prior PASS for the same diff without deleting or editing historical verdict files.
     // Nested task failures write a task-scoped BLOCK receipt so readLatestVerdicts, finish, and
     // gate-pipeline all block, while leaving phase.json owned by change-level gates.
+    // The pending recheck marker remains on disk if either receipt or phase publication fails.
     const verdictDir = join(opts.changeDir, '.harness', 'gate-verdicts')
     mkdirSync(verdictDir, { recursive: true })
     const blockEntry: VerdictEntry = {
@@ -297,7 +315,11 @@ export async function runGateCode(opts: {
     if (!opts.taskId && existsSync(join(opts.changeDir, 'phase.json'))) {
       recordGateVerdict(opts.changeDir, blockEntry)
     }
+    clearRecheckPending()
   }
+
+  // Invalidate any prior effective verdict BEFORE any work that can fail.
+  markRecheckPending()
 
   // Structural fail-closed boundary: once gate-code has bound this diff and validated
   // self-check inputs, any failure loading/verifying/initializing/calling the SEAL
@@ -406,19 +428,20 @@ export async function runGateCode(opts: {
   // Replay and review run tests and tools; a tracked file they wrote would leave this verdict
   // bound to a diff that no longer exists, so stop instead of recording it.
   if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput) {
-    throw new Error('Reviewed diff changed during gate-code (a test or tool modified tracked files); no verdict recorded — rerun the gate')
+    if (!hadPriorVerdict) clearRecheckPending()
+    throw new Error('Reviewed diff changed during gate-code (a test or tool modified tracked files); no verdict recorded -- rerun the gate')
   }
 
   if (lightweight) {
     const fresh = readLightweight()
     if (fresh?.source !== lightweight.source || fresh.sha256 !== lightweight.sha256) {
+      if (!hadPriorVerdict) clearRecheckPending()
       throw new Error('Approved Lightweight spec binding changed during gate-code; no verdict recorded')
     }
     if (reviewedCodeHead(opts.changeDir) !== reviewedHead) {
+      if (!hadPriorVerdict) clearRecheckPending()
       throw new Error('Reviewed revision changed during gate-code; no verdict recorded')
     }
-    // Lightweight observations must be based on the final validated binding.
-    persistTrustMemory()
   }
 
   // Build verdict entry for phase.json using the final effective verdict
@@ -432,21 +455,37 @@ export async function runGateCode(opts: {
     },
   }
 
-  // Write verdict file
-  const verdictDir = join(opts.changeDir, '.harness', 'gate-verdicts')
-  mkdirSync(verdictDir, { recursive: true })
-  writeFileSync(join(verdictDir, `${nextVerdictTimestamp(verdictDir)}.json`), JSON.stringify({ ...resultWithProbe.result, ...verdictEntry,
-    reviewed_files, regression_evidence: Boolean(regression),
-    ...(originalSealVerdict ? { original_seal_verdict: originalSealVerdict } : {}),
-    ...(lightweight ? {
-      spec_source: { source: lightweight.source, sha256: lightweight.sha256 },
-      bound_head_sha: reviewedHead,
-    } : {}),
-    ...(opts.taskId ? { task_id: opts.taskId } : {}) }, null, 2))
-
-  // Update phase.json (do not swallow write failures when phase.json exists)
-  if (!opts.taskId && existsSync(join(opts.changeDir, 'phase.json'))) {
-    recordGateVerdict(opts.changeDir, verdictEntry)
+  // Commit all required state before clearing the pending recheck marker (and before exposing
+  // a new PASS receipt): Lightweight trust memory -> phase.json -> verdict receipt -> clear marker.
+  // If any write fails, the pending marker remains on disk (keeping finish and gate-pipeline blocked)
+  // and the write error is rethrown without swallowing it.
+  try {
+    if (lightweight) {
+      // Lightweight observations must be based on the final validated binding.
+      persistTrustMemory()
+    }
+    if (!opts.taskId && existsSync(join(opts.changeDir, 'phase.json'))) {
+      recordGateVerdict(opts.changeDir, verdictEntry)
+    }
+    const verdictDir = join(opts.changeDir, '.harness', 'gate-verdicts')
+    mkdirSync(verdictDir, { recursive: true })
+    writeFileSync(join(verdictDir, `${nextVerdictTimestamp(verdictDir)}.json`), JSON.stringify({ ...resultWithProbe.result, ...verdictEntry,
+      reviewed_files, regression_evidence: Boolean(regression),
+      ...(originalSealVerdict ? { original_seal_verdict: originalSealVerdict } : {}),
+      ...(lightweight ? {
+        spec_source: { source: lightweight.source, sha256: lightweight.sha256 },
+        bound_head_sha: reviewedHead,
+      } : {}),
+      ...(opts.taskId ? { task_id: opts.taskId } : {}) }, null, 2))
+    clearRecheckPending()
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    try {
+      recordFailClosedBlock(`Verdict publication failure: ${message}`)
+    } catch {
+      // Pending recheck marker remains on disk so finish and gate-pipeline stay blocked.
+    }
+    throw err
   }
 
   // Detect LLM hint from assumptions
