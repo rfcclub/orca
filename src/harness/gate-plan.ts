@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
 import { normalizeGateVerdict, type GateVerdict } from './types.js'
+import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-source.js'
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
 
 export class GatePlanError extends Error {}
@@ -88,9 +89,15 @@ export async function runGatePlan(opts: {
   llmProvider?: string
   sealReviewFn?: (input: unknown) => Promise<unknown>
   wireLlm?: (provider: string | undefined) => Promise<void>
-}): Promise<GatePlanResult> {
+}): Promise<GatePlanResult | { verdict: 'NOT_APPLICABLE'; spec_source: SpecSourceBinding; criteria_count: number }> {
   const intentPath = join(opts.changeDir, 'intent.md')
   const intentText = existsSync(intentPath) ? readFileSync(intentPath, 'utf-8') : ''
+  const lightweight = readApprovedSpecSource(opts.changeDir, intentText)
+  if (lightweight) return {
+    verdict: 'NOT_APPLICABLE',
+    spec_source: { source: lightweight.source, sha256: lightweight.sha256 },
+    criteria_count: lightweight.ids.length,
+  }
   const approved = hasApprovalRecord(intentText)
   const exemptBug = !approved && isApprovalExemptBugIntent(intentText)
   if (!approved && !exemptBug) {
@@ -156,20 +163,120 @@ export async function runGatePlan(opts: {
 }
 
 export interface LatestVerdicts {
-  code?: { verdict: GateVerdict; trust_score?: number }
+  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding; invalid_receipt?: boolean; raw_verdict?: unknown }
   plan?: { verdict: GateVerdict; trust_score?: number }
 }
 
-/** Latest code verdict and latest plan verdict of a change; plan records carry `kind: "plan"`. */
+export const KNOWN_GATE_VERDICTS: ReadonlySet<string> = new Set([
+  'PASS',
+  'PASS_WITH_WARNINGS',
+  'REVISE',
+  'ESCALATE_TO_REVIEWER',
+  'BLOCK',
+])
+
+/**
+ * Directory of per-invocation pending-recheck markers. Each gate-code run writes its own file here
+ * and removes only that file, so one finished run can never clear the signal of an overlapping run.
+ */
+export function recheckPendingPath(changeDir: string): string {
+  return join(changeDir, '.harness', '.gate-code-recheck-pending')
+}
+
+/**
+ * True while any recheck is in flight or has crashed without finishing. A legacy single-file marker,
+ * a non-empty marker directory, or a path that cannot be inspected all count as pending (fail closed).
+ */
+export function hasPendingRecheck(changeDir: string): boolean {
+  const path = recheckPendingPath(changeDir)
+  if (!existsSync(path)) return false
+  try {
+    return statSync(path).isDirectory() ? readdirSync(path).length > 0 : true
+  } catch {
+    return true
+  }
+}
+
+/** Numeric-prefix ordering so timestamp filenames sort chronologically across digit-width boundaries. */
+function compareVerdictFiles(a: string, b: string): number {
+  const ma = /^(\d+)/.exec(a)
+  const mb = /^(\d+)/.exec(b)
+  if (ma && mb) {
+    const diff = Number(ma[1]) - Number(mb[1])
+    if (diff !== 0) return diff
+  }
+  return a.localeCompare(b)
+}
+
+/**
+ * Verdict severity order derived directly from pipeline-gate.ts decision precedence:
+ * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, escalates at >=3) < ESCALATE_TO_REVIEWER (3, immediate escalate) < BLOCK (4, immediate HOLD).
+ * Unknown verdicts default to 4 (HOLD) so they are never silently dropped.
+ */
+const VERDICT_SEVERITY: Readonly<Record<string, number>> = {
+  PASS: 0,
+  PASS_WITH_WARNINGS: 1,
+  REVISE: 2,
+  ESCALATE_TO_REVIEWER: 3,
+  BLOCK: 4,
+}
+
+function verdictSeverity(verdict: string | undefined): number {
+  return verdict === undefined ? -1 : (VERDICT_SEVERITY[verdict] ?? 4)
+}
+
+/**
+ * Latest code verdict and latest plan verdict of a change; plan records carry `kind: "plan"`.
+ * Distinguishes missing history (returns `{}`) from present-but-invalid history (unrecognized
+ * verdict or corrupt JSON receipt is normalized to an explicit BLOCK state). An in-progress
+ * recheck marker (`.harness/.gate-code-recheck-pending`) always resolves `latest.code` to BLOCK.
+ */
 export function readLatestVerdicts(changeDir: string): LatestVerdicts {
   const verdictDir = join(changeDir, '.harness', 'gate-verdicts')
-  if (!existsSync(verdictDir)) return {}
   const latest: LatestVerdicts = {}
-  for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort()) {
-    const record = JSON.parse(readFileSync(join(verdictDir, file), 'utf-8'))
-    if (record.verdict !== undefined) record.verdict = normalizeGateVerdict(record.verdict)
-    if (record.kind === 'plan') latest.plan = record
-    else latest.code = record
+  if (existsSync(verdictDir)) {
+    let hasChangeLevel = false
+    for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
+      let raw: unknown
+      try {
+        raw = JSON.parse(readFileSync(join(verdictDir, file), 'utf-8'))
+      } catch {
+        latest.code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true }
+        continue
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        latest.code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true }
+        continue
+      }
+      const record = raw as Record<string, unknown>
+      if (record.kind === 'plan') {
+        if (typeof record.verdict === 'string') record.verdict = normalizeGateVerdict(record.verdict)
+        latest.plan = record as LatestVerdicts['plan']
+        continue
+      }
+
+      const rawVerdict = record.verdict
+      const normalized = typeof rawVerdict === 'string' ? normalizeGateVerdict(rawVerdict) : undefined
+      const isKnown = normalized !== undefined && KNOWN_GATE_VERDICTS.has(normalized)
+      const effective: NonNullable<LatestVerdicts['code']> = isKnown
+        ? ({ ...record, verdict: normalized } as NonNullable<LatestVerdicts['code']>)
+        : ({ ...record, verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, raw_verdict: rawVerdict } as NonNullable<LatestVerdicts['code']>)
+
+      if (!record.task_id) {
+        hasChangeLevel = true
+        latest.code = effective
+      } else if (!hasChangeLevel) {
+        if ((effective.verdict === 'BLOCK' || effective.verdict === 'ESCALATE_TO_REVIEWER') &&
+            verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+          latest.code = effective
+        }
+      } else if (verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+        latest.code = effective
+      }
+    }
+  }
+  if (hasPendingRecheck(changeDir)) {
+    latest.code = { verdict: 'BLOCK', trust_score: 0 }
   }
   return latest
 }

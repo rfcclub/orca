@@ -8,7 +8,8 @@ import { VERIFY_FILE } from '../../legacy.js';
 import { hasApprovalRecord } from '../../harness/gate-plan.js';
 import { executeTests, hashBytes, type ExecutionReceipt, type TestSelection } from '../../verify/execution.js';
 import { replayTests, type ReplayReceipt } from '../../verify/replay.js';
-import { readTestContract } from '../../verify/change.js';
+import { checkChangeEvidence, readTestContract } from '../../verify/change.js';
+import { hasSpecSource, type SpecSourceBinding } from '../../verify/spec-source.js';
 
 export interface VerifyOptions {
   skip?: boolean;
@@ -37,10 +38,23 @@ export function cmdVerify(name?: string, opts: VerifyOptions = {}): void {
     // Explicit selection and approved/malformed executable work remain fail-closed.
     const dir = getChangeDir(changeName);
     const intentFile = join(dir, 'intent.md');
+    if (!name && existsSync(intentFile) && hasSpecSource(readFileSync(intentFile, 'utf8'))) {
+      // Bulk verification has no per-change base. Replay the existing binding read-only
+      // rather than overwriting the receipt or silently treating missing evidence as a pass.
+      const evidence = !opts.base && !opts.coverageOnly && !opts.skip && !opts.harness?.length
+        ? checkChangeEvidence(getProjectRoot(), dir, changeName)
+        : { valid: false, reasons: ['Select Lightweight changes individually when specifying verification options'] };
+      if (evidence.valid) console.log(`✓ ${changeName}: Lightweight RED/GREEN replay confirmed`);
+      else {
+        console.log(`✗ ${changeName}: ${evidence.reasons.join('; ')}. Run orca verify ${changeName} --base <pre-change-commit>.`);
+        process.exitCode = 1;
+      }
+      continue;
+    }
     if (!name && !findChangeSpecFiles(dir, changeName).length && existsSync(intentFile) &&
         !['proposal.md', 'design.md', 'tasks.md', 'plan.json'].some(file => existsSync(join(dir, file)))) {
       const intent = readFileSync(intentFile, 'utf8');
-      if (/^Status:\s*DRAFT\b/m.test(intent) && !hasApprovalRecord(intent)) {
+      if (/^Status:\s*DRAFT\b/m.test(intent) && !hasApprovalRecord(intent) && !hasSpecSource(intent)) {
         console.log(`SKIP ${changeName}: unapproved intent-only draft (pending, not verified)`);
         continue;
       }
@@ -60,12 +74,17 @@ function verifyChange(name: string, opts: VerifyOptions): boolean {
   let bookkeepingPassing: string[] = [];
   let execution: ExecutionReceipt | null = null;
   let replay: ReplayReceipt | null = null;
+  let specSource: SpecSourceBinding | undefined;
 
   try {
     if (coverageOnly && base) throw new Error('--coverage-only cannot be combined with --base');
     if (harness.length && !base) throw new Error('--harness requires --base');
-    new TransitionGuard(changeDir).canEnter(expected === 'red' ? 'apply' : 'verify', skip);
     const contract = readTestContract(root, changeDir, name);
+    specSource = contract.specSource;
+    if (specSource) {
+      if (skip || coverageOnly) throw new Error('Lightweight spec source requires executable checks without --skip-state-check');
+      if (expected === 'green' && !base) throw new Error('--base is required for lightweight spec RED/GREEN replay');
+    } else new TransitionGuard(changeDir).canEnter(expected === 'red' ? 'apply' : 'verify', skip);
     mandatoryScenarios = contract.mandatory;
     selection = contract.selection;
     inputs = contract.inputs;
@@ -77,6 +96,12 @@ function verifyChange(name: string, opts: VerifyOptions): boolean {
         reasons.push(...replay.reasons);
       } else execution = executeTests(root, selection);
       reasons.push(...execution.reasons);
+      if (specSource) {
+        const fresh = readTestContract(root, changeDir, name);
+        if (JSON.stringify(fresh.specSource) !== JSON.stringify(specSource)) {
+          reasons.push('Approved spec source changed during execution');
+        }
+      }
       for (const [path, digest] of Object.entries(inputs)) {
         const current = existsSync(join(root, path)) ? hashBytes(readFileSync(join(root, path))) : null;
         if (current !== digest) reasons.push(`Verification input changed during execution: ${path}`);
@@ -111,6 +136,7 @@ function verifyChange(name: string, opts: VerifyOptions): boolean {
     execution,
     replay,
     inputs,
+    ...(specSource ? { spec_source: specSource } : {}),
     reasons,
     uncovered: result.uncovered,
     ...(unaccepted.length > 0 ? { unaccepted } : {}),

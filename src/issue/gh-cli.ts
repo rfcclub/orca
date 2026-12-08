@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import type { GitHubPort } from './github.js';
 import type { Comment, Issue } from './types.js';
 
@@ -36,6 +36,17 @@ export class GhCliPort implements GitHubPort {
 
   private api(path: string) {
     return `repos/${this.repo}/${path}`;
+  }
+
+  /** Synchronous read-only adapter for the existing synchronous evidence consumers. */
+  getIssueBodySync(number: number): string {
+    checkNumber(number);
+    const raw = JSON.parse(execFileSync('gh', ['api', this.api(`issues/${number}`)], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, maxBuffer: 512 * 1024,
+      env: { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' },
+    }));
+    if (raw?.number !== number || raw.pull_request || typeof raw.body !== 'string') throw new Error('Unexpected issue response');
+    return raw.body;
   }
 
   async getIssue(number: number): Promise<Issue> {

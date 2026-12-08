@@ -622,3 +622,85 @@ rm -rf orca/changes/<name>
 ---
 
 *Intent → Spec → TDD → Trust*
+
+## Lightweight spec source
+
+Choose this opt-in workflow for one bounded behavior. Leave the standard
+OpenSpec workflow in place for changes with cross-cutting design, task
+dependencies, mandatory Properties or a durable contract. Lightweight mode
+does not replace any gate on an existing full-workflow change.
+
+Before opting in, the reviewer should be able to answer **yes** to all three:
+
+- Can we agree on the observable behavior before coding and map each criterion
+  to an assertion that should fail on the pre-change code?
+- Is this one independent change we can revert without a coordinated rollback?
+- Does it leave stored schemas, permissions and shared contracts unchanged?
+
+When any answer is no or unknown, use Standard. File count and model choice
+do not decide the mode. If implementation reveals a wider contract, stop and
+return to Standard for review. This checklist is guidance, not an automatic classifier.
+
+1. Keep the problem, desired outcome and scope in a separate `intent.md`. Put
+   observable, stable-ID criteria under one `## Acceptance Criteria` heading
+   in **either** `spec.md` beside the intent (no GitHub needed) **or** a chosen issue:
+
+   ```markdown
+   ## Acceptance Criteria
+   - AC-1: WHEN the value is read THEN it is two.
+   ```
+
+   Use one line per criterion. This is not the full Requirement/Scenario/
+   Property grammar. If you need that grammar, use the standard workflow.
+2. Run `orca spec-digest value-fix local:spec.md` or
+   `orca spec-digest value-fix 'github:owner/repo#123'`. The command is read-only.
+   The reviewer reviews the criteria and puts the two output lines in the
+   existing `## Intent Approval` section next to its `Status: APPROVED` record.
+   Trailing HTML annotations on those approval lines do not change the
+   binding. Keep notes outside the criteria section itself.
+   This records the source and digest, not a copy of the criteria. For local
+   mode the digest binds the entire file; for issue mode it binds the exact
+   section body. Issue mode uses your existing `gh` sign-in and reopens the
+   selected issue read-only each time it checks the binding. An edit to the
+   approved bytes needs a new approval; unavailable GitHub access does not pass.
+   The recorded approval and hash are repository text, not proof of the
+   approver's identity. The reviewer should run `spec-digest` against the
+   selected source and compare it with the record. Orca does not treat the GitHub
+   issue's state or labels as approval.
+3. Map each ID in the existing `.traceability.yaml` file to a test, for example:
+
+   ```yaml
+   scenarios:
+     - scenario: AC-1
+       test: tests/value.test.ts
+   ```
+
+   Use the ID in the assertion name (for example, `[AC-1] reads the value`) or
+   an explicit `assertion` mapping. Run `orca record-red value-fix` before
+   implementing. RED must be a failing mapped assertion, not a timeout,
+   missing or skipped test, or a setup or unrelated test failure.
+4. Implement and run `orca verify value-fix --base <pre-change-commit>`.
+   Executable verification requires the same test bytes to establish RED on
+   the pre-change code and GREEN on the final code. The receipt includes the
+   approved source binding; coverage-only status is not verification. Replay
+   verifies behavior against that base; it is not proof of when edits were made.
+
+On this path `orca gate-plan <name>` checks the approved binding and reports
+that plan review is not applicable; it does not emit a plan PASS. Run
+`orca self-check <name>` and `orca gate-code <name>` for code review against
+the approved criteria. Stage new source and test files before code review,
+but do not commit the change first: the gate reviews the non-empty diff
+against Git HEAD. Non-ignored untracked files outside generated review
+artifacts must be staged or removed before the code or pipeline gate. `orca gate-pipeline` requires a current passing code
+verdict bound to the Git revision and diff, plus executable RED/GREEN evidence
+for Lightweight. Bare `orca verify`
+rechecks existing Lightweight evidence without replacing its receipt; use the
+named command with `--base` to generate or refresh that receipt. The
+task-driven `orca loop` is for Standard plans.
+
+Do not add `proposal.md`, `design.md`, `tasks.md`, `plan.json`, `phase.json`,
+or a nested `specs/` tree to this lightweight change; mixed artifacts are
+rejected rather than silently ignored. Archive revalidates the executable
+receipt but does not promote a lightweight spec to the living specifications.
+Force archive can skip the executable receipt check, but a Lightweight change
+still needs a valid approved source and cannot contain mixed workflow artifacts.
