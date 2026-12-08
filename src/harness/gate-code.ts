@@ -1,5 +1,6 @@
 import { createHash } from 'crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from 'fs'
+import { randomUUID } from 'crypto'
 import { basename, join, resolve } from 'path'
 import { parseSelfCheck } from './self-check.js'
 import { readPhaseJson, recordGateVerdict, sha256String } from './phase-json.js'
@@ -270,16 +271,35 @@ export async function runGateCode(opts: {
   const hadPriorVerdict =
     existsSync(join(opts.changeDir, '.harness', 'gate-verdicts')) ||
     existsSync(join(opts.changeDir, 'phase.json'))
+  // One marker file per invocation: overlapping runs keep the change pending until all are done.
+  const ownMarker = join(pendingPath, `${process.pid}-${randomUUID()}.json`)
   const markRecheckPending = () => {
-    mkdirSync(join(opts.changeDir, '.harness'), { recursive: true })
-    writeFileSync(pendingPath, JSON.stringify({
+    mkdirSync(pendingPath, { recursive: true })
+    writeFileSync(ownMarker, JSON.stringify({
+      pid: process.pid,
       bound_diff_sha256: diffSha256,
       started_at: new Date().toISOString(),
       ...(opts.taskId ? { task_id: opts.taskId } : {}),
     }, null, 2))
   }
   const clearRecheckPending = () => {
-    rmSync(pendingPath, { force: true })
+    rmSync(ownMarker, { force: true })
+  }
+  // After a fully committed publication, drop markers left by runs whose process no longer exists
+  // (a crashed run never clears its own). A live process, a reused pid or an unreadable marker is kept.
+  const clearDeadMarkers = () => {
+    let names: string[]
+    try { names = readdirSync(pendingPath) } catch { return }
+    for (const name of names) {
+      const file = join(pendingPath, name)
+      if (file === ownMarker) continue
+      try {
+        const pid = (JSON.parse(readFileSync(file, 'utf8')) as { pid?: unknown }).pid
+        if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) continue
+        try { process.kill(pid, 0); continue } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') continue }
+        rmSync(file, { force: true })
+      } catch { /* keep a marker we cannot read: fail closed */ }
+    }
   }
 
   const recordFailClosedBlock = (reason: string) => {
@@ -478,6 +498,7 @@ export async function runGateCode(opts: {
       } : {}),
       ...(opts.taskId ? { task_id: opts.taskId } : {}) }, null, 2))
     clearRecheckPending()
+    clearDeadMarkers()
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     try {

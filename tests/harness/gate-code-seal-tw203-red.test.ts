@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { regressionEvidence, runGateCode } from '../../src/harness/gate-code.ts'
 import { createPhaseJson, LIFECYCLE, readPhaseJson, recordGateVerdict, recordPhaseComplete, sha256String } from '../../src/harness/phase-json.ts'
 import { TransitionGuard } from '../../src/harness/transition-guard.ts'
-import { readLatestVerdicts } from '../../src/harness/gate-plan.ts'
+import { readLatestVerdicts, recheckPendingPath } from '../../src/harness/gate-plan.ts'
 import { runPipelineGate } from '../../src/harness/pipeline-gate.ts'
 import { reviewedCodeDiff } from '../../src/harness/code-diff.ts'
 import { executeTests, hashBytes } from '../../src/verify/execution.ts'
@@ -562,4 +562,63 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK/i)
     expect(runPipelineGate([{ change: 'discount-fix', verdict: readLatestVerdicts(change).code!.verdict, plan: { verdict: 'PASS', required: true } }]).decision).toBe('HOLD')
   })
+
+  it('overlapping-rechecks-keep-pending-until-every-run-completes', async () => {
+    const { root, change } = createRepoFixture()
+    seedBoundPass(change)
+    let releaseA!: () => void
+    let aStarted!: () => void
+    const aWaiting = new Promise<void>(resolve => { aStarted = resolve })
+    const aGate = new Promise<void>(resolve => { releaseA = resolve })
+    const runA = runGateCode({
+      changeDir: change,
+      projectRoot: root,
+      skipStateCheck: true,
+      sealReviewFn: async () => {
+        aStarted()
+        await aGate
+        return { verdict: 'BLOCK', trust_score: 0, blocking_issues: [{ type: 'TEST_GAP', severity: 'HIGH', evidence: 'blocked' }], next_action: 'fix' }
+      },
+    })
+    await aWaiting
+    expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+    // Recheck B for the same change finishes with PASS while A is still waiting on its review.
+    await runGateCode({
+      changeDir: change,
+      projectRoot: root,
+      skipStateCheck: true,
+      sealReviewFn: async () => ({ verdict: 'PASS', trust_score: 100, blocking_issues: [], next_action: 'none' }),
+    })
+    const during = readLatestVerdicts(change)
+    expect(during.code?.verdict, 'A is still pending, so B must not expose PASS').toBe('BLOCK')
+    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK/i)
+    expect(runPipelineGate([{ change: 'discount-fix', verdict: during.code!.verdict, plan: { verdict: 'PASS', required: true } }]).decision).toBe('HOLD')
+    const cliDuring = spawnSync(process.execPath, [cli, 'gate-pipeline'], { cwd: root, encoding: 'utf8' })
+    expect(cliDuring.status, cliDuring.stdout + cliDuring.stderr).not.toBe(0)
+    releaseA()
+    await runA.catch(() => undefined)
+    // After every overlapping run is done, no pending marker remains and A's BLOCK is the latest verdict.
+    expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+    expect(existsSync(recheckPendingPath(change)) ? readdirSync(recheckPendingPath(change)).length : 0).toBe(0)
+  }, 90000)
+
+  it('crashed-recheck-marker-stays-blocking-until-a-later-successful-run-clears-it', async () => {
+    const { root, change } = createRepoFixture()
+    seedBoundPass(change)
+    const dir = recheckPendingPath(change)
+    mkdirSync(dir, { recursive: true })
+    // A marker whose process no longer exists (crashed run) must keep failing closed.
+    writeFileSync(join(dir, 'dead-1.json'), JSON.stringify({ pid: 2147483646, started_at: '2026-12-08T00:00:00.000Z' }))
+    expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK/i)
+    // A later successful publication supersedes it and removes only dead-process markers.
+    await runGateCode({
+      changeDir: change,
+      projectRoot: root,
+      skipStateCheck: true,
+      sealReviewFn: async () => ({ verdict: 'PASS', trust_score: 100, blocking_issues: [], next_action: 'none' }),
+    })
+    expect(existsSync(dir) ? readdirSync(dir).length : 0).toBe(0)
+    expect(readLatestVerdicts(change).code?.verdict).toBe('PASS')
+  }, 90000)
 })

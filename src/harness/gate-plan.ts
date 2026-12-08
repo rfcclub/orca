@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
 import { normalizeGateVerdict, type GateVerdict } from './types.js'
@@ -175,8 +175,26 @@ export const KNOWN_GATE_VERDICTS: ReadonlySet<string> = new Set([
   'BLOCK',
 ])
 
+/**
+ * Directory of per-invocation pending-recheck markers. Each gate-code run writes its own file here
+ * and removes only that file, so one finished run can never clear the signal of an overlapping run.
+ */
 export function recheckPendingPath(changeDir: string): string {
   return join(changeDir, '.harness', '.gate-code-recheck-pending')
+}
+
+/**
+ * True while any recheck is in flight or has crashed without finishing. A legacy single-file marker,
+ * a non-empty marker directory, or a path that cannot be inspected all count as pending (fail closed).
+ */
+export function hasPendingRecheck(changeDir: string): boolean {
+  const path = recheckPendingPath(changeDir)
+  if (!existsSync(path)) return false
+  try {
+    return statSync(path).isDirectory() ? readdirSync(path).length > 0 : true
+  } catch {
+    return true
+  }
 }
 
 /** Numeric-prefix ordering so timestamp filenames sort chronologically across digit-width boundaries. */
@@ -257,7 +275,7 @@ export function readLatestVerdicts(changeDir: string): LatestVerdicts {
       }
     }
   }
-  if (existsSync(recheckPendingPath(changeDir))) {
+  if (hasPendingRecheck(changeDir)) {
     latest.code = { verdict: 'BLOCK', trust_score: 0 }
   }
   return latest
