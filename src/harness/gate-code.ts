@@ -287,6 +287,8 @@ export async function runGateCode(opts: {
   }
   // After a fully committed publication, drop markers left by runs whose process no longer exists
   // (a crashed run never clears its own). A live process, a reused pid or an unreadable marker is kept.
+  // A task-scoped publication only revalidates its own task, so it clears only dead markers of that same
+  // task; a dead change-level marker stays blocking until a change-level publication supersedes it.
   const clearDeadMarkers = () => {
     let names: string[]
     try { names = readdirSync(pendingPath) } catch { return }
@@ -294,7 +296,9 @@ export async function runGateCode(opts: {
       const file = join(pendingPath, name)
       if (file === ownMarker) continue
       try {
-        const pid = (JSON.parse(readFileSync(file, 'utf8')) as { pid?: unknown }).pid
+        const marker = JSON.parse(readFileSync(file, 'utf8')) as { pid?: unknown, task_id?: unknown }
+        if (opts.taskId && marker.task_id !== opts.taskId) continue
+        const pid = marker.pid
         if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) continue
         try { process.kill(pid, 0); continue } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') continue }
         rmSync(file, { force: true })

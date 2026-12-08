@@ -621,4 +621,44 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     expect(existsSync(dir) ? readdirSync(dir).length : 0).toBe(0)
     expect(readLatestVerdicts(change).code?.verdict).toBe('PASS')
   }, 90000)
+
+  it('task-scoped-pass-does-not-clear-a-dead-change-level-marker', async () => {
+    const { root, change } = createRepoFixture()
+    seedBoundPass(change)
+    const green = executeTests(root, [{ id: 'discount-correct', test: 'tests/discount.test.js' }])
+    expect(green.outcome).toBe('green')
+    writeFileSync(join(change, 'plan.json'), JSON.stringify({
+      change_id: 'discount-fix',
+      tasks: [{ id: 'T1', title: 'fix', files: ['source.js'], test: 'tests/discount.test.js', status: 'complete', green }],
+    }))
+    const dir = recheckPendingPath(change)
+    mkdirSync(dir, { recursive: true })
+    // A crashed change-level recheck: no task_id, process no longer exists.
+    writeFileSync(join(dir, 'dead-change.json'), JSON.stringify({ pid: 2147483646, started_at: '2026-12-08T00:00:00.000Z' }))
+    expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+
+    await runGateCode({
+      changeDir: change,
+      projectRoot: root,
+      taskId: 'T1',
+      skipStateCheck: false,
+      sealReviewFn: async () => ({ verdict: 'PASS', trust_score: 100, blocking_issues: [], next_action: 'none' }),
+    })
+
+    // The task publication did not revalidate the change-level result, so the dead marker stays and blocks.
+    expect(readdirSync(dir)).toEqual(['dead-change.json'])
+    expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK/i)
+    expect(spawnSync(process.execPath, [cli, 'gate-pipeline'], { cwd: root, encoding: 'utf8' }).status).not.toBe(0)
+
+    // A successful change-level publication supersedes it.
+    await runGateCode({
+      changeDir: change,
+      projectRoot: root,
+      skipStateCheck: true,
+      sealReviewFn: async () => ({ verdict: 'PASS', trust_score: 100, blocking_issues: [], next_action: 'none' }),
+    })
+    expect(existsSync(dir) ? readdirSync(dir).length : 0).toBe(0)
+    expect(readLatestVerdicts(change).code?.verdict).toBe('PASS')
+  }, 90000)
 })
