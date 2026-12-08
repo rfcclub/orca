@@ -167,16 +167,62 @@ export interface LatestVerdicts {
   plan?: { verdict: GateVerdict; trust_score?: number }
 }
 
-/** Latest code verdict and latest plan verdict of a change; plan records carry `kind: "plan"`. */
+/** Numeric-prefix ordering so timestamp filenames sort chronologically across digit-width boundaries. */
+function compareVerdictFiles(a: string, b: string): number {
+  const ma = /^(\d+)/.exec(a)
+  const mb = /^(\d+)/.exec(b)
+  if (ma && mb) {
+    const diff = Number(ma[1]) - Number(mb[1])
+    if (diff !== 0) return diff
+  }
+  return a.localeCompare(b)
+}
+
+/**
+ * Verdict severity order derived directly from pipeline-gate.ts decision precedence:
+ * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, escalates at >=3) < ESCALATE_TO_REVIEWER (3, immediate escalate) < BLOCK (4, immediate HOLD).
+ * Unknown verdicts default to 4 (HOLD) so they are never silently dropped.
+ */
+const VERDICT_SEVERITY: Readonly<Record<string, number>> = {
+  PASS: 0,
+  PASS_WITH_WARNINGS: 1,
+  REVISE: 2,
+  ESCALATE_TO_REVIEWER: 3,
+  BLOCK: 4,
+}
+
+function verdictSeverity(verdict: string | undefined): number {
+  return verdict === undefined ? -1 : (VERDICT_SEVERITY[verdict] ?? 4)
+}
+
+/**
+ * Latest code verdict and latest plan verdict of a change; plan records carry `kind: "plan"`.
+ * A change-level record (no task_id) always sets latest.code as on base. Before any change-level
+ * record exists, a nested task record sets latest.code only if its verdict is BLOCK (leaving
+ * task-only PASS/PASS_WITH_WARNINGS/REVISE ungated -> HOLD). Once a change-level record exists,
+ * a nested task record replaces latest.code only when its verdict is strictly more severe.
+ */
 export function readLatestVerdicts(changeDir: string): LatestVerdicts {
   const verdictDir = join(changeDir, '.harness', 'gate-verdicts')
   if (!existsSync(verdictDir)) return {}
   const latest: LatestVerdicts = {}
-  for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort()) {
+  let hasChangeLevel = false
+  for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
     const record = JSON.parse(readFileSync(join(verdictDir, file), 'utf-8'))
     if (record.verdict !== undefined) record.verdict = normalizeGateVerdict(record.verdict)
-    if (record.kind === 'plan') latest.plan = record
-    else latest.code = record
+    if (record.kind === 'plan') {
+      latest.plan = record
+    } else if (!record.task_id) {
+      hasChangeLevel = true
+      latest.code = record
+    } else if (!hasChangeLevel) {
+      if ((record.verdict === 'BLOCK' || record.verdict === 'ESCALATE_TO_REVIEWER') &&
+          verdictSeverity(record.verdict) > verdictSeverity(latest.code?.verdict)) {
+        latest.code = record
+      }
+    } else if (verdictSeverity(record.verdict) > verdictSeverity(latest.code?.verdict)) {
+      latest.code = record
+    }
   }
   return latest
 }

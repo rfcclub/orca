@@ -4,6 +4,7 @@ import { basename, join, resolve } from 'path'
 import { readPhaseJson, sha256File, LIFECYCLE } from './phase-json.js'
 import type { Phase, PhaseJson } from './types.js'
 import { reviewedCodeDiff } from './code-diff.js'
+import { readLatestVerdicts } from './gate-plan.js'
 
 export class TransitionGuard {
   constructor(private changeDir: string) {}
@@ -12,6 +13,13 @@ export class TransitionGuard {
     if (skip) {
       console.warn('⚠  --skip-state-check active — phase enforcement bypassed')
       return
+    }
+
+    if (target === 'finish') {
+      const latestCode = readLatestVerdicts(this.changeDir).code
+      if (latestCode?.verdict === 'BLOCK' || latestCode?.verdict === 'ESCALATE_TO_REVIEWER') {
+        throw new Error(`latest gate-code receipt is ${latestCode.verdict}; cannot finish on a stale PASS`)
+      }
     }
 
     let pj: PhaseJson
