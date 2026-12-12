@@ -375,15 +375,30 @@ verdict.blocking_issues      // must-fix issues, if any
 ```
 
 Real verdict thresholds (this is what `gate-code`'s printed verdict
-maps to):
+maps to). SEAL itself may still name the 30–49 band `ESCALATE_TO_REVIEWER`
+(or `ESCALATE_TO_HUMAN` in older builds); Orca reads both, including stored
+verdict files, as `REQUEST_REVIEWERS`:
 
 | Verdict | Trust Score | What Orca does |
 |---|---|---|
 | `PASS` | ≥ 85 | `gate-code` exits 0 — proceed to `verify` |
 | `PASS_WITH_WARNINGS` | 70–84 | exits 0, prints advisory notes (e.g. `SPEC_UNTESTED`) |
 | `REVISE` | 50–69 | exits non-zero — `blocking_issues` names what to fix |
-| `ESCALATE_TO_REVIEWER` | 30–49 | hand the evidence to an independent reviewer before continuing |
+| `REQUEST_REVIEWERS` | 30–49 | not a stop and not a wait for a human: commit, push and open or update the PR; the push requests review. Never PASS, SHIP or a merge |
 | `BLOCK` | < 30, or a hard rule (see below) | exits non-zero — do not proceed |
+
+Every `gate-code` verdict file records `applies_to`: the `base` commit the
+reviewed working-tree change was based on and its `diff_sha256`, so a review
+can be tied to that exact change. A `REQUEST_REVIEWERS` verdict file also holds
+`review_request`, built only from what gate-code already has (no network call,
+no message to anyone): for each reason the finding, rule, severity, a bounded
+evidence excerpt and the question the reviewer has to answer; what was not
+verified (SEAL assumptions and advisory notes, self-check limitations and
+unresolved assumptions); the test commands with their exit codes and output
+hashes; the build result; and the next action. It never copies the code or the
+diff (the pull request against the base is the diff). A cut excerpt says where
+the full text is, at most 20 items of a kind are kept, and a missing item is
+written as `unknown`.
 
 A handful of hard rules `BLOCK`/`ESCALATE` regardless of trust score —
 the ones most likely to fire inside a Orca-driven change:

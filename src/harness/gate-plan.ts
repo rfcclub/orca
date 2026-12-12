@@ -234,14 +234,14 @@ function compareVerdictFiles(a: string, b: string): number {
 
 /**
  * Verdict severity order derived directly from pipeline-gate.ts decision precedence:
- * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, HOLD; escalates at >=3) < ESCALATE_TO_REVIEWER (3, immediate escalate) < BLOCK (4, immediate HOLD).
+ * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, HOLD; escalates at >=3) < REQUEST_REVIEWERS (3, immediate escalate) < BLOCK (4, immediate HOLD).
  * Unknown verdicts default to 4 (HOLD) so they are never silently dropped.
  */
 const VERDICT_SEVERITY: Readonly<Record<string, number>> = {
   PASS: 0,
   PASS_WITH_WARNINGS: 1,
   REVISE: 2,
-  ESCALATE_TO_REVIEWER: 3,
+  REQUEST_REVIEWERS: 3,
   BLOCK: 4,
 }
 
@@ -302,7 +302,7 @@ export function readLatestVerdicts(changeDir: string): LatestVerdicts {
         latest.code = effective
       } else if ((failing || hasChangeLevel) &&
                  verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
-        // A failing task receipt (REVISE, ESCALATE_TO_REVIEWER, BLOCK, invalid) raises the verdict the
+        // A failing task receipt (REVISE, REQUEST_REVIEWERS, BLOCK, invalid) raises the verdict the
         // same way whether or not a change-level receipt came before it. A passing task receipt never
         // stands in for a missing change-level verdict and never lowers one.
         latest.code = effective

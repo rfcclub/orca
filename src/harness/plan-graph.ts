@@ -168,6 +168,24 @@ export function nextTask(plan: PlanJson, outcome: (task: PlanTask) => TaskOutcom
   return { kind: 'blocked', reasons }
 }
 
+/**
+ * Open tasks of a graph plan whose predecessors are all done (or skipped across an accepting edge),
+ * in plan order: the tasks that may run at the same time now. Started tasks are included. Empty for a
+ * legacy plan, which always runs in order.
+ */
+export function readyTasks(plan: PlanJson, outcome: (task: PlanTask) => TaskOutcome): PlanTask[] {
+  if (!isDagPlan(plan)) return []
+  const byId = new Map(plan.tasks.map(t => [t.id, t]))
+  return plan.tasks.filter(task => {
+    const own = outcome(task)
+    if (own === 'done' || own === 'skipped') return false
+    return taskEdges(task).every(edge => {
+      const state = outcome(byId.get(edge.task)!)
+      return state === 'done' || (state === 'skipped' && edge.accept_skipped)
+    })
+  })
+}
+
 /** Groups of tasks that could run at the same time, in order: each wave depends only on earlier waves. */
 export function planWaves(plan: PlanJson): string[][] {
   if (!isDagPlan(plan)) return plan.tasks.map(t => [t.id])

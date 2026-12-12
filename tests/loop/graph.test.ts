@@ -222,3 +222,71 @@ describe('orca task skip', () => {
     } finally { f.clean(); }
   });
 });
+
+describe('orca loop --parallel on a graph plan (#17 slice 2)', () => {
+  const graph = [{ id: 'IFACE' }, { id: 'A', depends_on: ['IFACE'] }, { id: 'B', depends_on: ['IFACE'] },
+    { id: 'JOIN', depends_on: ['A', 'B'] }];
+
+  it('runs the attempts of ready tasks at the same time, then GREEN and gates one at a time', async () => {
+    const f = fixture(graph);
+    try {
+      const api = await import(controllerPath);
+      // A's attempt only finishes once B's attempt has started: run in order, this would never settle.
+      let releaseA!: () => void;
+      const bStarted = new Promise<void>(r => { releaseA = r; });
+      const attempt = async (id: string) => {
+        f.calls.push('attempt:' + id);
+        if (id === 'B') releaseA();
+        if (id === 'A') await Promise.race([bStarted, new Promise((_, no) => setTimeout(() => no(new Error('A ran alone')), 2000))]);
+        f.calls.push('attempted:' + id);
+        return { status: 'complete' };
+      };
+      const result = await api.runLoop({ ...f.options, parallel: 2 }, { ...f.deps, attempt });
+      expect(result.status, result.reason).toBe('complete');
+      const middle = f.calls.slice(f.calls.indexOf('gate:IFACE') + 1, f.calls.indexOf('start:JOIN'));
+      expect(middle).toEqual(['start:A', 'start:B', 'attempt:A', 'attempt:B', 'attempted:B', 'attempted:A',
+        'complete:A', 'gate:A', 'complete:B', 'gate:B']);
+      const events = readFileSync(join(f.dir, '.harness/loop-events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+      expect(events.filter(e => e.kind === 'batch').map(e => e.detail.tasks)).toEqual([['A', 'B']]);
+    } finally { f.clean(); }
+  });
+
+  it('waits for the whole batch before stopping, and resume finishes the task that reached GREEN', async () => {
+    const f = fixture(graph);
+    try {
+      const api = await import(controllerPath);
+      // A comes first in plan order and fails; B reaches GREEN. Resume must finish B before retrying A.
+      const attempt = async (id: string) => { f.calls.push('attempt:' + id); return { status: id === 'A' ? 'invalid' : 'complete', reason: 'bad driver output' }; };
+      const stopped = await api.runLoop({ ...f.options, parallel: 2 }, { ...f.deps, attempt });
+      expect(stopped.status).toBe('stopped');
+      expect(stopped.reason).toBe('bad driver output');
+      const state = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
+      expect(state.stages).toMatchObject({ IFACE: 'done', A: 'apply', B: 'complete' });
+      f.calls.length = 0;
+      expect((await api.runLoop({ ...f.options, parallel: 2 }, f.deps)).status).toBe('complete');
+      expect(f.calls.slice(0, 3)).toEqual(['complete:B', 'gate:B', 'attempt:A']);
+    } finally { f.clean(); }
+  });
+
+  it('never starts more tasks than the task budget allows', async () => {
+    const f = fixture([{ id: 'A' }, { id: 'B' }, { id: 'C' }]);
+    try {
+      const api = await import(controllerPath);
+      f.options.budgets.maxTasks = 2;
+      const result = await api.runLoop({ ...f.options, parallel: 3 }, f.deps);
+      expect(result.reason).toBe('Task budget exhausted');
+      expect(starts(f.calls)).toEqual(['A', 'B']);
+    } finally { f.clean(); }
+  });
+
+  it('refuses --parallel on a legacy plan', async () => {
+    const f = fixture([{ id: 'A' }, { id: 'B' }], null);
+    try {
+      const api = await import(controllerPath);
+      const result = await api.runLoop({ ...f.options, parallel: 2 }, f.deps);
+      expect(result.status).toBe('stopped');
+      expect(result.reason).toMatch(/--parallel needs a graph plan/);
+      expect(f.calls).toEqual([]);
+    } finally { f.clean(); }
+  });
+});

@@ -117,15 +117,49 @@ describe('#36 escalation from SEAL', () => {
     expect([...KNOWN_GATE_VERDICTS]).toEqual([...GATE_VERDICTS])
   })
 
-  it('records a SEAL ESCALATE_TO_HUMAN as ESCALATE_TO_REVIEWER and finish reports the escalation, not BLOCK', async () => {
+  it('records a SEAL ESCALATE_TO_HUMAN as REQUEST_REVIEWERS and finish reports the escalation, not BLOCK', async () => {
     const { root, change } = project()
     const result = await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true,
       sealReviewFn: async () => ({ verdict: 'ESCALATE_TO_HUMAN', trust_score: 40, blocking_issues: [], next_action: 'ask' }) })
-    expect(result.verdict).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.verdict).toBe('REQUEST_REVIEWERS')
     const latest = readLatestVerdicts(change).code
-    expect(latest?.verdict).toBe('ESCALATE_TO_REVIEWER')
+    expect(latest?.verdict).toBe('REQUEST_REVIEWERS')
     expect(latest?.invalid_receipt).toBeUndefined()
-    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/ESCALATE_TO_REVIEWER/)
+    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/REQUEST_REVIEWERS/)
+  })
+})
+
+describe('#13 review request record', () => {
+  it('records base, diff, findings, what is not verified and the tests for a REQUEST_REVIEWERS verdict, without the diff', async () => {
+    const { root, change } = project('export const v = 2; // SECRET_DIFF_MARKER\n')
+    const long = 'x'.repeat(2000)
+    await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true,
+      sealReviewFn: async () => ({ verdict: 'ESCALATE_TO_REVIEWER', trust_score: 40, next_action: 'ask',
+        blocking_issues: [{ type: 'SCOPE_RISK', severity: 'MEDIUM', rule_id: 'AX501', evidence: long }],
+        assumptions_detected: ['L2 review not run'] }) })
+    const receipt = latestReceipt(join(change, '.harness/gate-verdicts'))
+    const head = git(root, 'rev-parse', 'HEAD').trim()
+    expect(receipt.applies_to).toEqual({ base: head, diff_sha256: receipt.bound_diff_sha256 })
+    const r = receipt.review_request
+    expect(r.applies_to).toEqual(receipt.applies_to)
+    expect(r.reasons).toHaveLength(1)
+    expect(r.reasons[0]).toMatchObject({ finding: 'SCOPE_RISK', rule_id: 'AX501', severity: 'MEDIUM' })
+    expect(r.reasons[0].evidence.text.length).toBeLessThan(long.length)
+    expect(r.reasons[0].evidence.truncated).toMatchObject({ original_chars: 2000 })
+    expect(r.reasons[0].question).toMatch(/AX501/)
+    expect(r.not_verified).toEqual([{ text: 'L2 review not run' }])
+    expect(r.tests).toEqual([expect.objectContaining({ command: 'npm test', exit_code: 0 })])
+    expect(r.build).toBe('unknown')
+    expect(r.next_action).toMatch(/commit, push and open or update the pull request/)
+    expect(JSON.stringify(r)).not.toContain('SECRET_DIFF_MARKER')
+  })
+
+  it('carries base and diff on every verdict, and a review request only on REQUEST_REVIEWERS', async () => {
+    const { root, change } = project()
+    await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true, sealReviewFn: PASS })
+    const receipt = latestReceipt(join(change, '.harness/gate-verdicts'))
+    expect(receipt.applies_to.base).toMatch(/^[0-9a-f]{40}$/)
+    expect(receipt.review_request).toBeUndefined()
   })
 })
 

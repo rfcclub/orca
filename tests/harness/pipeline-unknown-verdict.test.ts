@@ -22,6 +22,6 @@ it('unknown-plan-verdict: an unrecognised plan verdict holds the pipeline', () =
 
 it('known-verdicts: known names and the old escalation name keep their decisions', () => {
   expect(runPipelineGate([{ verdict: 'PASS', change: 'a' }]).decision).toBe('SHIP')
-  expect(runPipelineGate([{ verdict: 'ESCALATE_TO_HUMAN' as never, change: 'a' }]).decision).toBe('ESCALATE_TO_REVIEWER')
+  expect(runPipelineGate([{ verdict: 'ESCALATE_TO_HUMAN' as never, change: 'a' }]).decision).toBe('REQUEST_REVIEWERS')
   expect(runPipelineGate([{ verdict: 'PASS_WITH_WARNINGS', change: 'a', plan: { verdict: 'PASS', required: true } }]).decision).toBe('SHIP')
 })

@@ -7,12 +7,13 @@ import { readPhaseJson, recordGateVerdict, sha256String } from './phase-json.js'
 import { readPlanJson } from './plan-json.js'
 import { TransitionGuard } from './transition-guard.js'
 import { reviewedCodeDiff, reviewedCodeFiles, reviewedCodeHead } from './code-diff.js'
+import { buildReviewRecord } from './review-request.js'
 import { selectTestEvidence, type TestEvidence } from './test-evidence.js'
 import { recheckPendingPath } from './gate-plan.js'
 import { parseSpec } from '../spec/parser.js'
 import { readApprovedSpecSource } from '../verify/spec-source.js'
 import { createPropertySealBridge } from './property-seal.js'
-import { GATE_VERDICTS, LEGACY_ESCALATION, normalizeGateVerdict, type GateVerdict, type VerdictEntry } from './types.js'
+import { GATE_VERDICTS, LEGACY_ESCALATIONS, normalizeGateVerdict, REQUEST_REVIEWERS_NEXT_ACTION, type GateVerdict, type VerdictEntry } from './types.js'
 import { executeTests, sourceBinding, validateExecutionReceipt, type ExecutionReceipt } from '../verify/execution.js'
 import { readTestContract } from '../verify/change.js'
 import { replayTests } from '../verify/replay.js'
@@ -44,7 +45,7 @@ interface SealReviewPayload {
 
 const BUG_FIX_PATTERN = /\b(fix(?:ed)?|bug|defect|regression)\b/i
 // SEAL may still answer with the legacy escalation name; it is normalized before anything is recorded.
-const VALID_SEAL_VERDICTS: ReadonlySet<string> = new Set<string>([...GATE_VERDICTS, LEGACY_ESCALATION])
+const VALID_SEAL_VERDICTS: ReadonlySet<string> = new Set<string>([...GATE_VERDICTS, ...LEGACY_ESCALATIONS])
 
 /** The blocking issue a fail-closed BLOCK receipt carries. */
 interface FailClosedIssue { type: string; severity: string; rule_id: string; next_action: string }
@@ -128,7 +129,7 @@ function validateSealReviewPayload(raw: unknown): { ok: true; value: SealReviewP
  * Option B-prime monotonic TW203 enforcement: Orca may only add strictness and never
  * removes a SEAL finding or weakens a SEAL verdict. When a bug-fix diff has non-empty
  * test_log and Orca's own live base/head replay is absent or invalid, B-prime produces
- * BLOCK (tightening PASS, PASS_WITH_WARNINGS, and REVISE; preserving ESCALATE_TO_REVIEWER
+ * BLOCK (tightening PASS, PASS_WITH_WARNINGS, and REVISE; preserving REQUEST_REVIEWERS
  * and BLOCK) with a stated reason and records the original SEAL verdict in evidence.
  */
 function enforceMonotonicTw203(
@@ -549,6 +550,23 @@ export async function runGateCode(opts: {
     },
   }
 
+  // The commit the reviewed working-tree change was based on; with the diff hash it ties a review to
+  // the exact change. A repository with no commit yet has no base to name.
+  const base = reviewedHead ?? (() => { try { return reviewedCodeHead(opts.changeDir) } catch { return undefined } })()
+  const appliesTo = { base: base ?? 'unknown', diff_sha256: diffSha256 }
+  const reviewRequest = verdictEntry.verdict === 'REQUEST_REVIEWERS' ? buildReviewRecord({
+    base,
+    diffSha256,
+    blockingIssues: resultWithProbe.result.blocking_issues,
+    advisoryNotes: resultWithProbe.result.advisory_notes,
+    assumptions: (resultWithProbe.result as Record<string, unknown>).assumptions_detected as string[] | undefined,
+    knownLimitations: selfCheck.known_limitations,
+    unresolvedAssumptions: selfCheck.unresolved_assumptions,
+    testRecords: testEvidence.records,
+    nextAction: REQUEST_REVIEWERS_NEXT_ACTION,
+    fullTextIn: 'this verdict file (blocking_issues, advisory_notes, assumptions_detected) or self-check.md',
+  }) : undefined
+
   // Commit all required state before clearing the pending recheck marker (and before exposing
   // a new PASS receipt): Lightweight trust memory -> phase.json -> verdict receipt -> clear marker.
   // If any write fails, the pending marker remains on disk (keeping finish and gate-pipeline blocked)
@@ -564,7 +582,8 @@ export async function runGateCode(opts: {
     const verdictDir = join(opts.changeDir, '.harness', 'gate-verdicts')
     mkdirSync(verdictDir, { recursive: true })
     writeFileSync(join(verdictDir, `${nextVerdictTimestamp(verdictDir)}.json`), JSON.stringify({ ...resultWithProbe.result, ...verdictEntry,
-      reviewed_files, regression_evidence: Boolean(regression),
+      reviewed_files, regression_evidence: Boolean(regression), applies_to: appliesTo,
+      ...(reviewRequest ? { review_request: reviewRequest } : {}),
       ...(originalSealVerdict ? { original_seal_verdict: originalSealVerdict } : {}),
       ...(lightweight ? {
         spec_source: { source: lightweight.source, sha256: lightweight.sha256 },
