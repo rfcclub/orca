@@ -134,10 +134,28 @@ never executes still passes it. So each passing Maven assertion in the receipt
 carries `evidence: method-pass`, which means JUnit saw the method return without
 a failure, and nothing more.
 
+Method-pass GREEN is weaker than a witnessed check, so it does not pass the
+gate unless the project opts in:
+
+```yaml
+tdd:
+  framework: junit-maven
+  accept_method_pass: true
+```
+
+Without that line a run whose passes rest on method-pass evidence is
+inconclusive, and a receipt made under the opt-in stops validating once the line
+is removed. Runners that see each check run (vitest, bun, python-unittest) are
+not affected.
+
 The receipt keeps a summary of the Surefire reports, not the reports: each
-testcase's class, name, status and a failure line of at most 2,000 characters,
-and the suite totals. Surefire XML can hold system properties, environment
-values and captured test output, so it is read locally and never saved. `--base` replay
+testcase's class, name, status, a failure line that names only the kind and the
+exception type (`AssertionError: org.opentest4j.AssertionFailedError`, never the
+message), and the suite totals. Surefire XML can hold system properties,
+environment values and captured test output, and a failure message or Maven's
+console can quote any value a test touched, so none of these is saved: the
+receipt's command `stdout` and `stderr` are empty. `orca verify` prints the end
+of Maven's console when a run fails, without saving it. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.

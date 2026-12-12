@@ -36,7 +36,7 @@ ${body}
 `;
 const ADDS = `  @Test void CALC_001_adds() { assertEquals(5, Calc.add(2, 3)); }`;
 
-function project(files: Record<string, string>, framework: string | null = 'junit-maven'): string {
+function project(files: Record<string, string>, framework: string | null = 'junit-maven', acceptMethodPass = true): string {
   const root = mkdtempSync(join(tmpdir(), 'orca-maven-'));
   roots.push(root);
   const all = { 'pom.xml': POM, '.gitignore': 'target/\n', 'src/main/java/demo/Calc.java': calc('return a + b;'), ...files };
@@ -46,7 +46,8 @@ function project(files: Record<string, string>, framework: string | null = 'juni
   }
   if (framework) {
     mkdirSync(join(root, 'openspec'), { recursive: true });
-    writeFileSync(join(root, 'openspec/config.yaml'), `schema: spec-driven\ntdd:\n  framework: ${framework}\n`);
+    writeFileSync(join(root, 'openspec/config.yaml'),
+      `schema: spec-driven\ntdd:\n  framework: ${framework}\n${acceptMethodPass ? '  accept_method_pass: true\n' : ''}`);
   }
   git(root, ['init', '-q']);
   git(root, ['add', '.']);
@@ -121,7 +122,7 @@ describe('JAVA-002 report reading', () => {
       report(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"><failure type="org.opentest4j.AssertionFailedError" message="expected: &lt;5&gt;"><![CDATA[org.opentest4j.AssertionFailedError: expected: <5>]]></failure><system-out><![CDATA[log]]></system-out></testcase>`,
         'tests="1" failures="1" errors="0" skipped="0"'), 1);
     expect(r.outcome, r.reasons.join()).toBe('red');
-    expect(r.assertions[0].failures[0]).toBe('AssertionError: org.opentest4j.AssertionFailedError: expected: <5>');
+    expect(r.assertions[0].failures[0]).toBe('AssertionError: org.opentest4j.AssertionFailedError');
   });
   it('keeps report metadata and captured output out of the saved report', () => {
     const secret = 'synthetic-private-value-7f3a';
@@ -134,8 +135,12 @@ describe('JAVA-002 report reading', () => {
     expect(r.outcome, r.reasons.join()).toBe('green');
   });
 
-  it('bounds a long failure message', () => {
-    const saved = report(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"><failure type="org.opentest4j.AssertionFailedError" message="${'x'.repeat(10000)}"/></testcase>`,
+  it('saves the failure type without its message, bounded', () => {
+    const marker = 'synthetic-private-value-c41e';
+    const kept = report(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"><failure type="org.opentest4j.AssertionFailedError" message="expected ${marker}"/></testcase>`,
+      'tests="1" failures="1" errors="0" skipped="0"');
+    expect(kept).not.toContain(marker);
+    const saved = report(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"><failure type="org.${'x'.repeat(10000)}"/></testcase>`,
       'tests="1" failures="1" errors="0" skipped="0"');
     expect(saved.length).toBeLessThan(3000);
     expect(mavenEvidence(root(), [{ id: 'CALC-001', test: TEST }], saved, 1).assertions[0].failures[0]).toMatch(/\[truncated\]$/);
@@ -152,7 +157,7 @@ describe.skipIf(!hasMaven)('junit-maven runner', () => {
   it('[JAVA-003] runs a passing JUnit 5 test to GREEN and binds Maven, the test bytes and the source', async () => {
     const root = project({ [TEST]: testClass(`${ADDS}\n  @Test void other() { assertTrue(true); }`) });
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
-    expect(receipt.outcome, JSON.stringify(receipt.reasons) + receipt.command.stdout.slice(-2000)).toBe('green');
+    expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
     expect(receipt.runner.framework).toBe('junit-maven');
     expect(receipt.runner.version).toMatch(/Apache Maven/);
     expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'CALC_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
@@ -216,18 +221,44 @@ describe.skipIf(!hasMaven)('junit-maven runner', () => {
     expect(existsSync(join(root, 'node_modules'))).toBe(false);
   }, 300000);
 
-  it('[JAVA-009] saves no Surefire metadata and labels a pass whose assertion never ran as method-pass', async () => {
+  it('[JAVA-009] keeps a pass whose assertion never ran from GREEN unless the project opts into method-pass', async () => {
     const secret = 'synthetic-private-value-91c2';
-    const root = project({
+    const files = {
       'pom.xml': POM.replace('<version>3.5.2</version></plugin>',
         `<version>3.5.2</version><configuration><systemPropertyVariables><orca.private>${secret}</orca.private></systemPropertyVariables></configuration></plugin>`),
       // The assertion is in the body, so the scan sees it, but the branch never runs.
       [TEST]: testClass(`  @Test void CALC_001_adds() { if (Calc.add(2, 3) == 99) { assertEquals(1, 2); } }`),
-    });
+    };
+    const strict = project(files, 'junit-maven', false);
+    const refused = await run(strict, [{ id: 'CALC-001', test: TEST }]);
+    expect(refused.outcome).toBe('inconclusive');
+    expect(refused.reasons.join()).toMatch(/CALC-001: the runner saw the test method pass but not that a check ran in it \(method-pass\); set tdd.accept_method_pass: true/);
+    expect(JSON.stringify(refused)).not.toContain(secret);
+    expect((await execution()).validateExecutionReceipt(strict, refused)).toBe(false);
+
+    const root = project(files);
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('green');
     expect(receipt.assertions[0].evidence).toBe('method-pass');
     expect(JSON.stringify(receipt)).not.toContain(secret);
+    expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
+    // A receipt made under the opt-in stops validating once the project drops it.
+    writeFileSync(join(root, 'openspec/config.yaml'), 'schema: spec-driven\ntdd:\n  framework: junit-maven\n');
+    expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(false);
+  }, 300000);
+
+  it('[JAVA-010] saves neither an assertion message nor console output in the receipt', async () => {
+    const marker = 'synthetic-private-value-5d8b';
+    const root = project({ 'src/main/java/demo/Calc.java': calc('return a - b;'),
+      [TEST]: testClass(`  @Test void CALC_001_adds() { System.out.println("out ${marker}"); System.err.println("err ${marker}");
+    assertEquals(5, Calc.add(2, 3), "message ${marker}"); }`) });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('red');
+    expect(receipt.assertions[0].failures).toEqual(['AssertionError: org.opentest4j.AssertionFailedError']);
+    expect(JSON.stringify(receipt)).not.toContain(marker);
+    expect(receipt.command.stdout).toBe('');
+    // The console is still there for this process to show.
+    expect(`${receipt.diagnostics?.stdout}${receipt.diagnostics?.stderr}`).toContain(marker);
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
   }, 180000);
 
