@@ -2,9 +2,9 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Three runners are supported, chosen by `tdd.framework` in
+Orca itself. Four runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
-needs a local Vitest installation), `bun` and `junit-maven`. Any other value is
+needs a local Vitest installation), `bun`, `junit-maven` and `go-test`. Any other value is
 refused before a runner starts.
 
 ## Bun
@@ -81,6 +81,40 @@ another method is not seen, and that test stays inconclusive. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.
+
+## Go
+
+```yaml
+tdd:
+  framework: go-test
+```
+
+Orca runs `go` from `PATH` (or `ORCA_GO`, an absolute path) directly, never
+through a shell, from a project with `go.mod` at its root. It binds the
+binary's real path and sha256, `go version` and `GOROOT`. It sets
+`GOTOOLCHAIN=local`, so a `toolchain` line in `go.mod` cannot switch to a Go
+other than the one bound, and it drops `GOFLAGS` from the host. Tested with
+Go 1.24. Only a single module at the project root is supported.
+
+A mapped `test` must be a `_test.go` file; its directory is the package. Orca
+reads the file first and finds the top-level `func TestX(t *testing.T)` the
+scenario names: an exact `assertion` (`TestAdd`, or a subtest in Go's form,
+`TestAdd/case_one`), or the one test whose name carries the scenario id with
+every character a Go name cannot hold turned into `_` (`CALC-001` is
+`TestCALC_001_adds`). The function must be declared in that file. Orca then
+runs `go test -json -count=1 -run=^(<names>)$ <packages>`, so other tests in
+the package do not run, and reads the `go test -json` events, which are kept
+in the receipt. When no function matches, `go test` is not started.
+
+Go has no assertion type, so a failure reported by the test itself (`t.Error`,
+`t.Fatal`, `t.Fail` and the like, shown as a `file_test.go:N:` line) is the
+assertion failure that makes RED. A panic, a timeout, a build failure, a
+skipped test or a package that never finishes is inconclusive. A passing test
+is GREEN only when its function body calls `t.Error…`, `t.Fatal…`, `t.Fail…`
+or a testify `assert.`/`require.` helper; a check made only in a helper
+function is not seen. `--base` replay runs in the base checkout and needs no
+`node_modules`; a replay harness may include other `_test.go` files and
+`testdata/`. Property receipts are refused.
 
 ## Assertion mapping
 
