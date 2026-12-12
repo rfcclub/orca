@@ -13,6 +13,7 @@ import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, vali
   type ExecutionReceipt, type TestSelection } from './execution.js';
 import { replayTests } from './replay.js';
 import { bunRunnerIdentity } from './bun.js';
+import { mavenRunnerIdentity, MAVEN_FRAMEWORK } from './maven.js';
 import { readApprovedSpecSource, type SpecSourceBinding } from './spec-source.js';
 
 const mappingSchema = z.object({
@@ -131,6 +132,10 @@ export function checkChangeEvidence(root: string, changeDir: string, name: strin
       const bun = bunRunnerIdentity();
       if (frameworkOf(root) !== 'bun' || bun.entry !== execution.runner.entry || bun.sha256 !== execution.runner.sha256 ||
           bun.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
+    } else if (execution.runner.framework === MAVEN_FRAMEWORK) {
+      const maven = mavenRunnerIdentity();
+      if (frameworkOf(root) !== MAVEN_FRAMEWORK || maven.entry !== execution.runner.entry || maven.sha256 !== execution.runner.sha256 ||
+          maven.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
     } else {
       const packagePath = createRequire(join(root, 'package.json')).resolve('vitest/package.json');
       const runner = realpathSync(join(dirname(packagePath), 'vitest.mjs'));
