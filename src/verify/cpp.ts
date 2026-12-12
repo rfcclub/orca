@@ -280,12 +280,35 @@ const ctestSchema = z.object({ tests: z.array(z.object({ name: z.string(), comma
   properties: z.array(z.object({ name: z.string(), value: z.unknown() })).optional() }).passthrough()) }).passthrough();
 
 /**
- * The ctest test properties Orca can honour: the working directory it runs the binary from, the skip pattern and
- * labels gtest_discover_tests adds (a skip shows in the XML report), and CMake's own bookkeeping.
+ * The ctest test properties Orca can honour: the working directory it runs the binary from, labels, and CMake's own
+ * bookkeeping (DEF_SOURCE_LINE is where the test is defined). SKIP_REGULAR_EXPRESSION is honoured only with the
+ * pattern gtest_discover_tests adds, which Orca applies to each test's own output (see skipTextIn).
  */
-const SUPPORTED_PROPERTIES = new Set(['WORKING_DIRECTORY', 'SKIP_REGULAR_EXPRESSION', 'LABELS', '_BACKTRACE_TRIPLES']);
+const SUPPORTED_PROPERTIES = new Set(['WORKING_DIRECTORY', 'SKIP_REGULAR_EXPRESSION', 'LABELS', '_BACKTRACE_TRIPLES', 'DEF_SOURCE_LINE']);
+/** The SKIP_REGULAR_EXPRESSION gtest_discover_tests sets: ctest counts a test skipped when its output shows this. */
+const GTEST_SKIP_PATTERN = '\\[  SKIPPED \\]';
+const GTEST_SKIP_TEXT = '[  SKIPPED ]';
 
-interface Registered { binary: string; cwd: string; reason?: string }
+interface Registered { binary: string; cwd: string; reason?: string; skipText?: boolean }
+
+/**
+ * Whether ctest would count `name` as skipped while the XML report may not: the default skip pattern in what the
+ * test printed itself (between its `[ RUN      ]` line and its result line), or anywhere on stderr, whose lines
+ * cannot be told apart by test. A GTEST_SKIP result line is left out, because the XML report shows that skip.
+ */
+export function skipTextIn(stdout: string, stderr: string, name: string): boolean {
+  if (stderr.includes(GTEST_SKIP_TEXT)) return true;
+  const lines = stdout.split(/\r?\n/);
+  const start = lines.findIndex(l => l === `[ RUN      ] ${name}`);
+  if (start < 0) return false;
+  for (let i = start + 1; i < lines.length; i++) {
+    // The result line ends the test. A GTEST_SKIP result is in the XML report as a skip already.
+    if (new RegExp(`^\\[\\s*(?:OK|FAILED|SKIPPED)\\s*\\] ${name.replace('.', '\\.')}(?: \\(|$)`).test(lines[i])) return false;
+    if (lines[i].startsWith('[ RUN      ] ')) return false;
+    if (lines[i].includes(GTEST_SKIP_TEXT)) return true;
+  }
+  return false;
+}
 
 /**
  * Each GoogleTest name that ctest registered (gtest_discover_tests or gtest_add_tests), with its binary and
@@ -306,10 +329,15 @@ function discovered(build: string, ctestJson: string): Map<string, Registered[]>
     // gtest_discover_tests adds --gtest_also_run_disabled_tests to every test; DISABLED_ tests are refused before
     // anything runs, so leaving it out changes nothing for a selected test.
     const extra = args.filter(a => a !== filters[0] && a !== '--gtest_also_run_disabled_tests');
-    const unsupported = (test.properties ?? []).map(p => p.name).filter(n => !SUPPORTED_PROPERTIES.has(n));
+    const skip = test.properties?.find(p => p.name === 'SKIP_REGULAR_EXPRESSION')?.value;
+    const skipText = skip !== undefined;
+    const otherSkip = skipText && !(Array.isArray(skip) && skip.length === 1 && skip[0] === GTEST_SKIP_PATTERN);
+    const unsupported = [...(test.properties ?? []).map(p => p.name).filter(n => !SUPPORTED_PROPERTIES.has(n)),
+      ...(otherSkip ? ['a SKIP_REGULAR_EXPRESSION other than gtest_discover_tests\' own'] : [])];
     const reason = extra.length ? `ctest runs ${name} with arguments Orca does not pass (${extra.join(' ')})`
       : unsupported.length ? `ctest sets ${unsupported.join(', ')} on ${name}, which Orca does not apply` : undefined;
-    out.set(name, [...(out.get(name) ?? []), { binary: real, cwd: typeof dir === 'string' ? dir : build, ...(reason ? { reason } : {}) }]);
+    out.set(name, [...(out.get(name) ?? []), { binary: real, cwd: typeof dir === 'string' ? dir : build,
+      ...(skipText ? { skipText } : {}), ...(reason ? { reason } : {}) }]);
   }
   return out;
 }
@@ -361,10 +389,12 @@ export function executeGoogleTests(root: string, selection: TestSelection[]): Ex
           const found = discovered(build, listed.stdout);
           // One run per binary and working directory, so each test runs from the directory ctest registered for it.
           const groups = new Map<string, { binary: string; cwd: string; names: string[] }>();
+          const skipChecked = new Set<string>();
           for (const name of filter) {
             const where = found.get(name) ?? [];
             if (where.length !== 1) { error = `ctest lists ${where.length} tests named ${name}; exactly one is required`; break; }
             if (where[0].reason) { error = where[0].reason; break; }
+            if (where[0].skipText) skipChecked.add(name);
             const key = `${where[0].binary}\0${where[0].cwd}`;
             const entry = groups.get(key) ?? { binary: where[0].binary, cwd: where[0].cwd, names: [] };
             entry.names.push(name);
@@ -377,6 +407,9 @@ export function executeGoogleTests(root: string, selection: TestSelection[]): Ex
               const result = step(binary, [`--gtest_filter=${names.join(':')}`, `--gtest_output=xml:${xml}`, '--gtest_color=no'], cwd, 600000);
               runs.push({ binary: relative(build, binary).split(sep).join('/'), directory: directoryOf(root, build, cwd), filter: names,
                 exit_code: result.status, xml: existsSync(xml) ? readFileSync(xml, 'utf8') : null });
+              // ctest would count such a test skipped, whatever the XML report says, so it is no evidence.
+              const skipped = names.find(n => skipChecked.has(n) && skipTextIn(result.stdout ?? '', result.stderr ?? '', n));
+              if (skipped && !error) error = `ctest would count ${skipped} as skipped: its output shows "${GTEST_SKIP_TEXT}"`;
             }
           }
         }

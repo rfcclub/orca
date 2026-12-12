@@ -297,9 +297,12 @@ binary directly with `--gtest_filter=<names>` and `--gtest_output=xml`, once for
 each binary and working directory, from the `WORKING_DIRECTORY` ctest registered.
 A selected test whose ctest command passes other arguments (besides the
 `--gtest_also_run_disabled_tests` that `gtest_discover_tests` adds), or that sets
-any property other than `WORKING_DIRECTORY`, `SKIP_REGULAR_EXPRESSION` and
-`LABELS` (an `ENVIRONMENT`, fixtures, `DISABLED`, `WILL_FAIL`, a timeout and so
-on), is inconclusive, because Orca would not run it as ctest does. The host's
+any property other than `WORKING_DIRECTORY`, `LABELS`, `DEF_SOURCE_LINE` and
+the `SKIP_REGULAR_EXPRESSION` that `gtest_discover_tests` adds (an `ENVIRONMENT`,
+fixtures, `DISABLED`, `WILL_FAIL`, a timeout, another skip pattern and so on), is
+inconclusive, because Orca would not run it as ctest does. Orca applies that skip
+pattern itself: a test that prints `[  SKIPPED ]` would be skipped by ctest, so
+its run is inconclusive even when the XML report says it passed. The host's
 `GTEST_*` variables are dropped, so repeat, shuffle or fail-fast settings cannot
 change the run.
 

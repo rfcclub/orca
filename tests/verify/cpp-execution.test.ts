@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { combinedExitCode, cppEvidence, declaredTests, summarizeGoogleTest } from '../../src/verify/cpp.js';
+import { combinedExitCode, cppEvidence, declaredTests, skipTextIn, summarizeGoogleTest } from '../../src/verify/cpp.js';
 
 const CMAKE = `cmake_minimum_required(VERSION 3.20)
 project(calc CXX)
@@ -64,6 +64,20 @@ afterEach(() => {
 });
 
 describe('CPP-001 reading test files', () => {
+  it('finds ctest\'s skip text only in the test\'s own lines or on stderr', () => {
+    const out = [
+      '[ RUN      ] Calc.A', '[  SKIPPED ] printed by the test', '[       OK ] Calc.A (0 ms)',
+      '[ RUN      ] Calc.B', 'plain output', '[       OK ] Calc.B (0 ms)',
+      '[ RUN      ] Calc.C', 'tests/calc_test.cpp:9: Skipped', '[  SKIPPED ] Calc.C (0 ms)',
+      '[  PASSED  ] 2 tests.', '[  SKIPPED ] 1 test, listed below:',
+    ].join('\n');
+    expect(skipTextIn(out, '', 'Calc.A')).toBe(true);
+    expect(skipTextIn(out, '', 'Calc.B')).toBe(false);
+    expect(skipTextIn(out, '', 'Calc.C')).toBe(false);
+    expect(skipTextIn(out, '', 'Calc.Missing')).toBe(false);
+    expect(skipTextIn(out, 'warning [  SKIPPED ]', 'Calc.B')).toBe(true);
+  });
+
   it('finds TEST and TEST_F bodies and the lines of their checks, ignoring comments, strings and mock setup', () => {
     const tests = declaredTests(testFile(`// TEST(Fake, Commented) { EXPECT_TRUE(true); }
 TEST(Calc, A) { const char* s = "EXPECT_EQ(1, 2)"; (void)s; }
@@ -287,4 +301,19 @@ ${extra}`;
     expect(refused.outcome).toBe('inconclusive');
     expect(refused.reasons.join()).toMatch(/ctest sets ENVIRONMENT on Calc\.CALC_002_reads_b, which Orca does not apply/);
   }, 300000);
+
+  it('[CPP-009] applies gtest_discover_tests\' skip pattern to each test\'s output and refuses any other skip pattern', async () => {
+    const printsSkip = `TEST(Calc, CALC_001_adds) {\n  std::cout << "[  SKIPPED ] not really" << std::endl;\n  EXPECT_EQ(add(2, 3), 5);\n}`;
+    const root = project({ [TEST]: testFile(`${printsSkip}\n${ADDS.replace('CALC_001_adds', 'CALC_002_adds')}`) });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome).toBe('inconclusive');
+    expect(receipt.reasons.join()).toMatch(/ctest would count Calc\.CALC_001_adds as skipped: its output shows "\[  SKIPPED \]"/);
+    const other = await run(root, [{ id: 'CALC-002', test: TEST }]);
+    expect(other.outcome, JSON.stringify(other.reasons)).toBe('green');
+    const custom = project({ [TEST]: testFile(ADDS), 'CMakeLists.txt': CMAKE.replace('gtest_discover_tests(calc_test)',
+      'gtest_discover_tests(calc_test PROPERTIES SKIP_REGULAR_EXPRESSION "later")') });
+    const refused = await run(custom, [{ id: 'CALC-001', test: TEST }]);
+    expect(refused.outcome).toBe('inconclusive');
+    expect(refused.reasons.join()).toMatch(/a SKIP_REGULAR_EXPRESSION other than gtest_discover_tests' own/);
+  }, 600000);
 });
