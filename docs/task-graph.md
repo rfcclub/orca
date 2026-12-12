@@ -163,9 +163,11 @@ command in `loop.config.json`:
   `change` for the change-level gate). Each prints one JSON object, `{"verdict": "PASS", "summary": "..."}`.
 - The combined verdict is the most severe one: PASS < PASS_WITH_WARNINGS < REVISE < REQUEST_REVIEWERS < BLOCK.
   A reviewer that exits non-zero, times out, or prints anything else counts as BLOCK.
-- Reviewers run before the code gate. When one objects, the loop stops naming it
-  (`Code gate REVISE: reviewer security (missing null check)`) and the code gate does not run, so no
-  passing gate record is left behind. When none objects, the code gate runs as before; a reviewer's
+- Reviewers run before the code gate and, at the last task, before Apply closes. When one objects, the
+  loop stops naming it (`Code gate REVISE: reviewer security (missing null check)`), and neither the code
+  gate nor Apply's close runs, so no passing record is left behind.
+- Their PASS holds only for the exact diff and HEAD the code gate then binds. If either changes while
+  reviewers run or while the gate runs, the loop stops with BLOCK and a rerun reviews the new code. When none objects, the code gate runs as before; a reviewer's
   warning turns a plain PASS into PASS_WITH_WARNINGS.
 - Every reviewer run leaves a receipt in `.harness/loop-commands/`.
 

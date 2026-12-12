@@ -11,12 +11,14 @@ describe('verdict routing (#17 slice 3)', () => {
     expect(mostSevere(['REVISE', 'PASS', 'REQUEST_REVIEWERS'])).toBe('REQUEST_REVIEWERS');
     expect(mostSevere(['ESCALATE_TO_HUMAN'])).toBe('REQUEST_REVIEWERS');
     expect(mostSevere(['PASS', 'SHIP_IT'])).toBe('BLOCK');
+    for (const inherited of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) expect(mostSevere([inherited])).toBe('BLOCK');
   });
 
   it('reads a reviewer verdict and fails closed on anything else', () => {
     expect(readReviewerVerdict(ok('{"verdict":"REVISE","summary":"x"}'))).toEqual({ verdict: 'REVISE', summary: 'x' });
     expect(readReviewerVerdict(ok('{"verdict":"maybe"}')).verdict).toBe('BLOCK');
     expect(readReviewerVerdict(ok('PASS')).verdict).toBe('BLOCK');
+    expect(readReviewerVerdict(ok('{"verdict":"constructor"}')).verdict).toBe('BLOCK');
     expect(readReviewerVerdict({ exit_code: 3, stdout: '{"verdict":"PASS"}', stderr: 'boom' })).toEqual({ verdict: 'BLOCK', summary: 'exited 3: boom' });
     expect(readReviewerVerdict({ exit_code: null, timed_out: true, stdout: '', stderr: '' }).verdict).toBe('BLOCK');
   });
