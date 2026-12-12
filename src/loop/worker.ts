@@ -8,11 +8,19 @@ import type { PlanTask } from '../harness/types.js';
 import { readPlanJson } from '../harness/plan-json.js';
 import { executeTests, validateExecutionReceipt, selectedFile, hashBytes, type ExecutionReceipt } from '../verify/execution.js';
 import { runBounded, safePath, processIdentity } from './process.js';
+import { reviewersSchema, routesSchema } from './routes.js';
 
 const configSchema = z.object({
   pilotfishModule: z.string().min(1), roles: z.record(z.string(), z.string().min(1)),
   driver: z.object({ command: z.string().min(1), args: z.array(z.string()),
     env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]) }).strict(),
+  /** The project's full test suite, run without a shell before a join task's gate (#17), e.g. ["./mvnw", "test"]. */
+  suite: z.object({ command: z.string().min(1), args: z.array(z.string()).default([]),
+    env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]) }).strict().optional(),
+  /** What each failing outcome hands back to the operator (#17 slice 3). */
+  routes: routesSchema.optional(),
+  /** Extra reviewers that see the same diff as the code gate; the most severe verdict wins (#17 slice 3). */
+  reviewers: reviewersSchema.default([]),
 }).strict();
 export type LoopConfig = z.infer<typeof configSchema>;
 export function validateLoopConfig(input: unknown): LoopConfig {

@@ -223,7 +223,7 @@ Workflow commands:
   design <name>           Add design.md to existing change
   plan <name>             Add tasks.md to existing change
   show [name]             Show change details (all changes if no name)
-  verify [name]           Execute local Vitest for required assertion mappings
+  verify [name]           Execute configured runner for required assertion mappings
                           --coverage-only: historical bookkeeping, never execution proof
                           --base <commit> [--harness tests/helper.ts,vitest.config.ts]
                           Replay identical regression tests at base and current source

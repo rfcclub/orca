@@ -1,9 +1,11 @@
 import { z } from 'zod';
 
 const TddConfigSchema = z.object({
-  framework: z.enum(['vitest', 'bun', 'junit-maven', 'jest', 'pytest', 'xunit', 'custom']).default('vitest'),
+  framework: z.enum(['vitest', 'bun', 'python-unittest', 'junit-maven', 'go-test', 'jest', 'pytest', 'xunit', 'custom']).default('vitest'),
   enforce: z.boolean().default(true),
   coverageThreshold: z.number().int().min(0).max(100).default(100),
+  /** Accept GREEN that rests on method-pass evidence (the runner saw the method return, not a check run). */
+  acceptMethodPass: z.boolean().default(false),
   command: z.string().optional(),
 });
 
@@ -98,6 +100,10 @@ export function loadConfig(yamlContent: string | null): OrcaConfig {
     if ('coverage_threshold' in tdd) {
       tdd.coverageThreshold = tdd.coverage_threshold;
       delete tdd.coverage_threshold;
+    }
+    if ('accept_method_pass' in tdd) {
+      tdd.acceptMethodPass = tdd.accept_method_pass;
+      delete tdd.accept_method_pass;
     }
   }
 

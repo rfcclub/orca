@@ -156,6 +156,10 @@ function verifyChange(name: string, opts: VerifyOptions): boolean {
     console.log(`  Unaccepted orca-proposed items: ${unaccepted.join('; ')}`);
   }
   for (const reason of reasons) console.log(`  Evidence: ${reason}`);
+  if (!passed && !redRecorded && execution?.diagnostics) {
+    const lines = `${execution.diagnostics.stdout}\n${execution.diagnostics.stderr}`.trim().split('\n').slice(-40);
+    if (lines.join('')) console.error(`  Runner output (shown here, not saved in the receipt):\n${lines.map(l => `    ${l}`).join('\n')}`);
+  }
   console.log(`  Verdict: ${redRecorded ? 'RED_RECORDED' : expected === 'green' && passed ? coverageOnly ? 'COVERAGE_ONLY_PASS (no tests executed)' : 'PASS' : 'FAIL'}`);
   return accepted;
 }

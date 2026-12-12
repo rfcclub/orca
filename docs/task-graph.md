@@ -127,28 +127,65 @@ Built:
 - The loop waits for the whole batch before stopping on a failed attempt; tasks that
   reached GREEN keep that stage and finish first on resume.
 
-Next:
+### Join tasks
 
-- A task can be marked `"kind": "join"`. Its gate runs the project's full suite through a
-  configured command in `loop.config.json` (`"suite": ["./mvnw", "test"]` for forge,
-  `["pnpm", "exec", "vitest", "run"]` for Orca), so non-JavaScript repositories work.
+A task marked `"kind": "join"` (`orca plan-json add T9 --join --depends-on T1,T2 ...`) brings
+parallel work back together. Before its gate, `orca loop` runs the project's full suite with the
+command in `loop.config.json`:
+
+```json
+"suite": { "command": "./mvnw", "args": ["test"], "env": ["JAVA_HOME", "MAVEN_OPTS"] }
+```
+
+- The suite runs from the project root inside the loop's wall-clock budget. Only `PATH`, `LANG`
+  and the variables named in `env` reach it, so a JVM project lists `JAVA_HOME` and friends.
+- A failing suite stops the loop with `Full suite failed at join T9: ...`. The join stays at its
+  gate, so `orca loop --resume` runs the suite again after the fix.
+- Every run leaves a receipt in `.harness/loop-commands/`.
+- A join must depend on something and cannot be optional; skipping it would skip the suite.
+  A plan with a join and no `suite` in the config is refused before the loop starts.
 - RED/GREEN evidence itself still runs only vitest or bun; a Java project needs #21 before
   `orca loop` can drive it.
 
 ## Slice 3: verdict routing and reviewer fan-out
 
-- A declarative routing table in `loop.config.json` maps outcomes to next steps instead of
-  the hard-coded stops in the controller:
+### Reviewers
 
-  ```json
-  "routes": {
-    "PASS": "continue", "PASS_WITH_WARNINGS": "continue",
-    "REVISE": "retry", "REQUEST_REVIEWERS": "review",
-    "BLOCK": "human", "attempts_exhausted": "hammerhead"
-  }
-  ```
+`loop.config.json` can list up to eight extra reviewers. Each one sees the diff the code gate reviews:
 
-  The table can only make the flow stricter: no route can turn REVISE, REQUEST_REVIEWERS or BLOCK
-  into a merge (see #40, where REVISE stopped shipping).
-- Reviewer fan-out: a gate node can list several reviewers. All run on the same diff;
-  the combined verdict is the most severe one, so one BLOCK holds the change.
+```json
+"reviewers": [
+  { "name": "security", "command": "node", "args": ["review.mjs", "{diffFile}", "{task}"], "env": ["OPENAI_API_KEY"] }
+]
+```
+
+- At every gate, all reviewers run at once on the same diff (`{diffFile}`; `{task}` is the task id, or
+  `change` for the change-level gate). Each prints one JSON object, `{"verdict": "PASS", "summary": "..."}`.
+- The combined verdict is the most severe one: PASS < PASS_WITH_WARNINGS < REVISE < REQUEST_REVIEWERS < BLOCK.
+  A reviewer that exits non-zero, times out, or prints anything else counts as BLOCK.
+- Reviewers run before the code gate. When one objects, the loop stops naming it
+  (`Code gate REVISE: reviewer security (missing null check)`) and the code gate does not run, so no
+  passing gate record is left behind. When none objects, the code gate runs as before; a reviewer's
+  warning turns a plain PASS into PASS_WITH_WARNINGS.
+- Every reviewer run leaves a receipt in `.harness/loop-commands/`.
+
+### Routes
+
+A failing outcome always stops the loop. `routes` chooses what the stop hands back:
+
+```json
+"routes": { "REVISE": "hammerhead", "REQUEST_REVIEWERS": "review", "BLOCK": "human",
+            "attempts_exhausted": "hammerhead", "suite_failed": "hammerhead" }
+```
+
+- `human`: the reason and the resume command (the default for gate verdicts and a failing suite).
+- `review`: the reason, then the next step for reviewers on the pull request.
+- `hammerhead`: a `hammerhead-debug open` command for the task; a failing suite is its own repro
+  (the default for an exhausted attempt budget, as before).
+
+There is no `continue` route, and passing verdicts cannot be routed, so the table can only change what the
+operator is told to do next, never whether a change ships (see #40, where REVISE stopped shipping).
+
+Not built: a `retry` route that sends a REVISE back to the model. A review fix made after GREEN has no RED
+test behind it. The TDD-shaped answer is to turn a REVISE finding into a new task with its own failing test,
+which needs the plan to grow during a run; that is a later slice.

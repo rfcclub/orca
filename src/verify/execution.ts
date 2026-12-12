@@ -7,7 +7,9 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { propertyEvidence, type PropertyContract } from '../property/evidence.js';
 import { bunEvidence, executeBunTests } from './bun.js';
+import { executePythonTests, pythonEvidence } from './python.js';
 import { executeMavenTests, mavenEvidence, MAVEN_FRAMEWORK } from './maven.js';
+import { executeGoTests, goEvidence, GO_FRAMEWORK } from './golang.js';
 import { LEGACY_WORKSPACE_DIR } from '../legacy.js';
 
 export interface TestSelection { id: string; test: string; assertion?: string; property?: PropertyContract }
@@ -17,7 +19,7 @@ export interface ExecutionReceipt {
   outcome: 'green' | 'red' | 'inconclusive';
   source: SourceBinding;
   tests: Record<string, string>;
-  runner: { entry: string; sha256: string; version: string; node_version: string; framework?: 'bun' | 'junit-maven' };
+  runner: { entry: string; sha256: string; version: string; node_version: string; framework?: 'bun' | 'python-unittest' | 'junit-maven' | 'go-test' };
   selection: TestSelection[];
   command: { executable: string; args: string[]; exit_code: number | null; stdout: string; stderr: string };
   report: string;
@@ -25,10 +27,22 @@ export interface ExecutionReceipt {
   property_report?: string;
   property_report_sha256?: string;
   property_invocation?: string;
-  assertions: { id: string; test: string; name: string; status: string; failures: string[] }[];
+  /** evidence 'method-pass': the runner saw the test method pass but cannot see whether an assertion ran in it. */
+  assertions: { id: string; test: string; name: string; status: string; failures: string[]; evidence?: 'method-pass' }[];
   reasons: string[];
   started_at: string;
   finished_at: string;
+  /**
+   * Console output kept for this process only: it is not enumerable, so JSON.stringify leaves it out of every
+   * saved receipt. Runners that set it save empty command stdout and stderr.
+   */
+  diagnostics?: { stdout: string; stderr: string };
+}
+
+/** Attach console output that callers can print but no saved receipt carries. */
+export function withDiagnostics<T extends ExecutionReceipt>(receipt: T, diagnostics: { stdout: string; stderr: string }): T {
+  Object.defineProperty(receipt, 'diagnostics', { value: diagnostics, enumerable: false, configurable: true, writable: true });
+  return receipt;
 }
 
 export const hashBytes = (bytes: string | Buffer): string =>
@@ -114,8 +128,8 @@ function reportEvidence(root: string, selection: TestSelection[], report: string
  * The project's tdd.framework from openspec/config.yaml or orca/config.yaml; vitest when neither sets one.
  * Only that key is read, so placeholders or values elsewhere in the file cannot change how tests execute.
  */
-/** tdd.framework from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
-export function frameworkOf(root: string): string {
+/** A tdd key from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
+function tddSetting(root: string, name: string): string | undefined {
   for (const dir of ['openspec', LEGACY_WORKSPACE_DIR, 'orca']) {
     const path = join(root, dir, 'config.yaml');
     if (!existsSync(path)) continue;
@@ -124,38 +138,73 @@ export function frameworkOf(root: string): string {
       const top = /^(\w+):\s*$/.exec(line.trimEnd());
       if (top) { section = top[1]; continue; }
       if (/^\S/.test(line)) { section = ''; continue; }
-      const key = /^\s+framework:\s*(\S+)\s*$/.exec(line);
+      const key = new RegExp(`^\\s+${name}:\\s*(\\S+)\\s*$`).exec(line);
       if (section === 'tdd' && key) return key[1];
     }
-    return 'vitest';
+    return undefined;
   }
-  return 'vitest';
+  return undefined;
+}
+
+/** tdd.framework from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
+export function frameworkOf(root: string): string {
+  return tddSetting(root, 'framework') ?? 'vitest';
+}
+
+/**
+ * tdd.accept_method_pass: true opts the project into GREEN that rests on method-pass evidence, where the runner saw
+ * the test method return but could not see a check run. Without it such a run is not GREEN.
+ */
+export function acceptsMethodPass(root: string): boolean {
+  return tddSetting(root, 'accept_method_pass') === 'true';
+}
+
+/** The reason method-pass GREEN is refused, or undefined when the receipt does not rest on it or the project opted in. */
+export function methodPassRefusal(root: string, receipt: Pick<ExecutionReceipt, 'outcome' | 'assertions'>): string | undefined {
+  const ids = receipt.assertions.filter(a => a.evidence === 'method-pass').map(a => a.id);
+  if (receipt.outcome !== 'green' || ids.length === 0 || acceptsMethodPass(root)) return undefined;
+  return `${ids.join(', ')}: the runner saw the test method pass but not that a check ran in it (method-pass); ` +
+    'set tdd.accept_method_pass: true to accept that as GREEN';
 }
 
 export function validateExecutionReceipt(root: string, receipt: ExecutionReceipt): boolean {
   try {
     if (receipt.version !== 1 || receipt.report_sha256 !== hashBytes(receipt.report) || receipt.reasons.length) return false;
     const bun = receipt.runner.framework === 'bun';
+    const python = receipt.runner.framework === 'python-unittest';
     const maven = receipt.runner.framework === MAVEN_FRAMEWORK;
-    if ((bun || maven) && receipt.selection.some(s => s.property)) return false;
-    const evidence = (bun ? bunEvidence : maven ? mavenEvidence : reportEvidence)(root, receipt.selection, receipt.report, receipt.command.exit_code);
+    const go = receipt.runner.framework === GO_FRAMEWORK;
+    if ((bun || python || maven || go) && receipt.selection.some(s => s.property)) return false;
+    const evidence = (bun ? bunEvidence : python ? pythonEvidence : maven ? mavenEvidence : go ? goEvidence : reportEvidence)(root, receipt.selection, receipt.report, receipt.command.exit_code);
     if (receipt.selection.some(s => s.property) &&
         (receipt.property_report_sha256 !== hashBytes(receipt.property_report ?? '') ||
          propertyEvidence(root, receipt.selection, receipt.property_report ?? '', receipt.property_invocation, receipt.outcome).length)) return false;
     return evidence.outcome === receipt.outcome && evidence.outcome !== 'inconclusive' &&
-      JSON.stringify(evidence.assertions) === JSON.stringify(receipt.assertions);
+      JSON.stringify(evidence.assertions) === JSON.stringify(receipt.assertions) && !methodPassRefusal(root, receipt);
   } catch { return false; }
 }
 
 /** Invoke the local runner directly; selection and status never come from a shell command. */
 export function executeTests(root: string, selection: TestSelection[]): ExecutionReceipt {
+  const receipt = runTests(root, selection);
+  const refusal = methodPassRefusal(root, receipt);
+  if (refusal) {
+    receipt.outcome = 'inconclusive';
+    receipt.reasons = [...receipt.reasons, refusal];
+  }
+  return receipt;
+}
+
+function runTests(root: string, selection: TestSelection[]): ExecutionReceipt {
   if (selection.length === 0 || new Set(selection.map(s => s.id)).size !== selection.length) {
     throw new Error('Execution needs unique required assertion IDs');
   }
   const framework = frameworkOf(root);
   if (framework === 'bun') return executeBunTests(root, selection);
+  if (framework === 'python-unittest') return executePythonTests(root, selection);
   if (framework === MAVEN_FRAMEWORK) return executeMavenTests(root, selection);
-  if (framework !== 'vitest') throw new Error(`unsupported tdd.framework '${framework}': executable evidence runs vitest, bun or junit-maven`);
+  if (framework === GO_FRAMEWORK) return executeGoTests(root, selection);
+  if (framework !== 'vitest') throw new Error(`unsupported tdd.framework '${framework}': executable evidence runs vitest, bun, python-unittest, junit-maven or go-test`);
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const packagePath = createRequire(join(resolve(root), 'package.json')).resolve('vitest/package.json');
   const packageJson = JSON.parse(readFileSync(packagePath, 'utf8'));
