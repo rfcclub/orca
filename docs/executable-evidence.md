@@ -2,10 +2,10 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Six runners are supported, chosen by `tdd.framework` in
+Orca itself. Seven runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
 needs a local Vitest installation), `bun`, `python-unittest`, `junit-maven`,
-`go-test` and `dotnet-test`. Any other value is refused before a runner starts.
+`go-test`, `cargo-test` and `dotnet-test`. Any other value is refused before a runner starts.
 
 ## Bun
 
@@ -208,6 +208,89 @@ package's result), not the event stream itself. The command's `stdout` and
 `orca verify --runner-output` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
+
+## Rust through Cargo
+
+```yaml
+tdd:
+  framework: cargo-test
+```
+
+Orca runs cargo directly, never through a shell, on a single package with
+`Cargo.toml` and a committed `Cargo.lock` at its root. It runs with `--locked`,
+so the lockfile is never rewritten, and `target/` must be ignored by Git. Orca
+asks the `rustc` beside cargo on `PATH` for its sysroot from the project root, so
+a rustup proxy resolves `rust-toolchain.toml`, and then runs that toolchain's own
+`<sysroot>/bin/cargo` (or `ORCA_CARGO`, an absolute path) with `RUSTC` set to
+`<sysroot>/bin/rustc` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` set
+empty, so the compiler that builds the tests is the one bound.
+
+A cargo config can change what runs and what it prints: a target `runner`
+starts the test binary through another program, and a `linker` or `rustflags`
+can link a different binary. Orca reads no config at all rather than trying to
+parse one. Cargo finds config files from the directory it starts in upward and
+in `CARGO_HOME`, so Orca starts it in a fresh empty directory with
+`--manifest-path <root>/Cargo.toml` and a fresh `CARGO_HOME` whose `registry` and
+`git` link to the real cache; the project's `.cargo/config.toml`, any above it
+and the user's are never read, and a config file above the fresh directory
+refuses the run. Every `CARGO_*` and `RUSTC_*` variable, `RUSTFLAGS` and
+`RUSTDOCFLAGS` are dropped from the environment. A project that needs a config
+setting to build (a registry mirror, private registry credentials, a linker)
+cannot use this runner yet. Test binaries still start in the package root.
+
+Before any test runs, `cargo metadata --no-deps` must show one package that is
+the whole workspace and lives at the root, and each selected binary must be a
+test target built from `tests/<name>.rs` itself; a workspace with members or a
+`[[test]]` entry that builds the binary from another file is refused. A
+`harness = false` entry on the selected file itself means that file supplies its
+own `main`, which is test code and trusted like any other. The receipt binds
+cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and that
+compiler's path and sha256. Tested with Cargo and rustc 1.97 on the stable
+channel. Stable libtest has no machine-readable output, so Orca reads its plain
+`--format pretty` output.
+
+Only integration tests are supported for now: a mapped `test` must be a file
+directly under `tests/`, and its file name names the test binary
+(`tests/calc.rs` is `--test calc`). Unit tests inside `src/` and doc tests are
+refused. Orca reads the file before anything runs and finds `#[test]` functions
+by their path inside the binary (`inner::deep` for a test in `mod inner`). An
+exact `assertion` is that path. Without one, the path must contain the scenario
+id with each character a Rust name cannot hold turned into `_`, compared without
+case (`CALC-001` matches `fn calc_001_adds()`). Exactly one function must match.
+Orca then runs `cargo test --locked --manifest-path <root>/Cargo.toml --no-fail-fast --test <binary> -- --exact
+<paths> --test-threads=1 --format pretty` once for each selected binary, so each
+run's libtest output belongs to that binary. Each run's output is bounded while
+it is read (16 MB per stream); a run that passes the bound or the time limit is
+stopped and reported inconclusive without its output being parsed. The report
+keeps each run's binary, arguments and exit code, and the receipt's exit code is
+0 when every run passed, else 101 when a test failed, else the other code.
+
+RED comes only from the panic text of a standard assert macro:
+`assertion failed: …` from `assert!` without a message, or `assertion \`left ==
+right\` failed` (or `!=`) from `assert_eq!` and `assert_ne!`, raised at a line
+of an assert macro call in the selected test's own body in the selected file.
+A panic raised in a helper, in library code or on another line is
+inconclusive. So are any other panic, including `unwrap`, `panic!` and an
+`assert!` with a custom message (whose text cannot be told apart from `panic!`;
+an `assert_eq!` or `assert_ne!` with a custom message still starts with the
+macro's own words and counts),
+a failing `Result` return, a compile failure, an ignored test and a
+`#[should_panic]` test (that attribute before or after `#[test]`). A passing
+test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
+(or a `debug_` form); that scan is a precondition, so each passing Rust
+assertion carries `evidence: method-pass` and is GREEN only under
+`tdd.accept_method_pass: true`, as for Maven. The receipt keeps a summary (each
+test's binary, path, status, and for a failure the panic location and the
+macro's own words, never a custom message or the asserted expression, and each
+binary's totals), not the captured output. The command's `stdout` and `stderr`
+are saved empty; `orca verify --runner-output` shows the end of cargo's output
+when a run fails. `--base` replay runs in the base checkout and needs no
+`node_modules`. Property receipts are refused. A failing test's captured output
+is shown before libtest's own summary, so any non-blank line after the first
+`test result:` line, a second panic of the same test or a second report of a
+test makes the run inconclusive. Test code is still trusted beyond that: a test
+that writes past libtest's capture and then exits the process can print lines
+that look like results.
 
 ## .NET (dotnet test)
 

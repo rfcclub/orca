@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 const TddConfigSchema = z.object({
-  framework: z.enum(['vitest', 'bun', 'python-unittest', 'junit-maven', 'go-test', 'dotnet-test', 'jest', 'pytest', 'xunit', 'custom']).default('vitest'),
+  framework: z.enum(['vitest', 'bun', 'python-unittest', 'junit-maven', 'go-test', 'cargo-test', 'dotnet-test', 'jest', 'pytest', 'xunit', 'custom']).default('vitest'),
   enforce: z.boolean().default(true),
   coverageThreshold: z.number().int().min(0).max(100).default(100),
   /** Accept GREEN that rests on method-pass evidence (the runner saw the method return, not a check run). */
