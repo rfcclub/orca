@@ -241,7 +241,10 @@ writes the same TRX file, so the last would hide the others. Before anything
 builds, Orca asks MSBuild itself (`dotnet msbuild <project> -getProperty:TargetFramework
 -getProperty:TargetFrameworks`), so a list from an imported file, the SDK or the
 environment counts as much as one in the `.csproj`; a project that evaluates to
-anything but one framework is refused. A run whose build output still holds more
+anything but one framework is refused. The query sees the same artifacts path as
+the run, and `dotnet test` then gets that framework as `--framework`, which the
+receipt's command records, so a condition that evaluates differently during the
+test build cannot add a second one. A run whose build output still holds more
 than one framework folder is inconclusive. A selected file that declares a `partial` type is refused too,
 since the adapters report a method by class and name and the method that ran
 could be another part's. Two required IDs may not map to the same reported

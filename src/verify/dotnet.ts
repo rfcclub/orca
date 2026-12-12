@@ -385,27 +385,31 @@ export function executeDotnetTests(root: string, selection: TestSelection[]): Ex
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const runner = { ...dotnetRunnerIdentity(root), node_version: process.version, framework: 'dotnet-test' as const };
   const entry = runner.entry;
-  const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', projects[0], '-nologo', '-getProperty:TargetFramework',
-    '-getProperty:TargetFrameworks'], { cwd: root, encoding: 'utf8', env: dotnetEnv(), stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 }));
-  if (frameworks.length !== 1) {
-    throw new Error(`dotnet-test needs a test project that MSBuild evaluates to one target framework; ${projects[0]} evaluates to ${
-      frameworks.length ? frameworks.join(', ') : 'none'}`);
-  }
   const source = sourceBinding(root);
   const temp = mkdtempSync(join(tmpdir(), 'orca-dotnet-'));
   const results = join(temp, 'results');
-  // Build output goes to a temporary --artifacts-path, so the run writes no bin/ or obj/ into the project.
-  const args = ['test', projects[0], '--nologo', '--artifacts-path', join(temp, 'artifacts'), '--results-directory', results,
-    '--logger', `trx;LogFileName=${TRX_NAME}`, '--filter', dotnetFilter(classes)];
+  const artifacts = join(temp, 'artifacts');
   const started_at = new Date().toISOString();
   try {
+    // The query sees the same artifacts path the run will use, and the run is then pinned to the one framework it
+    // found with --framework, so a condition that evaluates differently during the test build cannot add another.
+    const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', projects[0], '-nologo', `-property:ArtifactsPath=${artifacts}`,
+      '-getProperty:TargetFramework', '-getProperty:TargetFrameworks'],
+    { cwd: root, encoding: 'utf8', env: dotnetEnv(), stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 }));
+    if (frameworks.length !== 1) {
+      throw new Error(`dotnet-test needs a test project that MSBuild evaluates to one target framework; ${projects[0]} evaluates to ${
+        frameworks.length ? frameworks.join(', ') : 'none'}`);
+    }
+    // Build output goes to a temporary --artifacts-path, so the run writes no bin/ or obj/ into the project.
+    const args = ['test', projects[0], '--nologo', '--framework', frameworks[0], '--artifacts-path', artifacts,
+      '--results-directory', results, '--logger', `trx;LogFileName=${TRX_NAME}`, '--filter', dotnetFilter(classes)];
     const run = spawnSync(entry, args, { cwd: root, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024, env: dotnetEnv() });
     const trx = join(results, TRX_NAME);
     const report = summarizeTrx(existsSync(trx) ? readFileSync(trx, 'utf8') : null);
     const reasons: string[] = [];
     if (run.error) reasons.push(`Runner failed: ${run.error.message}`);
     // A second check after the run: more than one framework folder under the artifacts path means more than one ran.
-    const output = join(temp, 'artifacts', 'bin', basename(projects[0], '.csproj'));
+    const output = join(artifacts, 'bin', basename(projects[0], '.csproj'));
     if (existsSync(output) && readdirSync(output).length > 1) reasons.push('The test project built for more than one target framework');
     const evidence = dotnetEvidence(root, selection, report, run.status);
     reasons.push(...evidence.reasons);
