@@ -53,22 +53,17 @@ export function testProjectOf(root: string, test: string): string {
 }
 
 /**
- * The files that make a test project build for more than one target framework: the .csproj itself and any
- * Directory.Build.props or Directory.Build.targets between it and the root that sets `<TargetFrameworks>` to a list
- * or to a property. Each framework's run writes the same TRX file, so the last one would hide the others.
+ * The target frameworks MSBuild itself evaluates for the test project, read with `dotnet msbuild -getProperty`
+ * before anything builds, so a framework list from an imported file, the SDK, the environment or a custom
+ * artifacts layout counts as much as one in the .csproj. Each framework's run would write the same TRX file and the
+ * last would hide the others, so exactly one framework is accepted: `TargetFramework`, or a `TargetFrameworks`
+ * with a single entry.
  */
-export function multiTargetFiles(root: string, project: string): string[] {
-  const base = realpathSync(root);
-  const file = join(base, project);
-  const candidates = [file];
-  for (let dir = dirname(file); ; dir = dirname(dir)) {
-    for (const name of ['Directory.Build.props', 'Directory.Build.targets']) candidates.push(join(dir, name));
-    if (dir === base || dirname(dir) === dir) break;
-  }
-  return candidates.filter(f => existsSync(f) && statSync(f).isFile() &&
-    [...readFileSync(f, 'utf8').replace(/<!--[\s\S]*?-->/g, '').matchAll(/<TargetFrameworks\b[^>]*>([^<]*)</g)]
-      .some(m => /[;$@%]/.test(m[1].trim().replace(/;$/, ''))))
-    .map(f => relative(base, f).split('\\').join('/'));
+export function evaluatedFrameworks(output: string): string[] {
+  const data = JSON.parse(output) as { Properties?: { TargetFramework?: unknown; TargetFrameworks?: unknown } };
+  const list = (value: unknown) => (typeof value === 'string' ? value : '').split(';').map(v => v.trim()).filter(Boolean);
+  const plural = list(data.Properties?.TargetFrameworks);
+  return plural.length ? plural : list(data.Properties?.TargetFramework);
 }
 
 /** True when the file declares a partial type, whose test methods may live in another file the adapters report alike. */
@@ -385,13 +380,17 @@ export function executeDotnetTests(root: string, selection: TestSelection[]): Ex
   if (projects.length !== 1) throw new Error(`dotnet-test runs one test project at a time; the selection spans ${projects.join(', ')}`);
   const partial = selection.filter(s => declaresPartialType(readFileSync(selectedFile(root, s.test), 'utf8'))).map(s => s.test);
   if (partial.length) throw new Error(`dotnet-test cannot bind results to one file: ${partial.join(', ')} declares a partial type`);
-  const multi = multiTargetFiles(root, projects[0]);
-  if (multi.length) throw new Error(`dotnet-test needs a test project with one target framework (<TargetFramework>); ${multi.join(', ')} sets several`);
   const classes = selection.flatMap(s => declaredClasses(readFileSync(selectedFile(root, s.test), 'utf8')).filter(c => !c.includes('+')));
   if (classes.length === 0) throw new Error('the selected .cs files declare no class');
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const runner = { ...dotnetRunnerIdentity(root), node_version: process.version, framework: 'dotnet-test' as const };
   const entry = runner.entry;
+  const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', projects[0], '-nologo', '-getProperty:TargetFramework',
+    '-getProperty:TargetFrameworks'], { cwd: root, encoding: 'utf8', env: dotnetEnv(), stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 }));
+  if (frameworks.length !== 1) {
+    throw new Error(`dotnet-test needs a test project that MSBuild evaluates to one target framework; ${projects[0]} evaluates to ${
+      frameworks.length ? frameworks.join(', ') : 'none'}`);
+  }
   const source = sourceBinding(root);
   const temp = mkdtempSync(join(tmpdir(), 'orca-dotnet-'));
   const results = join(temp, 'results');
@@ -405,8 +404,7 @@ export function executeDotnetTests(root: string, selection: TestSelection[]): Ex
     const report = summarizeTrx(existsSync(trx) ? readFileSync(trx, 'utf8') : null);
     const reasons: string[] = [];
     if (run.error) reasons.push(`Runner failed: ${run.error.message}`);
-    // A framework list that no file above shows (an SDK or a command-line property) still builds one output folder
-    // per framework under the artifacts path.
+    // A second check after the run: more than one framework folder under the artifacts path means more than one ran.
     const output = join(temp, 'artifacts', 'bin', basename(projects[0], '.csproj'));
     if (existsSync(output) && readdirSync(output).length > 1) reasons.push('The test project built for more than one target framework');
     const evidence = dotnetEvidence(root, selection, report, run.status);
