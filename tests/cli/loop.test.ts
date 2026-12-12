@@ -293,3 +293,85 @@ it('loop CLI refuses a plan with a join task when no suite is configured (#17 sl
     expect(existsSync(join(f.dir, '.harness/loop-state.json'))).toBe(false);
   } finally { f.clean(); }
 }, 60000);
+
+// #17 slice 3: reviewers fan out on the gate's diff; routes choose what a failing outcome hands back.
+function addReviewers(f: { configPath: string }, out: string, reviewers: Array<[string, string]>, routes?: object) {
+  const config = JSON.parse(readFileSync(f.configPath, 'utf8'));
+  config.reviewers = reviewers.map(([name, stdout]) => ({ name, command: process.execPath, args: ['-e',
+    `const fs=require('fs');fs.appendFileSync(${JSON.stringify(join(out, name))}, fs.readFileSync(process.argv[1],'utf8'));process.stdout.write(${JSON.stringify(stdout)})`,
+    '{diffFile}'] }));
+  if (routes) config.routes = routes;
+  writeFileSync(f.configPath, JSON.stringify(config));
+}
+
+it('loop CLI stops on the most severe reviewer verdict before the code gate records a pass (#17 slice 3)', async () => {
+  const f = await fixture(), out = mkdtempSync(join(tmpdir(), 'orca-loop-review-'));
+  try {
+    addReviewers(f, out, [['lenient', '{"verdict":"PASS"}'], ['strict', '{"verdict":"REVISE","summary":"missing null check"}']],
+      { REVISE: 'hammerhead' });
+    const result = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(result.status, result.stdout + result.stderr).toBe(2);
+    const stopped = JSON.parse(result.stdout);
+    expect(stopped.reason).toBe('Code gate REVISE: reviewer strict (missing null check)');
+    expect(stopped.next_command).toMatch(/^hammerhead-debug open --symptom 'T1: Code gate REVISE/);
+    // Both reviewers saw the same diff, with T1's GREEN change in it; no task gate verdict was written.
+    expect(readFileSync(join(out, 'strict'), 'utf8')).toContain('export const value=2;');
+    expect(readFileSync(join(out, 'lenient'), 'utf8')).toBe(readFileSync(join(out, 'strict'), 'utf8'));
+    const verdicts = execFileSync('ls', [join(f.dir, '.harness/gate-verdicts')], { encoding: 'utf8' }).trim().split('\n')
+      .map(n => JSON.parse(readFileSync(join(f.dir, '.harness/gate-verdicts', n), 'utf8')));
+    expect(verdicts.filter(v => v.task_id === 'T1')).toEqual([]);
+  } finally { f.clean(); rmSync(out, { recursive: true, force: true }); }
+}, 60000);
+
+it('loop CLI completes when every reviewer passes, and a reviewer that prints no verdict blocks (#17 slice 3)', async () => {
+  const f = await fixture(), out = mkdtempSync(join(tmpdir(), 'orca-loop-review-'));
+  try {
+    addReviewers(f, out, [['one', '{"verdict":"PASS"}'], ['two', '{"verdict":"PASS_WITH_WARNINGS","summary":"naming"}']]);
+    const result = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    const receipts = execFileSync('ls', [join(f.dir, '.harness/loop-commands')], { encoding: 'utf8' });
+    expect(receipts.match(/-review-one-/g)).toHaveLength(2);   // one per task gate
+    expect(receipts.match(/-review-two-/g)).toHaveLength(2);
+  } finally { f.clean(); rmSync(out, { recursive: true, force: true }); }
+  const g = await fixture(), out2 = mkdtempSync(join(tmpdir(), 'orca-loop-review-'));
+  try {
+    addReviewers(g, out2, [['broken', 'looks fine to me']], { BLOCK: 'review' });
+    const result = g.run(['loop', 'toy', '--config', g.configPath]);
+    expect(result.status, result.stdout + result.stderr).toBe(2);
+    expect(JSON.parse(result.stdout).reason).toMatch(/^Code gate BLOCK: reviewer broken \(printed no \{"verdict": \.\.\.\} JSON\)\. Next: commit, push/);
+  } finally { g.clean(); rmSync(out2, { recursive: true, force: true }); }
+}, 120000);
+
+it('loop CLI routes a failing join suite to hammerhead with the suite as the repro (#17 slice 3)', async () => {
+  const f = await joinFixture(1);
+  try {
+    const config = JSON.parse(readFileSync(f.configPath, 'utf8'));
+    config.routes = { suite_failed: 'hammerhead' };
+    writeFileSync(f.configPath, JSON.stringify(config));
+    const result = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(result.status, result.stdout + result.stderr).toBe(2);
+    const stopped = JSON.parse(result.stdout);
+    expect(stopped.reason).toBe('Full suite failed at join T2: exit 1: suite says 1');
+    expect(stopped.next_command).toContain(`--repro '`);
+    expect(stopped.next_command).toContain('suite says');
+    expect(stopped.next_command).toMatch(/^hammerhead-debug open --symptom 'T2: Full suite failed/);
+  } finally { f.clean(); }
+}, 60000);
+
+it('loop CLI refuses a route that would continue and a reviewer without the diff (#17 slice 3)', async () => {
+  const f = await fixture();
+  try {
+    const base = JSON.parse(readFileSync(f.configPath, 'utf8'));
+    for (const [patch, message] of [
+      [{ routes: { REVISE: 'continue' } }, /routes/],
+      [{ routes: { PASS: 'human' } }, /routes|Unrecognized/],
+      [{ reviewers: [{ name: 'r', command: 'true', args: [] }] }, /reviewer args need \{diffFile\}/],
+    ] as const) {
+      writeFileSync(f.configPath, JSON.stringify({ ...base, ...patch }));
+      const result = f.run(['loop', 'toy', '--config', f.configPath]);
+      expect(result.status).toBe(2);
+      expect(JSON.parse(result.stdout).reason).toMatch(/^Fix loop configuration/);
+      expect(JSON.parse(result.stdout).reason).toMatch(message);
+    }
+  } finally { f.clean(); }
+}, 60000);

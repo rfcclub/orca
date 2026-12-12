@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendF
 import { join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { routeStop, type Routes } from './routes.js';
 import { hasApprovalRecord } from '../harness/gate-plan.js';
 import { readPlanJson } from '../harness/plan-json.js';
 import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
@@ -15,19 +16,25 @@ const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttem
 export type LoopBudgets = z.infer<typeof budgetsSchema>;
 export interface LoopOptions {
   root: string; changeDir: string; name: string; budgets: LoopBudgets; configHash?: string; resumeCommand?: string;
+  /** What each failing outcome hands back to the operator (#17 slice 3); defaults keep today's stops. */
+  routes?: Routes;
+  /** The join suite as a shell-quoted command, for a hammerhead route's repro. */
+  suiteRepro?: string;
   /** Run up to this many ready tasks' model attempts at once (graph plans only, #17 slice 2). Default 1. */
   parallel?: number;
 }
+export type GateOutcome = string | { verdict: string; detail?: string };
 export interface LoopDeps {
   admission?: () => void;
   start: (id: string) => Promise<void>;
   attempt: (id: string, remainingMs: number, maxTokens: number) => Promise<{ status: string; reason?: string }>;
   complete: (id: string) => Promise<void>;
-  gate: (id: string) => Promise<string>;
+  /** The gate's verdict; a detail (such as which reviewer objected) goes into the stop reason. */
+  gate: (id: string) => Promise<GateOutcome>;
   /** Run the project's full suite before a join task's gate; true when it passes (#17 slice 2). */
   suite?: (id: string) => Promise<{ passed: boolean; summary: string }>;
   /** Close Apply and run the change-level gate when the last open task was skipped after every other task's gate (#17). */
-  finalize?: () => Promise<string>;
+  finalize?: () => Promise<GateOutcome>;
   verify: () => Promise<boolean>;
 }
 export interface LoopState {
@@ -167,6 +174,15 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     const parallel = opts.parallel ?? 1;
     if (!Number.isSafeInteger(parallel) || parallel < 1) throw new Error('--parallel must be a positive integer');
     const passed = (verdict: string) => ['PASS', 'PASS_WITH_WARNINGS'].includes(verdict);
+    const routeContext = { name: opts.name, dir, resumeCommand: command };
+    const verdictOf = (result: GateOutcome) => (typeof result === 'string' ? result : result.verdict);
+    /** A failing gate stops by its route; an unrecognized verdict is routed as BLOCK. */
+    const gateStop = (result: GateOutcome, taskId?: string) => {
+      const verdict = verdictOf(result), detail = typeof result === 'string' ? undefined : result.detail;
+      const outcome = (['REVISE', 'REQUEST_REVIEWERS', 'BLOCK'] as const).find(v => v === verdict) ?? 'BLOCK';
+      const routed = routeStop(opts.routes, outcome, `Code gate ${verdict}${detail ? `: ${detail}` : ''}`, { ...routeContext, task: taskId });
+      return stop(routed.reason, routed.next);
+    };
     const outcome = (t: PlanTask) => {
       if (state!.stages[t.id] === 'done') return 'done' as const;
       if (t.status === 'skipped') {
@@ -190,8 +206,11 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       const limit = Math.min(budget.maxAttempts, plan.escalation.max_improvement_iterations);
       while (state!.stages[task.id] === 'apply') {
         check();
-        if ((state!.attempts[task.id] ?? 0) >= limit) return { status: 'stopped', reason: 'Attempt budget exhausted',
-          next_command: `hammerhead-debug open --symptom ${quote(task.id + ': test still failing')} --repro ${quote('orca verify ' + quote(opts.name))} --dir ${quote(dir)}` };
+        if ((state!.attempts[task.id] ?? 0) >= limit) {
+          const routed = routeStop(opts.routes, 'attempts_exhausted', 'Attempt budget exhausted',
+            { ...routeContext, task: task.id, symptom: `${task.id}: test still failing` });
+          return { status: 'stopped', reason: routed.reason, next_command: routed.next };
+        }
         if (state!.tokens_reserved + budget.maxTokensPerAttempt > budget.tokenBudget) return { status: 'stopped', reason: 'Token reservation budget exhausted' };
         state!.attempts[task.id] = (state!.attempts[task.id] ?? 0) + 1;
         state!.tokens_reserved += budget.maxTokensPerAttempt; save(); event('attempt', { task: task.id, attempt: state!.attempts[task.id] });
@@ -214,11 +233,15 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
           if (!deps.suite) throw new Error(`${task.id} is a join task, but no suite command is configured (loop.config.json "suite")`);
           const suite = await deps.suite(task.id);
           check(); event('suite', { task: task.id, passed: suite.passed });
-          if (!suite.passed) return stop(`Full suite failed at join ${task.id}: ${suite.summary}`);
+          if (!suite.passed) {
+            const routed = routeStop(opts.routes, 'suite_failed', `Full suite failed at join ${task.id}: ${suite.summary}`,
+              { ...routeContext, task: task.id, repro: opts.suiteRepro });
+            return stop(routed.reason, routed.next);
+          }
         }
         const result = await deps.gate(task.id);
-        check(); event('gate', { task: task.id, verdict: result });
-        if (!passed(result)) return stop(`Code gate ${result}`);
+        check(); event('gate', { task: task.id, verdict: verdictOf(result) });
+        if (!passed(verdictOf(result))) return gateStop(result, task.id);
         // The driver gates the whole change when the plan was terminal at this gate; the project lock keeps
         // a skip from landing in between, so the same check here tells whether that gate was the final one.
         if (readPlanJson(dir).tasks.every(t => t.status === 'complete' || t.status === 'skipped')) state!.finalized = true;
@@ -247,8 +270,8 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
           // no gate saw the whole plan terminal, so Apply is still open and no change-level gate exists.
           if (!deps.finalize) throw new Error('Final change-level gate required, but this driver cannot run it');
           const result = await deps.finalize();
-          check(); event('gate', { task: null, verdict: result });
-          if (!passed(result)) return stop(`Code gate ${result}`);
+          check(); event('gate', { task: null, verdict: verdictOf(result) });
+          if (!passed(verdictOf(result))) return gateStop(result);
           state.finalized = true; save();
         }
         if (!await deps.verify()) return stop('Final executable verification failed', `orca verify ${opts.name}`);
