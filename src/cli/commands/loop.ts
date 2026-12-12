@@ -63,6 +63,19 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     const r = await invoke(process.execPath, [path, inputPath], label);
     return JSON.parse(r.stdout);
   };
+  const writeSelfCheck = (tasks: ReturnType<typeof readPlanJson>['tasks']): string => {
+    const selfCheckPath = safePath(root, join(dir, '.harness/loop-self-check.md'));
+    const evidence = tasks.map(task => {
+      const green = task.green!;
+      const titles = JSON.parse(green.report).testResults.flatMap((t: any) => t.assertionResults)
+        .map((a: any) => `${a.status}: ${a.fullName}`);
+      return { type: 'command', command: [green.command.executable, ...green.command.args].join(' '),
+        exit_code: green.command.exit_code, output: `Actual ${green.outcome}. Reporter sha256 ${green.report_sha256}. ${titles.join('; ')}` };
+    });
+    const claims = tasks.map(task => `- ${task.id}: ${task.acceptance}`).join('\n');
+    writeFileSync(selfCheckPath, `# Self-Check\n\n## Claims\n${claims}\n\n## Evidence\n\`\`\`json\n${JSON.stringify(evidence, null, 2)}\n\`\`\`\n\n## Known Limitations\n- LLM semantic review is not enabled by the controller.\n\n## Unresolved Assumptions\n- The operator configured a driver-enforced token cap.\n`);
+    return selfCheckPath;
+  };
   const resumeCommand = ['orca', 'loop', quote(name), '--config', quote(configPath),
     '--max-tasks', String(budgets.maxTasks), '--max-attempts', String(budgets.maxAttempts),
     '--wall-ms', String(budgets.wallMs), '--token-budget', String(budgets.tokenBudget),
@@ -86,18 +99,20 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     },
     gate: async id => {
       const plan = readPlanJson(dir), task = plan.tasks.find(t => t.id === id)!;
-      const green = task.green!;
       const allComplete = plan.tasks.every(t => t.status === 'complete' || t.status === 'skipped');
       // Include newly created production/test files in the exact diff seen by Seal.
       await invoke('git', ['add', '--', ...task.files, task.test], 'stage');
       if (allComplete) await orca(['plan-json', 'finish', name], 'finish-apply');
-      const selfCheckPath = safePath(root, join(dir, '.harness/loop-self-check.md'));
-      const titles = JSON.parse(green.report).testResults.flatMap((t: any) => t.assertionResults)
-        .map((a: any) => `${a.status}: ${a.fullName}`);
-      const evidence = [{ type: 'command', command: [green.command.executable, ...green.command.args].join(' '),
-        exit_code: green.command.exit_code, output: `Actual ${green.outcome}. Reporter sha256 ${green.report_sha256}. ${titles.join('; ')}` }];
-      writeFileSync(selfCheckPath, `# Self-Check\n\n## Claims\n- ${task.id}: ${task.acceptance}\n\n## Evidence\n\`\`\`json\n${JSON.stringify(evidence, null, 2)}\n\`\`\`\n\n## Known Limitations\n- LLM semantic review is not enabled by the controller.\n\n## Unresolved Assumptions\n- The operator configured a driver-enforced token cap.\n`);
+      const selfCheckPath = writeSelfCheck([task]);
       const gate = await runWorker(gateWorker, { root, changeDir: dir, selfCheckPath, ...(allComplete ? {} : { taskId: id }) }, 'gate');
+      return gate.verdict;
+    },
+    finalize: async () => {
+      // The last open task was skipped after every other task's gate: close Apply and gate the whole change.
+      const plan = readPlanJson(dir);
+      await orca(['plan-json', 'finish', name], 'finish-apply');
+      const selfCheckPath = writeSelfCheck(plan.tasks.filter(t => t.status === 'complete'));
+      const gate = await runWorker(gateWorker, { root, changeDir: dir, selfCheckPath }, 'gate');
       return gate.verdict;
     },
     verify: async () => {
