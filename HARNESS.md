@@ -216,7 +216,10 @@ intent → plan → branch → apply → gate-code → verify → finish → arc
 - **plan**: `plan.json` — a flat list of small tasks, each with an
   embedded micro-spec (`behavior` + `acceptance`), file scope (≤2 files),
   and a designated test. This is where the hard thinking (task-splitting)
-  happens, once, usually by a stronger model or a human.
+  happens, once, usually by a stronger model or a human. A plan can also be
+  a task graph (`"execution": "dag"`, `depends_on`, `optional`): tasks that
+  share a file must be ordered, so independent branches can later run in
+  parallel. See [docs/task-graph.md](docs/task-graph.md).
 - **apply**: for each task, in order — write a failing test from
   `acceptance`, write code, run the test, mark complete. Each task
   produces a hash of its output files; later tasks that `--consumes`

@@ -110,6 +110,18 @@ describe('runGatePlan refusals (SC-001, SC-002, SC-005, SC-009)', () => {
     expect(seal.calls).toHaveLength(0)
   })
 
+  it('#17: an invalid task graph in plan.json is refused before SEAL runs', async () => {
+    write('intent.md', APPROVED_INTENT)
+    const t = (id: string, extra: object) => ({ id, status: 'pending', behavior: 'b', acceptance: 'a', files: ['src/x.ts'],
+      test: `tests/${id}.test.ts`, consumes: [], produces: [], ...extra })
+    write('plan.json', JSON.stringify({ schema_version: '1.0', change_id: 'c', execution: 'dag',
+      traces_to: { target: 'I', status: 'RESOLVED' }, escalation: { max_improvement_iterations: 3 },
+      tasks: [t('A', { depends_on: ['B'] }), t('B', { depends_on: ['A'] })] }))
+    const seal = sealReturning('PASS')
+    await expect(runGatePlan({ changeDir: dir, sealReviewFn: seal.fn })).rejects.toThrow(/task graph is invalid: depends_on has a cycle: A -> B -> A/)
+    expect(seal.calls).toHaveLength(0)
+  })
+
   it('throws GatePlanError so the CLI can print the message', async () => {
     await expect(runGatePlan({ changeDir: dir, sealReviewFn: sealReturning('PASS').fn })).rejects.toBeInstanceOf(GatePlanError)
   })
