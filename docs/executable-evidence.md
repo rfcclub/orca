@@ -2,10 +2,10 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Five runners are supported, chosen by `tdd.framework` in
+Orca itself. Six runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
-needs a local Vitest installation), `bun`, `junit-maven`, `go-test` and
-`cargo-test`. Any other value is refused before a runner starts.
+needs a local Vitest installation), `bun`, `python-unittest`, `junit-maven`,
+`go-test` and `cargo-test`. Any other value is refused before a runner starts.
 
 ## Bun
 
@@ -38,6 +38,57 @@ the guarantee is parity with Vitest, not more.
 
 Not supported on Bun yet: property receipts and `--base` replay. Both are
 refused with a reason and never fall back to Vitest.
+
+## Python unittest
+
+```yaml
+tdd:
+  framework: python-unittest
+```
+
+Orca runs `python3` from `PATH`, or the absolute path in `ORCA_PYTHON`, without
+a shell and with Python isolated mode (`-I -B`). It starts that path as found,
+without resolving symlinks, so a virtual environment keeps its own packages.
+The receipt binds the launch path, the bytes of the interpreter it resolves to,
+and the version together with `sys.prefix`, so a receipt made in one venv is
+refused in another venv on the same base interpreter. The run points
+`pycache_prefix` at an empty directory, so Python never loads the project's own
+bytecode caches and the source that was hashed is the source that runs. Python 3.8
+or newer is required, because `pycache_prefix` arrived in 3.8; an older interpreter
+is refused before tests run, and a run whose interpreter does not report that
+prefix is inconclusive. Test modules can import from the selected
+test directories and the project root. Selection uses an exact
+`ClassName.test_method` in `assertion`, or an `[id]` marker in a test method's
+docstring. The selected file may contain other tests, and the file's tests run
+in the same process.
+
+Orca counts supported standard `unittest.TestCase` assertion helpers inside the
+test method. A genuine helper failure, including one in a subtest, can establish
+RED; setup/teardown failures, runtime errors, skipped or ambiguous tests,
+overridden helpers, and a method without observed assertions are inconclusive.
+Successful subtests count when the selected method observes assertions; a
+skipped or unexpected-error subtest is inconclusive. A swallowed helper failure
+cannot establish GREEN. Context-manager forms of `assertRaises`,
+`assertRaisesRegex`, `assertWarns`, and `assertWarnsRegex` are inconclusive,
+including when the context is constructed without being entered. The callable
+forms can be recognized. Bare `assert`, property receipts, and `--base` replay
+are unsupported in this slice; replay and property requests are explicitly
+refused and never switch runners.
+
+The interpreter executable is pinned; installed libraries, Python's standard
+library, and data accessed outside the source binding are not independently
+hashed by this adapter. A receipt is not proof that external or ignored
+fixtures are unchanged. Keep required fixtures within independently verified
+inputs before treating a result as acceptance evidence.
+
+Python test code is trusted. It runs in the same process as the reporting
+instrumentation and can alter that instrumentation or its report. The receipt
+records the result Orca observed; it does not prove that the test or report is
+honest. The embedded runner script is not separately hashed in the receipt.
+Acceptance reruns the currently installed runner, but cannot establish which
+script produced an earlier receipt. At timeout Orca sends SIGKILL to the direct
+Python child, even if it ignores SIGTERM. This does not promise to terminate
+subprocess descendants or bound when they close inherited pipes.
 
 ## JUnit 5 through Maven
 
@@ -77,7 +128,34 @@ or disabled test, a parameterized case without an exact name, or a flaky rerun
 is inconclusive. JUnit counts no assertions, so Orca reads the selected
 method's body instead: a passing test is GREEN only when that body calls an
 `assert…`, `fail`, `verify` or `then` helper. An assertion made only inside
-another method is not seen, and that test stays inconclusive. `--base` replay
+another method is not seen, and that test stays inconclusive. This scan is a
+precondition, not proof that an assertion ran: a helper call in a branch that
+never executes still passes it. So each passing Maven assertion in the receipt
+carries `evidence: method-pass`, which means JUnit saw the method return without
+a failure, and nothing more.
+
+Method-pass GREEN is weaker than a witnessed check, so it does not pass the
+gate unless the project opts in:
+
+```yaml
+tdd:
+  framework: junit-maven
+  accept_method_pass: true
+```
+
+Without that line a run whose passes rest on method-pass evidence is
+inconclusive, and a receipt made under the opt-in stops validating once the line
+is removed. Runners that see each check run (vitest, bun, python-unittest) are
+not affected.
+
+The receipt keeps a summary of the Surefire reports, not the reports: each
+testcase's class, name, status, a failure line that names only the kind and the
+exception type (`AssertionError: org.opentest4j.AssertionFailedError`, never the
+message), and the suite totals. Surefire XML can hold system properties,
+environment values and captured test output, and a failure message or Maven's
+console can quote any value a test touched, so none of these is saved: the
+receipt's command `stdout` and `stderr` are empty. `orca verify` prints the end
+of Maven's console when a run fails, without saving it. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.
@@ -98,27 +176,33 @@ Go 1.24. Only a single module at the project root is supported.
 
 A mapped `test` must be a `_test.go` file; its directory is the package. Orca
 reads the file first and finds the top-level `func TestX(t *testing.T)` the
-scenario names: an exact `assertion` (`TestAdd`, or a subtest in Go's form,
-`TestAdd/case_one`), or the one test whose name carries the scenario id with
-every character a Go name cannot hold turned into `_` (`CALC-001` is
-`TestCALC_001_adds`). The function must be declared in that file. Orca then
-runs `go test -json -count=1 -run=^(<names>)$ <packages>`, so other tests in
-the package do not run, and reads the `go test -json` events, which are kept
-in the receipt. When no function matches, `go test` is not started.
+scenario names: an exact `assertion` (`TestAdd`), or the one test whose name
+carries the scenario id with every character a Go name cannot hold turned into
+`_` (`CALC-001` is `TestCALC_001_adds`). The function must be declared in that
+file. Selecting a subtest (`TestAdd/case_one`) is inconclusive for now: `-run`
+would also start its siblings, and its checks cannot be told apart from theirs.
+Orca then runs `go test -json -count=1 -run=^(<names>)$ <packages>`, so other
+tests in the package do not run. The pattern reaches every listed package, so a
+name selected in one package that is also a test in another selected package
+is inconclusive. When no function matches, `go test` is not started.
 
-Go has no assertion type, so a failure reported by the test itself (`t.Error`,
-`t.Fatal`, `t.Fail` and the like, shown as a `file_test.go:N:` line) is the
-assertion failure that makes RED. A panic, a timeout, a build failure, a
+Go has no assertion type, so a failure reported by the test itself is the
+assertion failure that makes RED. `t.Log` prints the same `file_test.go:N:`
+prefix as `t.Error`, so only a line whose location is a `t.Error…`, `t.Fatal…`
+or testify call inside the selected function counts; a failure with no such line
+(a bare `t.Fail()` after a log, for one) is inconclusive. A panic, a timeout, a build failure, a
 skipped test or a package that never finishes is inconclusive. A passing test
 is GREEN only when its function body calls `t.Error…`, `t.Fatal…`, `t.Fail…`
 or a testify `assert.`/`require.` helper; a check made only in a helper
 function is not seen. That scan is a precondition, not proof that a check ran,
 so each passing Go assertion in the receipt carries `evidence: method-pass`:
-the test function returned without a failure, and nothing more. The receipt
-keeps a summary of the `-json` events (each test's package, name, status and
-`file_test.go:N:` lines of at most 2,000 characters, and each package's result),
-not the event stream itself; the command output is kept as a bounded tail, as
-for the other runners. `--base` replay runs in the base checkout and needs no
+the test function returned without a failure, and nothing more. Such a pass
+is GREEN only under `tdd.accept_method_pass: true`, as for Maven. The receipt
+keeps a summary of the `-json` events (each test's package, name, status, the
+`file_test.go:N` location of each reported check without its message, and each
+package's result), not the event stream itself. The command's `stdout` and
+`stderr` are saved empty, because the events carry everything the tests print;
+`orca verify` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
 
@@ -161,10 +245,13 @@ cannot be told apart from `panic!`), a failing `Result` return, a compile
 failure, an ignored test and a `#[should_panic]` test are inconclusive. A passing
 test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
 (or a `debug_` form); that scan is a precondition, so each passing Rust
-assertion carries `evidence: method-pass`. The receipt keeps a summary (each
-test's binary, path, status and a panic line of at most 2,000 characters, and
-each binary's totals), not the captured output; the command output is kept as a
-bounded tail. `--base` replay runs in the base checkout and needs no
+assertion carries `evidence: method-pass` and is GREEN only under
+`tdd.accept_method_pass: true`, as for Maven. The receipt keeps a summary (each
+test's binary, path, status, and for a failure the panic location and the
+macro's own words, never a custom message or the asserted expression, and each
+binary's totals), not the captured output. The command's `stdout` and `stderr`
+are saved empty; `orca verify` shows the end of cargo's output when a run
+fails. `--base` replay runs in the base checkout and needs no
 `node_modules`. Property receipts are refused. Test code is trusted: a test that
 writes past libtest's capture can print lines that look like results.
 
@@ -181,7 +268,8 @@ scenarios:
     assertion: value suite computes a value
 ```
 
-Without `assertion`, exactly one executed test name must contain
+Without `assertion`, exactly one executed test name (or, for Python, method
+docstring) must contain
 `[value-correct]`. Skipped, absent, duplicated, reused or empty assertions do not
 establish GREEN. Unknown YAML IDs do not contribute coverage. YAML `status` is
 ignored by executable verify.

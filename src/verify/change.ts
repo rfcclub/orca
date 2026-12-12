@@ -9,10 +9,11 @@ import { validateSpec } from '../spec/validator.js';
 import type { Property } from '../spec/parser.js';
 import { corpusPath } from '../property/corpus-path.js';
 import { findUnacceptedProposed } from '../issue/proposed.js';
-import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, validateExecutionReceipt,
+import { executeTests, frameworkOf, hashBytes, methodPassRefusal, selectedFile, sourceBinding, validateExecutionReceipt,
   type ExecutionReceipt, type TestSelection } from './execution.js';
 import { replayTests } from './replay.js';
 import { bunRunnerIdentity } from './bun.js';
+import { pythonRunnerIdentity } from './python.js';
 import { mavenRunnerIdentity, MAVEN_FRAMEWORK } from './maven.js';
 import { goRunnerIdentity, GO_FRAMEWORK } from './golang.js';
 import { rustRunnerIdentity, RUST_FRAMEWORK } from './rust.js';
@@ -123,6 +124,8 @@ export function checkChangeEvidence(root: string, changeDir: string, name: strin
       throw new Error('Lightweight spec source verification receipt is stale or lacks RED/GREEN replay');
     }
     if (receipt.spec_source && !current.specSource) throw new Error('Approved spec source was removed');
+    const refusal = methodPassRefusal(root, execution);
+    if (refusal) throw new Error(refusal);
     if (receipt.change !== name || !validateExecutionReceipt(root, execution) || execution.outcome !== 'green' ||
         JSON.stringify(current.inputs) !== JSON.stringify(receipt.inputs) ||
         JSON.stringify(current.selection) !== JSON.stringify(execution.selection) ||
@@ -134,6 +137,11 @@ export function checkChangeEvidence(root: string, changeDir: string, name: strin
       const bun = bunRunnerIdentity();
       if (frameworkOf(root) !== 'bun' || bun.entry !== execution.runner.entry || bun.sha256 !== execution.runner.sha256 ||
           bun.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
+    } else if (execution.runner.framework === 'python-unittest') {
+      const python = pythonRunnerIdentity();
+      if (frameworkOf(root) !== 'python-unittest' || python.entry !== execution.runner.entry ||
+          python.sha256 !== execution.runner.sha256 || python.version !== execution.runner.version ||
+          process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
     } else if (execution.runner.framework === MAVEN_FRAMEWORK || execution.runner.framework === GO_FRAMEWORK ||
         execution.runner.framework === RUST_FRAMEWORK) {
       const framework = execution.runner.framework;

@@ -36,6 +36,8 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
       wallMs: integer(args, '--wall-ms', 120000), tokenBudget: integer(args, '--token-budget', 12000),
       maxTokensPerAttempt: integer(args, '--max-tokens', 2000) };
     parallel = integer(args, '--parallel', 1);
+    const joins = readPlanJson(dir).tasks.filter(t => t.kind === 'join').map(t => t.id);
+    if (joins.length && !config.suite) throw new Error(`join task ${joins.join(', ')} needs "suite" (the full test command, e.g. {"command": "./mvnw", "args": ["test"]})`);
   } catch (error) {
     console.log(JSON.stringify({ status: 'stopped', reason: `Fix loop configuration: ${(error as Error).message}`,
       next_command: ['orca', 'loop', quote(name), '--config', quote(configPath)].join(' ') }, null, 2));
@@ -118,6 +120,19 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
       const selfCheckPath = writeSelfCheck([task]);
       const gate = await runWorker(gateWorker, { root, changeDir: dir, selfCheckPath, ...(allComplete ? {} : { taskId: id }) }, 'gate');
       return gate.verdict;
+    },
+    suite: async id => {
+      const suite = config.suite!;
+      const suiteEnv = Object.fromEntries(suite.env.filter(n => process.env[n] !== undefined).map(n => [n, process.env[n]!]));
+      mkdirSync(safePath(root, receipts), { recursive: true });
+      const receipt = await runBounded({ command: suite.command, args: suite.args, cwd: root, timeoutMs: remaining(),
+        env: suiteEnv, maxOutputBytes: 16 * 1024 * 1024 });
+      writeFileSync(safePath(root, join(receipts, `${Date.now()}-suite-${id}-${randomUUID()}.json`)),
+        JSON.stringify({ command: suite.command, args: suite.args, ...receipt }, null, 2));
+      if (receipt.timed_out) throw new Error('Wall-clock budget exhausted');
+      if (receipt.output_exceeded) return { passed: false, summary: 'suite output exceeded the 16 MiB cap' };
+      const tail = (receipt.stderr.trim() || receipt.stdout.trim()).split('\n').slice(-5).join(' | ').slice(0, 500);
+      return { passed: receipt.exit_code === 0, summary: `exit ${receipt.exit_code}${tail ? `: ${tail}` : ''}` };
     },
     finalize: async () => {
       // The last open task was skipped after every other task's gate: close Apply and gate the whole change.

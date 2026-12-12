@@ -23,6 +23,11 @@ describe('Config System', () => {
     expect(() => loadConfig(`tdd:\n  coverage_threshold: 150\n`)).toThrow(/100/);
   });
 
+  it('reads accept_method_pass, off by default', () => {
+    expect(loadConfig(`tdd:\n  framework: junit-maven\n`).tdd.acceptMethodPass).toBe(false);
+    expect(loadConfig(`tdd:\n  accept_method_pass: true\n`).tdd.acceptMethodPass).toBe(true);
+  });
+
   it('validates framework enum', () => {
     expect(() => loadConfig(`tdd:\n  framework: unknown-thing\n`)).toThrow(/vitest|jest|pytest|xunit|custom/);
   });;

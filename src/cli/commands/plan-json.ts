@@ -107,9 +107,10 @@ function cmdAdd(name: string, args: string[]): void {
   const consumesArg = flag(args, 'consumes');
   const dependsArg = flag(args, 'depends-on');
   const optional = hasFlag(args, 'optional');
+  const join = hasFlag(args, 'join');
 
   if (!id || !behavior || !acceptance || !filesArg || !test) {
-    console.error('Usage: orca plan-json add <name> --id <id> --behavior "..." --acceptance "..." --files a.ts,b.ts --test tests/a.test.ts [--consumes path1,path2] [--depends-on T1,T2?] [--optional]');
+    console.error('Usage: orca plan-json add <name> --id <id> --behavior "..." --acceptance "..." --files a.ts,b.ts --test tests/a.test.ts [--consumes path1,path2] [--depends-on T1,T2?] [--optional] [--join]');
     process.exit(1);
   }
 
@@ -145,8 +146,9 @@ function cmdAdd(name: string, args: string[]): void {
       .map((d): PlanDependency => d.endsWith('?') ? { task: d.slice(0, -1), accept_skipped: true } : d);
   }
   if (optional) task.optional = true;
-  if ((task.depends_on || task.optional) && !isDagPlan(plan)) {
-    console.error(`✗  ${id}: --depends-on and --optional need a graph plan; create it with orca plan-json init ${name} --dag`);
+  if (join) task.kind = 'join';
+  if ((task.depends_on || task.optional || task.kind) && !isDagPlan(plan)) {
+    console.error(`✗  ${id}: --depends-on, --optional and --join need a graph plan; create it with orca plan-json init ${name} --dag`);
     process.exit(1);
   }
   plan.tasks.push(task);

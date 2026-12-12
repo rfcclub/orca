@@ -17,7 +17,7 @@ const ADDS = `func TestCALC_001_adds(t *testing.T) {
 \t}
 }`;
 
-function project(files: Record<string, string>, framework: string | null = 'go-test'): string {
+function project(files: Record<string, string>, framework: string | null = 'go-test', acceptMethodPass = true): string {
   const root = mkdtempSync(join(tmpdir(), 'orca-go-'));
   roots.push(root);
   const all = { 'go.mod': 'module example.com/demo\n\ngo 1.22\n', 'calc/calc.go': calc('return a + b'), ...files };
@@ -27,7 +27,8 @@ function project(files: Record<string, string>, framework: string | null = 'go-t
   }
   if (framework) {
     mkdirSync(join(root, 'openspec'), { recursive: true });
-    writeFileSync(join(root, 'openspec/config.yaml'), `schema: spec-driven\ntdd:\n  framework: ${framework}\n`);
+    writeFileSync(join(root, 'openspec/config.yaml'),
+      `schema: spec-driven\ntdd:\n  framework: ${framework}\n${acceptMethodPass ? '  accept_method_pass: true\n' : ''}`);
   }
   git(root, ['init', '-q']);
   git(root, ['add', '.']);
@@ -89,7 +90,7 @@ describe.skipIf(!hasGo)('go-test runner', () => {
   it('[GO-002] runs a passing Go test to GREEN with only the selected test, and binds the toolchain', async () => {
     const root = project({ [TEST]: testFile(`${ADDS}\nfunc TestPanics(t *testing.T) { var m map[string]int; m["x"] = 1 }`) });
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
-    expect(receipt.outcome, JSON.stringify(receipt.reasons) + receipt.command.stderr).toBe('green');
+    expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stderr ?? '')).toBe('green');
     expect(receipt.runner.framework).toBe('go-test');
     expect(receipt.runner.version).toMatch(/^go version go1\.\d+/);
     expect(receipt.command.args).toEqual(['test', '-json', '-count=1', '-run=^(TestCALC_001_adds)$', './calc']);
@@ -97,18 +98,41 @@ describe.skipIf(!hasGo)('go-test runner', () => {
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
   }, 180000);
 
-  it('[GO-008] saves no test output in the report and labels a pass whose check never ran as method-pass', async () => {
+  it('[GO-008] keeps a pass whose check never ran from GREEN unless the project opts into method-pass', async () => {
     const secret = 'synthetic-private-value-c03d';
-    const root = project({ [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
+    const files = { [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
 \tt.Log("token=${secret}")
 \tif Add(2, 3) == 99 {
 \t\tt.Errorf("never")
 \t}
-}`) });
+}`) };
+    const strict = project(files, 'go-test', false);
+    const refused = await run(strict, [{ id: 'CALC-001', test: TEST }]);
+    expect(refused.outcome).toBe('inconclusive');
+    expect(refused.reasons.join()).toMatch(/CALC-001: the runner saw the test method pass but not that a check ran in it \(method-pass\)/);
+    expect(JSON.stringify(refused)).not.toContain(secret);
+    const root = project(files);
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('green');
     expect(receipt.assertions[0].evidence).toBe('method-pass');
-    expect(receipt.report).not.toContain(secret);
+    expect(JSON.stringify(receipt)).not.toContain(secret);
+    expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
+  }, 180000);
+
+  it('[GO-011] saves neither a check message nor console output in the receipt', async () => {
+    const marker = 'synthetic-private-value-8a1f';
+    const root = project({ 'calc/calc.go': calc('return a - b'), [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
+\tprintln("err ${marker}")
+\tt.Log("log ${marker}")
+\tif got := Add(2, 3); got != 5 {
+\t\tt.Errorf("message ${marker} %d", got)
+\t}
+}`) });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('red');
+    expect(receipt.assertions[0].failures).toEqual([expect.stringMatching(/^AssertionError: calc_test\.go:\d+$/)]);
+    expect(JSON.stringify(receipt)).not.toContain(marker);
+    expect(`${receipt.diagnostics?.stdout}${receipt.diagnostics?.stderr}`).toContain(marker);
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
   }, 180000);
 
@@ -116,7 +140,7 @@ describe.skipIf(!hasGo)('go-test runner', () => {
     const red = project({ 'calc/calc.go': calc('return a - b'), [TEST]: testFile(ADDS) });
     const receipt = await run(red, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('red');
-    expect(receipt.assertions[0].failures[0]).toMatch(/^AssertionError: calc_test\.go:\d+: Add\(2, 3\) = -1, want 5/);
+    expect(receipt.assertions[0].failures[0]).toMatch(/^AssertionError: calc_test\.go:\d+$/);
     expect((await execution()).validateExecutionReceipt(red, receipt)).toBe(true);
     const panic = project({ [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
 \tvar m map[string]int
@@ -148,7 +172,38 @@ func TestSub(t *testing.T) {
     expect(reasons).toMatch(/for CALC-003; found 0/);
     expect(reasons).toMatch(/for CALC-004; found 2/);
     expect(receipt.assertions.find(a => a.id === 'CALC-002')?.status).toBe('skipped');
-    expect(receipt.assertions.find(a => a.id === 'sub')).toMatchObject({ name: 'TestSub/case_one', status: 'passed' });
+    expect(reasons).toMatch(/sub: selecting the subtest TestSub\/case_one is not supported/);
+  }, 180000);
+
+  it('[GO-009] does not count a logged line before a bare t.Fail as an assertion failure', async () => {
+    const root = project({ 'calc/calc.go': calc('return a - b'), [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
+\tt.Logf("Add(2, 3) = %d", Add(2, 3))
+\tif Add(2, 3) != 5 {
+\t\tt.Fail()
+\t}
+}`) });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome).toBe('inconclusive');
+    expect(receipt.assertions[0].failures).toEqual([]);
+    expect(receipt.reasons.join()).toMatch(/failed without a reported check/);
+  }, 180000);
+
+  it('[GO-010] refuses a subtest whose only check is in a sibling, and a name that another selected package also declares', async () => {
+    const root = project({ [TEST]: testFile(`func TestSub(t *testing.T) {
+\tt.Run("selected", func(t *testing.T) { _ = Add(1, 1) })
+\tt.Run("sibling", func(t *testing.T) { t.Skip("x"); t.Error("never") })
+}`),
+      'other/other.go': 'package other\n', 'other/other_test.go': testFile('func TestCALC_001_adds(t *testing.T) { t.Fatal("other package") }\nfunc TestOther(t *testing.T) { if 1 != 1 { t.Fatal("x") } }').replace('package calc', 'package other'),
+      'calc/more_test.go': testFile(ADDS) });
+    const sub = await run(root, [{ id: 'sub', test: TEST, assertion: 'TestSub/selected' }]);
+    expect(sub.outcome).toBe('inconclusive');
+    expect(sub.reasons.join()).toMatch(/selecting the subtest TestSub\/selected is not supported/);
+    // TestCALC_001_adds is selected in calc only; with TestOther selected in other, -run would also start
+    // other's TestCALC_001_adds.
+    const both = await run(root, [{ id: 'CALC-001', test: 'calc/more_test.go' },
+      { id: 'other', test: 'other/other_test.go', assertion: 'TestOther' }]);
+    expect(both.outcome).toBe('inconclusive');
+    expect(both.reasons.join()).toMatch(/TestCALC_001_adds is also a test in/);
   }, 180000);
 
   it('[GO-005] refuses a non _test.go file and a property selection', async () => {

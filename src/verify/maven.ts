@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
-import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
+import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
 type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
 
@@ -94,6 +94,9 @@ interface MavenCase {
   failures: string[];
 }
 
+const MESSAGE_LIMIT = 2000;
+const bounded = (text: string) => text.length > MESSAGE_LIMIT ? `${text.slice(0, MESSAGE_LIMIT)}… [truncated]` : text;
+
 const count = (value: string | undefined) => {
   const n = Number(value ?? '0');
   if (!Number.isInteger(n) || n < 0) throw new Error(`invalid Surefire count ${value}`);
@@ -125,7 +128,8 @@ function casesOf(files: Record<string, string>, nonce: string): { cases: MavenCa
         className: className.split('$')[0],
         fullName: [...nested, node.attrs.name ?? ''].join(' > '),
         status,
-        failures: failure ? [`${failure.name === 'failure' ? 'AssertionError' : 'Error'}: ${failure.attrs.type ?? 'unknown'}: ${failure.attrs.message ?? ''}`.trimEnd()] : [],
+        // Only the kind and the exception type: a failure message can quote any value the test touched.
+        failures: failure ? [bounded(`${failure.name === 'failure' ? 'AssertionError' : 'Error'}: ${failure.attrs.type ?? 'unknown'}`)] : [],
       });
     }
   }
@@ -164,10 +168,35 @@ export function methodCallsAssertion(source: string, method: string): boolean {
 /** CALC-001 becomes the token CALC_001, which a Java method name can carry. */
 const idToken = (id: string) => id.replace(/[^\w$]/g, '_');
 
+const caseSchema = z.object({
+  className: z.string(), fullName: z.string(),
+  status: z.enum(['passed', 'failed', 'error', 'skipped', 'flaky']),
+  failures: z.array(z.string().max(MESSAGE_LIMIT + 40)),
+}).strict();
 const reportSchema = z.object({
   nonce: z.string().regex(/^orca[0-9a-f]{32}$/),
-  files: z.record(z.string().regex(/^TEST-[\w.$-]+\.xml$/), z.string()),
-});
+  reports: z.number().int().nonnegative(),
+  error: z.string().max(MESSAGE_LIMIT).optional(),
+  totals: z.object({ tests: z.number().int(), failures: z.number().int(), errors: z.number().int(), skipped: z.number().int() }).strict(),
+  cases: z.array(caseSchema),
+}).strict();
+
+/**
+ * The receipt keeps only what the evidence rules read: per case its class, name, status and a bounded failure
+ * line, plus the suite totals. Surefire XML can hold system properties, environment and captured test output,
+ * so the raw reports never leave the machine that ran them.
+ */
+export function summarizeSurefire(files: Record<string, string>, nonce: string): string {
+  const empty = { tests: 0, failures: 0, errors: 0, skipped: 0 };
+  const reports = Object.keys(files).length;
+  try {
+    if (reports === 0) throw new Error('no Surefire report was written for this run');
+    const { cases, totals } = casesOf(files, nonce);
+    return JSON.stringify({ nonce, reports, totals, cases });
+  } catch (error) {
+    return JSON.stringify({ nonce, reports, error: bounded((error as Error).message), totals: empty, cases: [] });
+  }
+}
 
 /** Evidence from a Maven receipt's report; the same rules as Vitest's, with RED from a JUnit failure, never an error. */
 export function mavenEvidence(root: string, selection: TestSelection[], report: string, exitCode: number | null): Evidence {
@@ -176,9 +205,8 @@ export function mavenEvidence(root: string, selection: TestSelection[], report: 
   let green = false;
   let red = false;
   try {
-    const { nonce, files } = reportSchema.parse(JSON.parse(report));
-    if (Object.keys(files).length === 0) throw new Error('no Surefire report was written for this run');
-    const { cases, totals } = casesOf(files, nonce);
+    const { error, cases, totals } = reportSchema.parse(JSON.parse(report));
+    if (error) throw new Error(error);
     const failedTotal = cases.filter(c => c.status === 'failed').length;
     const erroredTotal = cases.filter(c => c.status === 'error').length;
     if (totals.tests !== cases.length || totals.failures !== failedTotal || totals.errors !== erroredTotal ||
@@ -202,7 +230,9 @@ export function mavenEvidence(root: string, selection: TestSelection[], report: 
           reasons.push(`${selected.id} passed but its test method calls no assertion Orca can see`);
         }
       }
-      assertions.push({ id: selected.id, test: selected.test, name: match.fullName, status: match.status, failures: match.failures });
+      // JUnit reports that the method returned, not that an assertion ran, so a pass is method-pass evidence.
+      assertions.push({ id: selected.id, test: selected.test, name: match.fullName, status: match.status, failures: match.failures,
+        ...(match.status === 'passed' ? { evidence: 'method-pass' as const } : {}) });
     }
     if (new Set(assertions.map(a => `${testClassOf(root, a.test)}\0${a.name}`)).size !== assertions.length) {
       reasons.push('An executed assertion was reused for multiple required IDs');
@@ -242,7 +272,7 @@ export function executeMavenTests(root: string, selection: TestSelection[]): Exe
     const run = spawnSync(entry, args, { cwd: root, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, CI: 'true', MAVEN_ARGS: undefined } });
     const files = Object.fromEntries(ours().map(f => [f, readFileSync(join(reports, f), 'utf8')]));
-    const report = JSON.stringify({ nonce, files });
+    const report = summarizeSurefire(files, nonce);
     const reasons: string[] = [];
     if (run.error) reasons.push(`Runner failed: ${run.error.message}`);
     const evidence = mavenEvidence(root, selection, report, run.status);
@@ -253,10 +283,12 @@ export function executeMavenTests(root: string, selection: TestSelection[]): Exe
       reasons.push('Execution inputs changed while the runner was running (is target/ ignored by git?)');
     }
     const tail = (text: string) => text.length > 64000 ? text.slice(-64000) : text;
-    return { version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
-      source, tests, runner, selection, command: { executable: entry, args, exit_code: run.status,
-        stdout: tail(run.stdout ?? ''), stderr: tail(run.stderr ?? '') }, report, report_sha256: hashBytes(report),
-      assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() };
+    // Maven's console repeats failure messages and whatever the tests print, so it stays out of the saved receipt.
+    return withDiagnostics({ version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
+      source, tests, runner, selection, command: { executable: entry, args, exit_code: run.status, stdout: '', stderr: '' },
+      report, report_sha256: hashBytes(report),
+      assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() },
+    { stdout: tail(run.stdout ?? ''), stderr: tail(run.stderr ?? '') });
   } finally {
     for (const file of ours()) rmSync(join(reports, file), { force: true });
     for (const file of existsSync(reports) ? readdirSync(reports).filter(f => f.endsWith(`-${nonce}.txt`)) : []) {

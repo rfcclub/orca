@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSyn
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
-import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
+import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
 type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
 
@@ -166,7 +166,9 @@ function casesOf(output: string): { cases: RustCase[]; targets: Record<string, T
     if (c.status !== 'failed') continue;
     const panic = panics.get(`${c.target}\0${c.name}`);
     // A failure without a standard assert panic (unwrap, panic!, a Result error) is not an assertion failure.
-    if (panic && ASSERT_PANIC.test(panic.message)) c.failures = [bounded(`AssertionError: ${panic.at}: ${panic.message}`)];
+    // Only the macro's own words: a custom message or the asserted expression can quote any value the test touched.
+    const macro = panic ? ASSERT_PANIC.exec(panic.message) : null;
+    if (panic && macro) c.failures = [bounded(`AssertionError: ${panic.at}: ${macro[0].replace(/: $/, '')}`)];
     else c.status = 'error';
   }
   return { cases, targets };
@@ -290,10 +292,12 @@ export function executeCargoTests(root: string, selection: TestSelection[]): Exe
       reasons.push('Execution inputs changed while the runner was running (is target/ ignored by git?)');
     }
     const tail = (text: string) => text.length > 64000 ? text.slice(-64000) : text;
-    return { version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
+    // cargo's output carries panic messages and captured test output, so it stays out of the saved receipt.
+    return withDiagnostics({ version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
       source, tests, runner, selection, command: { executable: entry, args: filter.length ? args : [], exit_code: status,
-        stdout: tail(output), stderr: '' }, report, report_sha256: hashBytes(report),
-      assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() };
+        stdout: '', stderr: '' }, report, report_sha256: hashBytes(report),
+      assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() },
+    { stdout: tail(output), stderr: '' });
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

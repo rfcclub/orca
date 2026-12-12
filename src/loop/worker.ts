@@ -13,6 +13,9 @@ const configSchema = z.object({
   pilotfishModule: z.string().min(1), roles: z.record(z.string(), z.string().min(1)),
   driver: z.object({ command: z.string().min(1), args: z.array(z.string()),
     env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]) }).strict(),
+  /** The project's full test suite, run without a shell before a join task's gate (#17), e.g. ["./mvnw", "test"]. */
+  suite: z.object({ command: z.string().min(1), args: z.array(z.string()).default([]),
+    env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).default([]) }).strict().optional(),
 }).strict();
 export type LoopConfig = z.infer<typeof configSchema>;
 export function validateLoopConfig(input: unknown): LoopConfig {

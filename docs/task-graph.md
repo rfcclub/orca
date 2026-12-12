@@ -127,11 +127,23 @@ Built:
 - The loop waits for the whole batch before stopping on a failed attempt; tasks that
   reached GREEN keep that stage and finish first on resume.
 
-Next:
+### Join tasks
 
-- A task can be marked `"kind": "join"`. Its gate runs the project's full suite through a
-  configured command in `loop.config.json` (`"suite": ["./mvnw", "test"]` for forge,
-  `["pnpm", "exec", "vitest", "run"]` for Orca), so non-JavaScript repositories work.
+A task marked `"kind": "join"` (`orca plan-json add T9 --join --depends-on T1,T2 ...`) brings
+parallel work back together. Before its gate, `orca loop` runs the project's full suite with the
+command in `loop.config.json`:
+
+```json
+"suite": { "command": "./mvnw", "args": ["test"], "env": ["JAVA_HOME", "MAVEN_OPTS"] }
+```
+
+- The suite runs from the project root inside the loop's wall-clock budget. Only `PATH`, `LANG`
+  and the variables named in `env` reach it, so a JVM project lists `JAVA_HOME` and friends.
+- A failing suite stops the loop with `Full suite failed at join T9: ...`. The join stays at its
+  gate, so `orca loop --resume` runs the suite again after the fix.
+- Every run leaves a receipt in `.harness/loop-commands/`.
+- A join must depend on something and cannot be optional; skipping it would skip the suite.
+  A plan with a join and no `suite` in the config is refused before the loop starts.
 - RED/GREEN evidence itself still runs only vitest or bun; a Java project needs #21 before
   `orca loop` can drive it.
 

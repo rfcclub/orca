@@ -13,7 +13,7 @@ const lib = (body: string) => `pub fn add(a: i32, b: i32) -> i32 { ${body} }\n`;
 const testFile = (body: string) => `use calc::add;\n\n${body}\n`;
 const ADDS = `#[test]\nfn calc_001_adds() {\n    assert_eq!(add(2, 3), 5);\n}`;
 
-function project(files: Record<string, string>, framework: string | null = 'cargo-test'): string {
+function project(files: Record<string, string>, framework: string | null = 'cargo-test', acceptMethodPass = true): string {
   const root = mkdtempSync(join(tmpdir(), 'orca-rust-'));
   roots.push(root);
   const all = { 'Cargo.toml': '[package]\nname = "calc"\nversion = "0.1.0"\nedition = "2021"\n', '.gitignore': '/target\n',
@@ -24,7 +24,8 @@ function project(files: Record<string, string>, framework: string | null = 'carg
   }
   if (framework) {
     mkdirSync(join(root, 'openspec'), { recursive: true });
-    writeFileSync(join(root, 'openspec/config.yaml'), `schema: spec-driven\ntdd:\n  framework: ${framework}\n`);
+    writeFileSync(join(root, 'openspec/config.yaml'),
+      `schema: spec-driven\ntdd:\n  framework: ${framework}\n${acceptMethodPass ? '  accept_method_pass: true\n' : ''}`);
   }
   if (hasCargo) execFileSync('cargo', ['generate-lockfile', '--offline'], { cwd: root, stdio: 'ignore' });
   git(root, ['init', '-q']);
@@ -100,7 +101,7 @@ describe.skipIf(!hasCargo)('cargo-test runner', () => {
   it('[RUST-002] runs a passing integration test to GREEN with only the selected test, and binds the toolchain', async () => {
     const root = project({ [TEST]: testFile(`${ADDS}\n#[test]\nfn boom() { let v: Option<i32> = None; v.unwrap(); }`) });
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
-    expect(receipt.outcome, JSON.stringify(receipt.reasons) + receipt.command.stdout.slice(-2000)).toBe('green');
+    expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
     expect(receipt.runner.framework).toBe('cargo-test');
     expect(receipt.runner.version).toMatch(/^cargo 1\.\d+[\s\S]*rustc 1\.\d+/);
     expect(receipt.command.args).toEqual(['test', '--locked', '--no-fail-fast', '--test', 'calc', '--', '--exact', 'calc_001_adds',
@@ -124,6 +125,23 @@ describe.skipIf(!hasCargo)('cargo-test runner', () => {
     const compile = await run(broken, [{ id: 'CALC-001', test: TEST }]);
     expect(compile.outcome).toBe('inconclusive');
     expect(compile.reasons.join()).toMatch(/did not finish test target calc/);
+  }, 300000);
+
+  it('[RUST-008] keeps a pass from GREEN without the method-pass opt-in, and saves no message or output', async () => {
+    const marker = 'synthetic-private-value-e27c';
+    const strict = project({ [TEST]: testFile(ADDS) }, 'cargo-test', false);
+    const refused = await run(strict, [{ id: 'CALC-001', test: TEST }]);
+    expect(refused.outcome).toBe('inconclusive');
+    expect(refused.reasons.join()).toMatch(/CALC-001: the runner saw the test method pass but not that a check ran in it \(method-pass\)/);
+    expect((await execution()).validateExecutionReceipt(strict, refused)).toBe(false);
+    const red = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(`#[test]
+fn calc_001_adds() { println!("out ${marker}"); eprintln!("err ${marker}"); assert_eq!(add(2, 3), 5, "message ${marker}"); }`) });
+    const receipt = await run(red, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('red');
+    expect(receipt.assertions[0].failures).toEqual([expect.stringMatching(/^AssertionError: tests\/calc\.rs:\d+:\d+: assertion `left == right` failed$/)]);
+    expect(JSON.stringify(receipt)).not.toContain(marker);
+    expect(receipt.diagnostics?.stdout).toContain(marker);
+    expect((await execution()).validateExecutionReceipt(red, receipt)).toBe(true);
   }, 300000);
 
   it('[RUST-004] keeps a test without a visible assert, an ignored test, should_panic and a missing id inconclusive', async () => {
