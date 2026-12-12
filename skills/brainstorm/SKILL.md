@@ -28,12 +28,18 @@ Socratic dialogue to explore a problem space, generate 2-3 approaches, weigh tra
    - Summarise the idea in one sentence
    - List trade-offs (pros/cons)
    - Identify risks (technical debt, complexity, integration)
-4. **Synthesise into a recommendation.** Which approach best balances the constraints? Why?
-5. **Write `proposal.md`** with:
+4. **Optional pre-mortem for risky or uncertain changes.** Offer it when the change is hard to reverse (data migration, published interface, security boundary) or highly uncertain (unproven approach, unknown dependency behaviour). The author decides; skip it for small, reversible changes with no new failure surface.
+   - Assume the change shipped and failed. Write the most plausible causes, each tied to a concrete trigger (a state, an input, a sequence).
+   - For each cause, name the cheapest evidence that would catch it early (a test, an assertion, a check), or say plainly that no cheap evidence exists.
+   - Put the result in the proposal as a short `## How this could fail` section. Each cause with cheap evidence becomes a test or task in the plan.
+   - This is not a gate: a proposal without a pre-mortem is still valid.
+5. **Synthesise into a recommendation.** Which approach best balances the constraints? Why?
+6. **Write `proposal.md`** with:
    - **Motivation** — why change is needed
    - **What changes** — high-level scope
    - **Capabilities** — what the system can do after
    - **Non-goals** — explicitly excluded
+   - **How this could fail** — only when a pre-mortem was done (step 4)
 
 ## Output
 

@@ -32,6 +32,7 @@ Break design into bite-sized tasks (2-5 min each). Every step has exact code, no
    - Write failing test (RED) → verify fail → implement (GREEN) → verify pass → commit
    - VERIFY step at end of each task
 6. **Reference spec scenarios by ID** so traceability is clear.
+   If the proposal has a `## How this could fail` section, each cause with cheap evidence becomes a test or task here; name the cause it covers.
 7. **Write `tasks.md`** in `changes/<name>/tasks.md`.
 
 ## Output
