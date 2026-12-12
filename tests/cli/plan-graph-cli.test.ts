@@ -72,23 +72,51 @@ describe('plan-json on a graph plan', () => {
     expect(r.out).toContain('A: waits on IFACE')
   })
 
-  it('finish accepts a skipped optional task as final', () => {
-    orca(['plan-json', 'init', change, '--trace', 'intent.md', '--resolved-by', 't', '--dag'])
-    add('A', 'src/a.js')
-    add('OPT', 'src/opt.js', ['--optional'])
-    const plan = JSON.parse(readFileSync(planPath(), 'utf8'))
-    plan.tasks[0].status = 'complete'
-    plan.tasks[1].status = 'skipped'
-    plan.tasks[1].skip = { reason: 'r', at: 't', plan_contract_sha256: 'c', plan_verdict_sha256: 'v' }
-    writeFileSync(planPath(), JSON.stringify(plan, null, 2))
-    const r = orca(['plan-json', 'finish', change])
-    expect(r.status).toBe(0)
-    expect(r.out).toContain('All 2 task(s) complete')
-  })
-
   it('task skip needs a reason', () => {
     const r = orca(['task', 'skip', change, 'OPT'])
     expect(r.status).not.toBe(0)
     expect(r.out).toContain('--reason is required')
+  })
+})
+
+describe('plan-json finish checks skip records (#17 follow-up)', () => {
+  const finishWith = async (skip: unknown) => {
+    orca(['plan-json', 'init', change, '--trace', 'intent.md', '--resolved-by', 't', '--dag'])
+    add('A', 'src/a.js')
+    add('DOCS', 'src/docs.js', ['--optional'])
+    const dir = join(cwd, 'orca/changes', change)
+    mkdirSync(join(dir, '.harness/gate-verdicts'), { recursive: true })
+    writeFileSync(join(dir, '.harness/gate-verdicts/1-plan.json'),
+      JSON.stringify({ kind: 'plan', verdict: 'PASS', artifact: 'plan.json', bound_artifact_sha256: 'x' }))
+    const plan = JSON.parse(readFileSync(planPath(), 'utf8'))
+    plan.tasks[0].status = 'complete'
+    plan.tasks[1].status = 'skipped'
+    if (skip === 'current') {
+      const controller = '../../dist/loop/controller.js'
+      const { planContract, planVerdictFile } = await import(controller)
+      writeFileSync(planPath(), JSON.stringify(plan, null, 2) + '\n')
+      plan.tasks[1].skip = { reason: 'not needed', at: 'now', plan_contract_sha256: planContract(dir),
+        plan_verdict_sha256: planVerdictFile(dir).hash }
+    } else if (skip) plan.tasks[1].skip = skip
+    writeFileSync(planPath(), JSON.stringify(plan, null, 2) + '\n')
+    return orca(['plan-json', 'finish', change])
+  }
+
+  it('refuses a skipped task with no skip record', async () => {
+    const r = await finishWith(undefined)
+    expect(r.status).not.toBe(0)
+    expect(r.out).toContain('DOCS is marked skipped without a skip record')
+  })
+
+  it('refuses a skip record bound to a different approved plan', async () => {
+    const r = await finishWith({ reason: 'old', at: 'then', plan_contract_sha256: 'stale', plan_verdict_sha256: 'stale' })
+    expect(r.status).not.toBe(0)
+    expect(r.out).toContain('DOCS has a skip record for a different approved plan')
+  })
+
+  it('accepts a skip record bound to the current plan and verdict', async () => {
+    const r = await finishWith('current')
+    expect(r.status, r.out).toBe(0)
+    expect(r.out).toContain('All 2 task(s) complete')
   })
 })

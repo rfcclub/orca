@@ -5,20 +5,27 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { hasApprovalRecord } from '../harness/gate-plan.js';
 import { readPlanJson } from '../harness/plan-json.js';
-import { graphContract, nextTask, planBytesBeforeSkips, validatePlanGraph } from '../harness/plan-graph.js';
+import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
+import type { PlanJson, PlanTask } from '../harness/types.js';
 import { hashBytes } from '../verify/execution.js';
 import { safePath, acquireProjectLock } from './process.js';
 
 const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttempts: z.number().int().positive(),
   wallMs: z.number().int().positive(), tokenBudget: z.number().int().positive(), maxTokensPerAttempt: z.number().int().positive() });
 export type LoopBudgets = z.infer<typeof budgetsSchema>;
-export interface LoopOptions { root: string; changeDir: string; name: string; budgets: LoopBudgets; configHash?: string; resumeCommand?: string }
+export interface LoopOptions {
+  root: string; changeDir: string; name: string; budgets: LoopBudgets; configHash?: string; resumeCommand?: string;
+  /** Run up to this many ready tasks' model attempts at once (graph plans only, #17 slice 2). Default 1. */
+  parallel?: number;
+}
 export interface LoopDeps {
   admission?: () => void;
   start: (id: string) => Promise<void>;
   attempt: (id: string, remainingMs: number, maxTokens: number) => Promise<{ status: string; reason?: string }>;
   complete: (id: string) => Promise<void>;
   gate: (id: string) => Promise<string>;
+  /** Close Apply and run the change-level gate when the last open task was skipped after every other task's gate (#17). */
+  finalize?: () => Promise<string>;
   verify: () => Promise<boolean>;
 }
 export interface LoopState {
@@ -26,6 +33,8 @@ export interface LoopState {
   plan_verdict_sha256: string; config_sha256: string; branch: string;
   attempts: Record<string, number>; tokens_reserved: number;
   stages: Record<string, 'apply' | 'complete' | 'gate' | 'done'>;
+  /** True once a change-level gate ran with every task complete or skipped. */
+  finalized?: boolean;
   status: 'running' | 'complete' | 'stopped'; reason?: string; next_command?: string;
 }
 export interface LoopResult { status: 'complete' | 'stopped'; reason?: string; next_command?: string; state?: LoopState }
@@ -34,6 +43,7 @@ const stateSchema = z.object({
   plan_verdict_sha256: z.string(), config_sha256: z.string(), branch: z.string(),
   attempts: z.record(z.string(), z.number().int().nonnegative()), tokens_reserved: z.number().int().nonnegative(),
   stages: z.record(z.string(), z.enum(['apply', 'complete', 'gate', 'done'])),
+  finalized: z.boolean().optional(),
   status: z.enum(['running', 'complete', 'stopped']), reason: z.string().optional(), next_command: z.string().optional(),
 });
 
@@ -47,6 +57,26 @@ export function planContract(dir: string): string {
       assertion: t.assertion, files: t.files, consumes: t.consumes })),
     // Legacy plans hash exactly as before; graph plans also bind execution, edges and optional flags (#17).
     ...(graph === undefined ? {} : { graph }) }));
+}
+/**
+ * Problems with the skip records of a plan's skipped tasks (#17): each needs a reason and must be bound to
+ * the current approved plan contract and plan verdict. Shared by the loop and plan-json finish.
+ */
+export function skipRecordProblems(dir: string): string[] {
+  const plan = readPlanJson(dir);
+  const skipped = plan.tasks.filter(t => t.status === 'skipped');
+  if (!skipped.length) return [];
+  let contract: string, verdictHash: string;
+  try { contract = planContract(dir); verdictHash = planVerdict(dir).hash; }
+  catch (error) { return [`skipped task(s) need a passing plan verdict: ${(error as Error).message}`]; }
+  const problems: string[] = [];
+  for (const t of skipped) {
+    if (!t.skip?.reason?.trim()) problems.push(`${t.id} is marked skipped without a skip record; use orca task skip`);
+    else if (t.skip.plan_contract_sha256 !== contract || t.skip.plan_verdict_sha256 !== verdictHash) {
+      problems.push(`${t.id} has a skip record for a different approved plan; use orca task skip again`);
+    }
+  }
+  return problems;
 }
 export function planVerdictFile(dir: string): { hash: string; bound: string } { return planVerdict(dir); }
 function planVerdict(dir: string): { hash: string; bound: string } {
@@ -132,6 +162,62 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       if (Date.now() - startTime >= budget.wallMs) throw new Error('Wall-clock budget exhausted');
     };
     let count = 0;
+    const parallel = opts.parallel ?? 1;
+    if (!Number.isSafeInteger(parallel) || parallel < 1) throw new Error('--parallel must be a positive integer');
+    const passed = (verdict: string) => ['PASS', 'PASS_WITH_WARNINGS'].includes(verdict);
+    const outcome = (t: PlanTask) => {
+      if (state!.stages[t.id] === 'done') return 'done' as const;
+      if (t.status === 'skipped') {
+        if (state!.stages[t.id]) throw new Error(`${t.id} is marked skipped after the loop started it; a started task cannot be skipped`);
+        return 'skipped' as const;
+      }
+      // Resume a task the loop already started before picking a new one; a task completed outside
+      // the loop still waits for its predecessors before its gate runs.
+      return state!.stages[t.id] || t.status === 'in_progress' ? 'started' as const : undefined;
+    };
+    /** RED for a task that has not started. */
+    const startTask = async (task: PlanTask) => {
+      if (task.status === 'complete' && !state!.stages[task.id]) state!.stages[task.id] = 'gate';
+      if (!state!.stages[task.id]) {
+        await deps.start(task.id); check();
+        state!.stages[task.id] = 'apply'; save(); event('red', { task: task.id });
+      }
+    };
+    /** Model attempts until GREEN; returns a stop when a budget runs out or an attempt is invalid. */
+    const applyTask = async (task: PlanTask, plan: PlanJson): Promise<LoopResult | undefined> => {
+      const limit = Math.min(budget.maxAttempts, plan.escalation.max_improvement_iterations);
+      while (state!.stages[task.id] === 'apply') {
+        check();
+        if ((state!.attempts[task.id] ?? 0) >= limit) return { status: 'stopped', reason: 'Attempt budget exhausted',
+          next_command: `hammerhead-debug open --symptom ${quote(task.id + ': test still failing')} --repro ${quote('orca verify ' + quote(opts.name))} --dir ${quote(dir)}` };
+        if (state!.tokens_reserved + budget.maxTokensPerAttempt > budget.tokenBudget) return { status: 'stopped', reason: 'Token reservation budget exhausted' };
+        state!.attempts[task.id] = (state!.attempts[task.id] ?? 0) + 1;
+        state!.tokens_reserved += budget.maxTokensPerAttempt; save(); event('attempt', { task: task.id, attempt: state!.attempts[task.id] });
+        const result = await deps.attempt(task.id, budget.wallMs - (Date.now() - startTime), budget.maxTokensPerAttempt);
+        check();
+        if (result.status === 'complete') { state!.stages[task.id] = 'complete'; save(); }
+        else if (result.status !== 'escalate') return { status: 'stopped', reason: result.reason ?? 'Pilotfish attempt invalid' };
+      }
+      return undefined;
+    };
+    /** GREEN and gate, always one task at a time in the main worktree. */
+    const finishTask = async (task: PlanTask): Promise<LoopResult | undefined> => {
+      if (state!.stages[task.id] === 'complete') {
+        if (readPlanJson(dir).tasks.find(t => t.id === task.id)?.status !== 'complete') await deps.complete(task.id);
+        check(); state!.stages[task.id] = 'gate'; save(); event('green', { task: task.id });
+      }
+      if (state!.stages[task.id] === 'gate') {
+        const result = await deps.gate(task.id);
+        check(); event('gate', { task: task.id, verdict: result });
+        if (!passed(result)) return stop(`Code gate ${result}`);
+        // The driver gates the whole change when the plan was terminal at this gate; the project lock keeps
+        // a skip from landing in between, so the same check here tells whether that gate was the final one.
+        if (readPlanJson(dir).tasks.every(t => t.status === 'complete' || t.status === 'skipped')) state!.finalized = true;
+        state!.stages[task.id] = 'done'; save();
+      }
+      count++;
+      return undefined;
+    };
     state.status = 'running'; save();
     for (;;) {
       check();
@@ -139,58 +225,51 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       if (!plan.tasks.length || new Set(plan.tasks.map(t => t.id)).size !== plan.tasks.length) throw new Error('Plan needs unique nonempty tasks');
       const graphErrors = validatePlanGraph(plan);
       if (graphErrors.length) throw new Error(`Invalid plan graph: ${graphErrors.join('; ')}`);
-      const next = nextTask(plan, t => {
-        if (state!.stages[t.id] === 'done') return 'done';
-        if (t.status === 'skipped') {
-          if (state!.stages[t.id] || t.skip?.plan_contract_sha256 !== state!.plan_contract_sha256 || !t.skip.reason) {
-            throw new Error(`${t.id} is marked skipped without a skip record for this approved plan; use orca task skip`);
-          }
-          return 'skipped';
-        }
-        // Resume a task the loop already started before picking a new one; a task completed outside
-        // the loop still waits for its predecessors before its gate runs.
-        return state!.stages[t.id] || t.status === 'in_progress' ? 'started' : undefined;
-      });
+      const skipProblems = skipRecordProblems(dir);
+      if (skipProblems.length) throw new Error(skipProblems.join('; '));
+      if (parallel > 1 && !isDagPlan(plan)) throw new Error('--parallel needs a graph plan ("execution": "dag"); a legacy plan runs in order');
+      const next = nextTask(plan, outcome);
       if (next.kind === 'blocked') return stop(`No task can run: ${next.reasons.join('; ')}`);
       const task = next.kind === 'task' ? next.task : undefined;
       if (!task) {
         if (plan.tasks.some(t => t.status !== 'complete' && t.status !== 'skipped')) throw new Error('Completed loop state disagrees with plan');
+        if (!state.finalized) {
+          // Reached when the last open task was an optional one skipped after every other task's gate:
+          // no gate saw the whole plan terminal, so Apply is still open and no change-level gate exists.
+          if (!deps.finalize) throw new Error('Final change-level gate required, but this driver cannot run it');
+          const result = await deps.finalize();
+          check(); event('gate', { task: null, verdict: result });
+          if (!passed(result)) return stop(`Code gate ${result}`);
+          state.finalized = true; save();
+        }
         if (!await deps.verify()) return stop('Final executable verification failed', `orca verify ${opts.name}`);
         check(); state.status = 'complete'; delete state.reason; delete state.next_command; save(); event('complete', {});
         return { status: 'complete', state };
       }
       if (count >= budget.maxTasks) return stop('Task budget exhausted');
-      if (task.status === 'complete' && !state.stages[task.id]) state.stages[task.id] = 'gate';
-      if (!state.stages[task.id]) {
-        await deps.start(task.id); check();
-        state.stages[task.id] = 'apply'; save(); event('red', { task: task.id });
+      // A task already past its model attempts finishes first, alone; otherwise every ready task that has
+      // not reached GREEN yet may share one batch. File scopes of ready tasks never overlap (slice 1).
+      const finishing = plan.tasks.find(t => state!.stages[t.id] === 'complete' || state!.stages[t.id] === 'gate' ||
+        (t.status === 'complete' && !state!.stages[t.id] && outcome(t) !== 'done'));
+      const batch = parallel > 1 && !finishing
+        ? readyTasks(plan, outcome).filter(t => t.status !== 'complete').slice(0, Math.min(parallel, budget.maxTasks - count))
+        : [];
+      if (batch.length > 1) {
+        for (const t of batch) await startTask(t);
+        event('batch', { tasks: batch.map(t => t.id) });
+        const settled = await Promise.allSettled(batch.map(t => applyTask(t, plan)));
+        const failure = settled.find(r => r.status === 'rejected') as PromiseRejectedResult | undefined;
+        if (failure) throw failure.reason;
+        const halted = settled.map(r => (r as PromiseFulfilledResult<LoopResult | undefined>).value).find(Boolean);
+        if (halted) return stop(halted.reason!, halted.next_command);
+        for (const t of batch) { const halt = await finishTask(t); if (halt) return halt; }
+        continue;
       }
-      if (state.stages[task.id] === 'apply') {
-        const limit = Math.min(budget.maxAttempts, plan.escalation.max_improvement_iterations);
-        while (state.stages[task.id] === 'apply') {
-          check();
-          if ((state.attempts[task.id] ?? 0) >= limit) return stop('Attempt budget exhausted',
-            `hammerhead-debug open --symptom ${quote(task.id + ': test still failing')} --repro ${quote('orca verify ' + quote(opts.name))} --dir ${quote(dir)}`);
-          if (state.tokens_reserved + budget.maxTokensPerAttempt > budget.tokenBudget) return stop('Token reservation budget exhausted');
-          state.attempts[task.id] = (state.attempts[task.id] ?? 0) + 1;
-          state.tokens_reserved += budget.maxTokensPerAttempt; save(); event('attempt', { task: task.id, attempt: state.attempts[task.id] });
-          const result = await deps.attempt(task.id, budget.wallMs - (Date.now() - startTime), budget.maxTokensPerAttempt);
-          check();
-          if (result.status === 'complete') { state.stages[task.id] = 'complete'; save(); }
-          else if (result.status !== 'escalate') return stop(result.reason ?? 'Pilotfish attempt invalid');
-        }
-      }
-      if (state.stages[task.id] === 'complete') {
-        if (readPlanJson(dir).tasks.find(t => t.id === task.id)?.status !== 'complete') await deps.complete(task.id);
-        check(); state.stages[task.id] = 'gate'; save(); event('green', { task: task.id });
-      }
-      if (state.stages[task.id] === 'gate') {
-        const result = await deps.gate(task.id);
-        check(); event('gate', { task: task.id, verdict: result });
-        if (!['PASS', 'PASS_WITH_WARNINGS'].includes(result)) return stop(`Code gate ${result}`);
-        state.stages[task.id] = 'done'; save();
-      }
-      count++;
+      await startTask(task);
+      const halted = await applyTask(task, plan);
+      if (halted) return stop(halted.reason!, halted.next_command);
+      const halt = await finishTask(task);
+      if (halt) return halt;
     }
   } catch (error) {
     if (!writable) return { status: 'stopped', reason: (error as Error).message, next_command: command };

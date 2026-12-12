@@ -9,6 +9,7 @@ import { TransitionGuard } from '../../harness/transition-guard.js';
 import { sha256File, recordPhaseComplete, readPhaseJson } from '../../harness/phase-json.js';
 import type { PlanTask, TaskArtifact, ArtifactRef, PlanDependency } from '../../harness/types.js';
 import { executeTests, hashBytes, selectedFile, validateExecutionReceipt } from '../../verify/execution.js';
+import { skipRecordProblems } from '../../loop/controller.js';
 
 function flag(args: string[], name: string): string | undefined {
   const idx = args.indexOf(`--${name}`);
@@ -285,7 +286,13 @@ function cmdFinish(name: string, _args: string[]): void {
     console.error(`✗  plan.json graph is invalid: ${graphErrors.join('; ')}`);
     process.exit(1);
   }
-  // A skipped optional task (orca task skip) is final; it contributes no evidence of its own.
+  // A skipped optional task (orca task skip) is final; it contributes no evidence of its own, but its
+  // skip record must be bound to the approved plan, exactly as the loop requires.
+  const skipProblems = skipRecordProblems(changeDir);
+  if (skipProblems.length > 0) {
+    console.error(`✗  ${skipProblems.join('; ')}`);
+    process.exit(1);
+  }
   const incomplete = plan.tasks.filter(t => t.status !== 'complete' && t.status !== 'skipped');
   if (incomplete.length > 0) {
     console.error(`✗  ${incomplete.length} task(s) not complete yet: ${incomplete.map(t => t.id).join(', ')}`);
