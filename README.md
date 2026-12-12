@@ -105,7 +105,7 @@ It does not require design or task files. See [Lightweight spec source](./USAGE.
 | `orca check-outcomes <name>` | Check optional outcome evidence; add `--local-review` or `--online` for review |
 | `orca review-outcome <name>` | Sign an eligible local stage with a configured reviewer key |
 | `orca craft <name>` | Show craft review verdict (maintainability) |
-| `orca gate-pipeline` | Aggregate all change verdicts → SHIP/HOLD/ESCALATE |
+| `orca gate-pipeline` | Aggregate all change verdicts → SHIP/HOLD/REQUEST_REVIEWERS |
 | `orca learn <name>` | Extract lessons from gate history |
 | `orca plan-json <action> <name>` | Weak-model task list (init/add/start/complete/finish/show) |
 | `orca publish [--dry-run]` | Publish current version to npm |

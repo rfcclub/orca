@@ -19,7 +19,7 @@ export class TransitionGuard {
       const latestCode = readLatestVerdicts(this.changeDir).code
       if (latestCode && (
         latestCode.verdict === 'BLOCK' ||
-        latestCode.verdict === 'ESCALATE_TO_REVIEWER' ||
+        latestCode.verdict === 'REQUEST_REVIEWERS' ||
         !KNOWN_GATE_VERDICTS.has(latestCode.verdict)
       )) {
         if (latestCode.harness_unwritable) {

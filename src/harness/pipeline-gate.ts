@@ -1,6 +1,6 @@
-import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict } from './types.js'
+import { GATE_VERDICTS, normalizeGateVerdict, REQUEST_REVIEWERS_NEXT_ACTION, type GateVerdict } from './types.js'
 
-export type PipelineDecision = 'SHIP' | 'HOLD' | 'ESCALATE_TO_REVIEWER'
+export type PipelineDecision = 'SHIP' | 'HOLD' | 'REQUEST_REVIEWERS'
 
 export interface PipelineVerdictEntry {
   verdict: GateVerdict
@@ -62,7 +62,7 @@ export function runPipelineGate(entries: PipelineVerdictEntry[]): PipelineResult
   }
 
   const planBlocked = verdicts.filter(
-    v => v.plan?.verdict === 'BLOCK' || v.plan?.verdict === 'REVISE' || v.plan?.verdict === 'ESCALATE_TO_REVIEWER',
+    v => v.plan?.verdict === 'BLOCK' || v.plan?.verdict === 'REVISE' || v.plan?.verdict === 'REQUEST_REVIEWERS',
   )
   const planMissing = verdicts.filter(v => v.plan && !v.plan.verdict && v.plan.required)
   if (planBlocked.length > 0 || planMissing.length > 0) {
@@ -76,19 +76,20 @@ export function runPipelineGate(entries: PipelineVerdictEntry[]): PipelineResult
     .filter(v => v.plan && !v.plan.verdict && !v.plan.required)
     .map(v => `${v.change ?? 'unknown'}: no plan verdict (created before gate-plan existed)`)
 
-  // REVISE means the reviewer asked for changes: it never ships. An explicit escalation always
-  // reaches an independent reviewer, and so do three or more revisions at once; otherwise REVISE holds.
+  // REVISE means the reviewer asked for changes: it never ships. A review request always goes to
+  // independent reviewers, and so do three or more revisions at once; otherwise REVISE holds.
+  // Requesting review is never SHIP: only the existing review and approval path merges.
   const revises = verdicts.filter(v => v.verdict === 'REVISE')
-  const escalations = verdicts.filter(v => v.verdict === 'ESCALATE_TO_REVIEWER')
+  const escalations = verdicts.filter(v => v.verdict === 'REQUEST_REVIEWERS')
   if (escalations.length > 0 || revises.length >= 3) {
     const reasons = [
-      ...(escalations.length > 0 ? [`${escalations.length} change(s) need an independent reviewer`] : []),
+      ...(escalations.length > 0 ? [`${escalations.length} change(s) ask independent reviewers to check`] : []),
       ...(revises.length > 0 ? [`${revises.length} change(s) require revision`] : []),
     ]
     return {
-      decision: 'ESCALATE_TO_REVIEWER',
+      decision: 'REQUEST_REVIEWERS',
       blocking: [...escalations, ...revises].map(v => v.change ?? 'unknown'),
-      summary: `ESCALATE: ${reasons.join(', ')}`,
+      summary: `REQUEST_REVIEWERS: ${reasons.join(', ')}. Next: ${REQUEST_REVIEWERS_NEXT_ACTION}`,
     }
   }
   if (revises.length > 0) {

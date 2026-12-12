@@ -129,12 +129,12 @@ test was the only evidence for a requirement fails final verification.
   ```json
   "routes": {
     "PASS": "continue", "PASS_WITH_WARNINGS": "continue",
-    "REVISE": "retry", "ESCALATE_TO_REVIEWER": "review",
+    "REVISE": "retry", "REQUEST_REVIEWERS": "review",
     "BLOCK": "human", "attempts_exhausted": "hammerhead"
   }
   ```
 
-  The table can only make the flow stricter: no route can turn REVISE, ESCALATE or BLOCK
+  The table can only make the flow stricter: no route can turn REVISE, REQUEST_REVIEWERS or BLOCK
   into a merge (see #40, where REVISE stopped shipping).
 - Reviewer fan-out: a gate node can list several reviewers. All run on the same diff;
   the combined verdict is the most severe one, so one BLOCK holds the change.
