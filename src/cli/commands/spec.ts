@@ -22,6 +22,13 @@ const DEFAULT_PROPOSAL = `## Why
 ## Impact
 
 <!-- Affected code, APIs, dependencies, systems -->
+
+<!-- Optional: "## How this could fail". For a change that is hard to reverse
+(data migration, published interface, security boundary) or highly uncertain,
+assume it shipped and failed: list the most plausible causes, each with a
+concrete trigger and the cheapest evidence that would catch it early (a test,
+an assertion, a check), or "no cheap evidence". Each item with cheap evidence
+becomes a test or task in the plan. Skip it for small, reversible changes. -->
 `;
 
 const DEFAULT_SPEC = `## ADDED Requirements

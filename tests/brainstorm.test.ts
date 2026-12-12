@@ -69,3 +69,12 @@ describe('Brainstorm Validator', () => {
     expect(result.valid).toBe(true);
   });
 });
+
+describe('optional pre-mortem', () => {
+  it('the proposal template offers "How this could fail" as an optional, commented section', async () => {
+    const { readFileSync } = await import('node:fs');
+    const template = readFileSync(new URL('../schemas/spec-driven/templates/proposal.md', import.meta.url), 'utf8');
+    expect(template).toMatch(/<!-- Optional: "## How this could fail"/);
+    expect(template).not.toMatch(/^## How this could fail/m);
+  });
+});
