@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { declaredClasses, declaresPartialType, dotnetEvidence, dotnetFilter, failureKind, methodCallsAssertion, multiTargetFiles, summarizeTrx,
+import { declaredClasses, declaresPartialType, dotnetEvidence, dotnetFilter, failureKind, methodCallsAssertion, evaluatedFrameworks, summarizeTrx,
   testProjectOf } from '../../src/verify/dotnet.js';
 
 const hasDotnet = (() => {
@@ -116,21 +116,15 @@ internal sealed class Box<T, U> { }`)).toEqual(['A.B.Outer', 'A.B.Outer+Inner', 
     expect(methodCallsAssertion(`${source}\nclass Other { public void A() { Assert.True(true); } }`, 'A')).toBe(false);
   });
 
-  it('sees a partial type and a test project that builds for several target frameworks', () => {
+  it('sees a partial type, and reads the target frameworks MSBuild evaluates', () => {
     expect(declaresPartialType('public partial class CalcTests { }')).toBe(true);
     expect(declaresPartialType('internal sealed partial record Row(int A);')).toBe(true);
     expect(declaresPartialType('// partial class Old\npublic class CalcTests { string s = "partial class"; }')).toBe(false);
-    const root = mkdtempSync(join(tmpdir(), 'orca-dotnet-tfm-'));
-    roots.push(root);
-    mkdirSync(join(root, 'tests/Calc.Tests'), { recursive: true });
-    writeFileSync(join(root, PROJECT), XUNIT.replace('<TargetFramework>net8.0</TargetFramework>', '<TargetFrameworks>net8.0;</TargetFrameworks>'));
-    expect(multiTargetFiles(root, PROJECT)).toEqual([]);
-    writeFileSync(join(root, PROJECT), XUNIT.replace('<TargetFramework>net8.0</TargetFramework>',
-      '<!-- <TargetFrameworks>a;b</TargetFrameworks> --><TargetFrameworks>net8.0;net7.0</TargetFrameworks>'));
-    expect(multiTargetFiles(root, PROJECT)).toEqual([PROJECT]);
-    writeFileSync(join(root, PROJECT), XUNIT);
-    writeFileSync(join(root, 'Directory.Build.props'), '<Project><PropertyGroup><TargetFrameworks>$(AllTargets)</TargetFrameworks></PropertyGroup></Project>');
-    expect(multiTargetFiles(root, PROJECT)).toEqual(['Directory.Build.props']);
+    const props = (TargetFramework: string, TargetFrameworks: string) => JSON.stringify({ Properties: { TargetFramework, TargetFrameworks } });
+    expect(evaluatedFrameworks(props('net8.0', ''))).toEqual(['net8.0']);
+    expect(evaluatedFrameworks(props('', 'net8.0;'))).toEqual(['net8.0']);
+    expect(evaluatedFrameworks(props('net8.0', 'net8.0;net7.0'))).toEqual(['net8.0', 'net7.0']);
+    expect(evaluatedFrameworks(props('', ''))).toEqual([]);
   });
 
   it('builds a filter for each class and its nested classes, escaping filter operators', () => {
@@ -299,10 +293,12 @@ public class CalcTests {
     }`);
     const multi = project({ [PROJECT]: XUNIT.replace('<TargetFramework>net8.0</TargetFramework>', '<TargetFrameworks>net8.0;net7.0</TargetFrameworks>'),
       [TEST]: perTarget });
-    await expect(run(multi, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/one target framework .*Calc\.Tests\.csproj sets several/);
-    const props = project({ [TEST]: perTarget,
-      'Directory.Build.props': '<Project><PropertyGroup><TargetFrameworks>net8.0;net7.0</TargetFrameworks></PropertyGroup></Project>' });
-    await expect(run(props, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/Directory\.Build\.props sets several/);
+    await expect(run(multi, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/evaluates to one target framework; tests\/Calc\.Tests\/Calc\.Tests\.csproj evaluates to net8\.0, net7\.0/);
+    // A list from a file that Directory.Build.props imports, which no scan of the project's own files would see.
+    const imported = project({ [TEST]: perTarget,
+      'Directory.Build.props': '<Project><Import Project="build/frameworks.props" /></Project>',
+      'build/frameworks.props': '<Project><PropertyGroup><TargetFrameworks>net8.0;net7.0</TargetFrameworks></PropertyGroup></Project>' });
+    await expect(run(imported, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/evaluates to net8\.0, net7\.0/);
     // The mapped file holds an overload that asserts; the test the adapter runs is the other part's, which asserts nothing.
     const msClass = (body: string) => `using Microsoft.VisualStudio.TestTools.UnitTesting;\nusing Calc;\nnamespace Calc.Tests;\n[TestClass]\npublic partial class CalcTests {\n${body}\n}\n`;
     const partial = project({ [PROJECT]: MSTEST,
