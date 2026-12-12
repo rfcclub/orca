@@ -110,6 +110,18 @@ describe('runGatePlan refusals (SC-001, SC-002, SC-005, SC-009)', () => {
     expect(seal.calls).toHaveLength(0)
   })
 
+  it('#17: an invalid task graph in plan.json is refused before SEAL runs', async () => {
+    write('intent.md', APPROVED_INTENT)
+    const t = (id: string, extra: object) => ({ id, status: 'pending', behavior: 'b', acceptance: 'a', files: ['src/x.ts'],
+      test: `tests/${id}.test.ts`, consumes: [], produces: [], ...extra })
+    write('plan.json', JSON.stringify({ schema_version: '1.0', change_id: 'c', execution: 'dag',
+      traces_to: { target: 'I', status: 'RESOLVED' }, escalation: { max_improvement_iterations: 3 },
+      tasks: [t('A', { depends_on: ['B'] }), t('B', { depends_on: ['A'] })] }))
+    const seal = sealReturning('PASS')
+    await expect(runGatePlan({ changeDir: dir, sealReviewFn: seal.fn })).rejects.toThrow(/task graph is invalid: depends_on has a cycle: A -> B -> A/)
+    expect(seal.calls).toHaveLength(0)
+  })
+
   it('throws GatePlanError so the CLI can print the message', async () => {
     await expect(runGatePlan({ changeDir: dir, sealReviewFn: sealReturning('PASS').fn })).rejects.toBeInstanceOf(GatePlanError)
   })
@@ -210,6 +222,43 @@ describe('readLatestVerdicts (SC-017)', () => {
 
   it('returns nothing when there is no verdict folder', () => {
     expect(readLatestVerdicts(dir)).toEqual({})
+  })
+
+  // #40: a task-level REVISE used to count only after a change-level receipt existed.
+  describe('task-level receipts (#40)', () => {
+    const vdir = () => join(dir, '.harness', 'gate-verdicts')
+    const receipt = (name: string, body: Record<string, unknown>) => {
+      mkdirSync(vdir(), { recursive: true })
+      writeFileSync(join(vdir(), name), JSON.stringify(body))
+    }
+
+    it('a task REVISE with no change-level receipt is reported, not dropped', () => {
+      receipt('1000.json', { task_id: 't1', verdict: 'REVISE', trust_score: 60 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('REVISE')
+    })
+
+    it('a task REVISE raises a change-level PASS the same as before', () => {
+      receipt('1000.json', { verdict: 'PASS', trust_score: 90 })
+      receipt('2000.json', { task_id: 't1', verdict: 'REVISE', trust_score: 60 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('REVISE')
+    })
+
+    it('a passing task receipt never stands in for a missing change-level verdict', () => {
+      receipt('1000.json', { task_id: 't1', verdict: 'PASS', trust_score: 90 })
+      expect(readLatestVerdicts(dir).code).toBeUndefined()
+    })
+
+    it('a passing task receipt never lowers a failing change-level verdict', () => {
+      receipt('1000.json', { verdict: 'REVISE', trust_score: 60 })
+      receipt('2000.json', { task_id: 't1', verdict: 'PASS', trust_score: 95 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('REVISE')
+    })
+
+    it('a newer change-level review supersedes an older task REVISE', () => {
+      receipt('1000.json', { task_id: 't1', verdict: 'REVISE', trust_score: 60 })
+      receipt('2000.json', { verdict: 'PASS', trust_score: 90 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('PASS')
+    })
   })
 })
 

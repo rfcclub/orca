@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { hasApprovalRecord } from '../harness/gate-plan.js';
 import { readPlanJson } from '../harness/plan-json.js';
+import { graphContract, nextTask, planBytesBeforeSkips, validatePlanGraph } from '../harness/plan-graph.js';
 import { hashBytes } from '../verify/execution.js';
 import { safePath, acquireProjectLock } from './process.js';
 
@@ -38,12 +39,16 @@ const stateSchema = z.object({
 
 const quote = (value: string): string => "'" + value.replaceAll("'", "'\\''") + "'";
 
-function planContract(dir: string): string {
+export function planContract(dir: string): string {
   const p = readPlanJson(dir);
+  const graph = graphContract(p);
   return hashBytes(JSON.stringify({ change_id: p.change_id, traces_to: p.traces_to, escalation: p.escalation,
     tasks: p.tasks.map(t => ({ id: t.id, behavior: t.behavior, acceptance: t.acceptance, test: t.test,
-      assertion: t.assertion, files: t.files, consumes: t.consumes })) }));
+      assertion: t.assertion, files: t.files, consumes: t.consumes })),
+    // Legacy plans hash exactly as before; graph plans also bind execution, edges and optional flags (#17).
+    ...(graph === undefined ? {} : { graph }) }));
 }
+export function planVerdictFile(dir: string): { hash: string; bound: string } { return planVerdict(dir); }
 function planVerdict(dir: string): { hash: string; bound: string } {
   const folder = join(dir, '.harness/gate-verdicts');
   const files = readdirSync(folder).filter(f => f.endsWith('-plan.json')).sort();
@@ -105,7 +110,10 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     if (existsSync(stateFile)) state = stateSchema.parse(JSON.parse(readFileSync(stateFile, 'utf8')));
     else {
       const initialHash = hashBytes(readFileSync(join(dir, 'plan.json')));
-      if (verdict.bound !== initialHash) throw new Error('Stale plan verdict');
+      // Skips made with orca task skip before the first run change only status and skip fields.
+      if (verdict.bound !== initialHash && verdict.bound !== hashBytes(planBytesBeforeSkips(readPlanJson(dir)))) {
+        throw new Error('Stale plan verdict');
+      }
       state = { version: 1, intent_sha256: hashBytes(intent), plan_contract_sha256: contractHash,
         initial_plan_sha256: initialHash, plan_verdict_sha256: verdict.hash, config_sha256: configHash,
         branch: currentBranch, attempts: {}, tokens_reserved: 0, stages: {}, status: 'running' };
@@ -129,9 +137,24 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       check();
       const plan = readPlanJson(dir);
       if (!plan.tasks.length || new Set(plan.tasks.map(t => t.id)).size !== plan.tasks.length) throw new Error('Plan needs unique nonempty tasks');
-      const task = plan.tasks.find(t => state!.stages[t.id] !== 'done');
+      const graphErrors = validatePlanGraph(plan);
+      if (graphErrors.length) throw new Error(`Invalid plan graph: ${graphErrors.join('; ')}`);
+      const next = nextTask(plan, t => {
+        if (state!.stages[t.id] === 'done') return 'done';
+        if (t.status === 'skipped') {
+          if (state!.stages[t.id] || t.skip?.plan_contract_sha256 !== state!.plan_contract_sha256 || !t.skip.reason) {
+            throw new Error(`${t.id} is marked skipped without a skip record for this approved plan; use orca task skip`);
+          }
+          return 'skipped';
+        }
+        // Resume a task the loop already started before picking a new one; a task completed outside
+        // the loop still waits for its predecessors before its gate runs.
+        return state!.stages[t.id] || t.status === 'in_progress' ? 'started' : undefined;
+      });
+      if (next.kind === 'blocked') return stop(`No task can run: ${next.reasons.join('; ')}`);
+      const task = next.kind === 'task' ? next.task : undefined;
       if (!task) {
-        if (plan.tasks.some(t => t.status !== 'complete')) throw new Error('Completed loop state disagrees with plan');
+        if (plan.tasks.some(t => t.status !== 'complete' && t.status !== 'skipped')) throw new Error('Completed loop state disagrees with plan');
         if (!await deps.verify()) return stop('Final executable verification failed', `orca verify ${opts.name}`);
         check(); state.status = 'complete'; delete state.reason; delete state.next_command; save(); event('complete', {});
         return { status: 'complete', state };

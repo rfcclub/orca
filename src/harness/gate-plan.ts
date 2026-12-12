@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
-import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict } from './types.js'
+import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict, type PlanJson } from './types.js'
+import { validatePlanGraph } from './plan-graph.js'
 import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-source.js'
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
 
@@ -117,6 +118,15 @@ export async function runGatePlan(opts: {
     throw new GatePlanError('plan artifact missing — the change needs plan.json or tasks.md')
   }
   const artifactText = readFileSync(join(opts.changeDir, artifact), 'utf-8')
+  if (artifact === 'plan.json') {
+    // A broken task graph never reaches the reviewer (#17): IDs, edges, cycles and file scope.
+    let parsed: unknown
+    try { parsed = JSON.parse(artifactText) } catch { parsed = undefined }
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as PlanJson).tasks)) {
+      const graphErrors = validatePlanGraph(parsed as PlanJson)
+      if (graphErrors.length) throw new GatePlanError(`plan.json task graph is invalid: ${graphErrors.join('; ')}`)
+    }
+  }
 
   // Always regenerated from the approved intent; never read back as input.
   const harnessDir = join(opts.changeDir, '.harness')
@@ -224,7 +234,7 @@ function compareVerdictFiles(a: string, b: string): number {
 
 /**
  * Verdict severity order derived directly from pipeline-gate.ts decision precedence:
- * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, escalates at >=3) < ESCALATE_TO_REVIEWER (3, immediate escalate) < BLOCK (4, immediate HOLD).
+ * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, HOLD; escalates at >=3) < ESCALATE_TO_REVIEWER (3, immediate escalate) < BLOCK (4, immediate HOLD).
  * Unknown verdicts default to 4 (HOLD) so they are never silently dropped.
  */
 const VERDICT_SEVERITY: Readonly<Record<string, number>> = {
@@ -285,15 +295,16 @@ export function readLatestVerdicts(changeDir: string): LatestVerdicts {
         ? ({ ...record, verdict: normalized } as NonNullable<LatestVerdicts['code']>)
         : ({ ...record, verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, raw_verdict: rawVerdict } as NonNullable<LatestVerdicts['code']>)
 
+      const failing = effective.verdict !== 'PASS' && effective.verdict !== 'PASS_WITH_WARNINGS'
       if (!record.task_id) {
+        // A change-level review covers the whole diff, so a newer one supersedes earlier receipts.
         hasChangeLevel = true
         latest.code = effective
-      } else if (!hasChangeLevel) {
-        if ((effective.verdict === 'BLOCK' || effective.verdict === 'ESCALATE_TO_REVIEWER') &&
-            verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
-          latest.code = effective
-        }
-      } else if (verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+      } else if ((failing || hasChangeLevel) &&
+                 verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+        // A failing task receipt (REVISE, ESCALATE_TO_REVIEWER, BLOCK, invalid) raises the verdict the
+        // same way whether or not a change-level receipt came before it. A passing task receipt never
+        // stands in for a missing change-level verdict and never lowers one.
         latest.code = effective
       }
     }

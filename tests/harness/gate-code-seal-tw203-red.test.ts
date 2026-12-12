@@ -446,7 +446,9 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     ['CHANGE BLOCK -> later CHANGE PASS', [{ file: '1000.json', verdict: 'BLOCK' }, { file: '2000.json', verdict: 'PASS' }], 'PASS', 'SHIP', false],
     ['TASK-ONLY PASS', [{ file: '1000.json', verdict: 'PASS', task_id: 'T8' }], undefined, 'HOLD', false],
     ['TASK-ONLY PASS_WITH_WARNINGS', [{ file: '1000.json', verdict: 'PASS_WITH_WARNINGS', task_id: 'T9' }], undefined, 'HOLD', false],
-    ['TASK-ONLY REVISE', [{ file: '1000.json', verdict: 'REVISE', task_id: 'T10' }], undefined, 'HOLD', false],
+    // #40: a failing task receipt counts the same with or without a change-level receipt before it.
+    ['TASK-ONLY REVISE', [{ file: '1000.json', verdict: 'REVISE', task_id: 'T10' }], 'REVISE', 'HOLD', false],
+    ['CHANGE PASS -> TASK REVISE', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'REVISE', task_id: 'T17' }], 'REVISE', 'HOLD', false],
     ['TASK-ONLY ESCALATE_TO_REVIEWER', [{ file: '1000.json', verdict: 'ESCALATE_TO_REVIEWER', task_id: 'T11' }], 'ESCALATE_TO_REVIEWER', 'ESCALATE_TO_REVIEWER', true],
     ['TASK-ONLY ESCALATE -> TASK BLOCK', [{ file: '1000.json', verdict: 'ESCALATE_TO_REVIEWER', task_id: 'T12' }, { file: '2000.json', verdict: 'BLOCK', task_id: 'T13' }], 'BLOCK', 'HOLD', true],
     ['TASK-ONLY BLOCK', [{ file: '1000.json', verdict: 'BLOCK', task_id: 'T14' }], 'BLOCK', 'HOLD', true],
