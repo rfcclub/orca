@@ -12,6 +12,8 @@ import { readPlanJson } from '../../harness/plan-json.js';
 import { hashBytes } from '../../verify/execution.js';
 import { recordPhaseComplete } from '../../harness/phase-json.js';
 import { requireFreshLoopGate } from '../../loop/gate-worker.js';
+import { mostSevere, readReviewerVerdict } from '../../loop/routes.js';
+import { reviewedCodeDiff } from '../../harness/code-diff.js';
 
 function flag(args: string[], key: string): string | undefined {
   const i = args.indexOf(key);
@@ -84,7 +86,38 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     '--max-tasks', String(budgets.maxTasks), '--max-attempts', String(budgets.maxAttempts),
     '--wall-ms', String(budgets.wallMs), '--token-budget', String(budgets.tokenBudget),
     '--max-tokens', String(budgets.maxTokensPerAttempt), ...(parallel > 1 ? ['--parallel', String(parallel)] : [])].join(' ');
-  const result = await runLoop({ root, changeDir: dir, name, budgets, configHash: hashBytes(configBytes), resumeCommand, parallel }, {
+  /**
+   * Reviewer fan-out (#17 slice 3): every configured reviewer sees the diff the code gate reviews, at once.
+   * Their verdicts are combined first; only when none objects does the code gate run, so a reviewer's
+   * objection never leaves a passing code-gate record behind.
+   */
+  const reviewThen = async (taskId: string | undefined, gate: () => Promise<string>) => {
+    if (!config.reviewers.length) return gate();
+    const label = taskId ?? 'change';
+    const diffFile = safePath(root, join(dir, `.harness/loop-review-${label}.diff`));
+    writeFileSync(diffFile, reviewedCodeDiff(dir), { mode: 0o600 });
+    mkdirSync(safePath(root, receipts), { recursive: true });
+    const reviews = await Promise.all(config.reviewers.map(async reviewer => {
+      const args = reviewer.args.map(a => a.replaceAll('{diffFile}', diffFile).replaceAll('{task}', label));
+      const reviewerEnv = Object.fromEntries(reviewer.env.filter(n => process.env[n] !== undefined).map(n => [n, process.env[n]!]));
+      const receipt = await runBounded({ command: reviewer.command, args, cwd: root, timeoutMs: remaining(), env: reviewerEnv,
+        maxOutputBytes: 4 * 1024 * 1024 });
+      writeFileSync(safePath(root, join(receipts, `${Date.now()}-review-${reviewer.name}-${label}-${randomUUID()}.json`)),
+        JSON.stringify({ reviewer: reviewer.name, command: reviewer.command, args, ...receipt }, null, 2));
+      if (receipt.timed_out) throw new Error('Wall-clock budget exhausted');
+      return { name: reviewer.name, ...readReviewerVerdict(receipt) };
+    }));
+    const worst = mostSevere(reviews.map(r => r.verdict));
+    if (!['PASS', 'PASS_WITH_WARNINGS'].includes(worst)) {
+      const objections = reviews.filter(r => r.verdict === worst).map(r => `${r.name}${r.summary ? ` (${r.summary})` : ''}`);
+      return { verdict: worst, detail: `reviewer ${objections.join(', ')}` };
+    }
+    const verdict = await gate();
+    // The code gate's own verdict stands (an unknown one still stops the loop); a reviewer's warning carries over a plain PASS.
+    return verdict === 'PASS' && worst === 'PASS_WITH_WARNINGS' ? worst : verdict;
+  };
+  const result = await runLoop({ root, changeDir: dir, name, budgets, configHash: hashBytes(configBytes), resumeCommand, parallel,
+    routes: config.routes, suiteRepro: config.suite ? [config.suite.command, ...config.suite.args].map(quote).join(' ') : undefined }, {
     admission: () => {
       if (hashBytes(readFileSync(configPath)) !== hashBytes(configBytes)) throw new Error('Driver configuration changed during loop');
     },
@@ -117,9 +150,11 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
       // Include newly created production/test files in the exact diff seen by Seal.
       await invoke('git', ['add', '--', ...task.files, task.test], 'stage');
       if (allComplete) await orca(['plan-json', 'finish', name], 'finish-apply');
-      const selfCheckPath = writeSelfCheck([task]);
-      const gate = await runWorker(gateWorker, { root, changeDir: dir, selfCheckPath, ...(allComplete ? {} : { taskId: id }) }, 'gate');
-      return gate.verdict;
+      return reviewThen(allComplete ? undefined : id, async () => {
+        const selfCheckPath = writeSelfCheck([task]);
+        const gate = await runWorker(gateWorker, { root, changeDir: dir, selfCheckPath, ...(allComplete ? {} : { taskId: id }) }, 'gate');
+        return gate.verdict;
+      });
     },
     suite: async id => {
       const suite = config.suite!;
@@ -138,9 +173,11 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
       // The last open task was skipped after every other task's gate: close Apply and gate the whole change.
       const plan = readPlanJson(dir);
       await orca(['plan-json', 'finish', name], 'finish-apply');
-      const selfCheckPath = writeSelfCheck(plan.tasks.filter(t => t.status === 'complete'));
-      const gate = await runWorker(gateWorker, { root, changeDir: dir, selfCheckPath }, 'gate');
-      return gate.verdict;
+      return reviewThen(undefined, async () => {
+        const selfCheckPath = writeSelfCheck(plan.tasks.filter(t => t.status === 'complete'));
+        const gate = await runWorker(gateWorker, { root, changeDir: dir, selfCheckPath }, 'gate');
+        return gate.verdict;
+      });
     },
     verify: async () => {
       requireFreshLoopGate(root, dir);
