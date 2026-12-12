@@ -18,7 +18,9 @@ gates and plan review retain their behavior. Mandatory Property gates reject an
 older Seal API explicitly, and an ordinary custom review hook cannot bypass this
 policy.
 
-The local candidate carries the exact reviewed Seal tarball in `vendor/` and
+The local candidate carries the exact reviewed Seal tarball in `vendor/`
+(`seal-gate-0.6.0-beta.2-951e4e4.tgz`, built from Seal commit `951e4e4`, sha256
+`a736b3ac076fd1eda705c39192f6209fa9148a81e38e2370a9c2e0b53c6a13b7`) and
 bundles that dependency in the Orca package. This permits offline candidate
 installation without publishing an unreleased dependency to npm. Registry
 publication and replacement of that candidate dependency are separate reviewed

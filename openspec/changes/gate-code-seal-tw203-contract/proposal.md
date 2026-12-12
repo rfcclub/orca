@@ -26,3 +26,10 @@ The bundled `vendor/seal-gate-0.6.0-beta.2.tgz` drops `evidence.regression` and 
 - `tests/harness/gate-code-seal-tw203-red.test.ts`
 - `docs/executable-evidence.md`
 - No changes to `vendor/`, `package.json`, or `pnpm-lock.yaml` (Option A is Change 2, separate later decision).
+
+## Change 2 (Option A): done
+
+- `vendor/seal-gate-0.6.0-beta.2-951e4e4.tgz` replaces the old tarball. It is built from Seal master `951e4e4` (sha256 `a736b3ac076fd1eda705c39192f6209fa9148a81e38e2370a9c2e0b53c6a13b7`). Its TW203 reads `evidence.red_green` and fires only on a bug-fix claim (Seal #61).
+- `gate-code` maps a valid live replay to `evidence.red_green` (`{ red: { test, exit_code, output }, green: { test, exit_code, output } }`) after the installed Seal's `assessRegressionEvidence` accepts the record. A Seal without the contract, or one that refuses the record, gets none and the verdict says why.
+- B-prime stays: without a valid replay, Orca still adds TW203 on a bug-fix diff, so a written RED/GREEN log or a keyword cannot clear it.
+- The Level 2b mutation probe runs the project's configured runner instead of `bun test` for every project.

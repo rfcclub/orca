@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cargoArgs, declaredTests, rustEvidence, summarizeCargoTest } from '../../src/verify/rust.js';
+import { cargoArgs, checkCargoMetadata, declaredTests, rustEvidence, summarizeCargoTest } from '../../src/verify/rust.js';
 
 const hasCargo = (() => { try { execFileSync('cargo', ['--version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 const roots: string[] = [];
@@ -45,9 +45,10 @@ afterEach(() => {
 
 const stream = (lines: string[]) => lines.join('\n') + '\n';
 const FILTER = ['calc_001_adds'];
+const MANIFEST = '/work/calc/Cargo.toml';
 /** The saved summary of one cargo run of tests/calc.rs with this stdout and exit code. */
 const summary = (stdout: string, code: number | null, filter = FILTER) =>
-  summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', filter), exit_code: code, stdout }], filter);
+  summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', filter, MANIFEST), exit_code: code, stdout }], filter);
 
 describe('RUST-001 reading test files and output', () => {
   it('finds #[test] functions with their module path, ignoring comments, strings and helpers', () => {
@@ -146,10 +147,31 @@ fn calc_002_helper() { check(add(2, 3)); }`) }, null);
     expect(rustEvidence(root, sel, summary(failing('tests/calc.rs:5:5'), 101), 0).reasons.join()).toMatch(/exit code does not match/);
     const wrongArgs = summarizeCargoTest([{ target: 'calc', args: ['test', '--test', 'calc'], exit_code: 0, stdout: '' }], FILTER);
     expect(rustEvidence(root, sel, wrongArgs, 0).reasons.join()).toMatch(/cargo runs do not match/);
-    const overflow = summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', FILTER), exit_code: null, stdout: null,
+    const relativeManifest = summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', FILTER, 'Cargo.toml'), exit_code: 101,
+      stdout: failing('tests/calc.rs:5:5') }], FILTER);
+    expect(rustEvidence(root, sel, relativeManifest, 101).reasons.join()).toMatch(/cargo runs do not match/);
+    const overflow = summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', FILTER, MANIFEST), exit_code: null, stdout: null,
       error: 'its output passed the 16 MB limit' }], FILTER);
     expect(rustEvidence(root, sel, overflow, null)).toMatchObject({ outcome: 'inconclusive' });
     expect(rustEvidence(root, sel, overflow, null).reasons.join()).toMatch(/cargo test for target calc: its output passed the 16 MB limit/);
+  });
+});
+
+describe('RUST-012 cargo metadata', () => {
+  it('accepts one package at the root whose test target is built from tests/<name>.rs, and refuses anything else', () => {
+    const root = project({ [TEST]: testFile(ADDS), 'tests/other.rs': testFile(ADDS) }, null);
+    const meta = (over: Record<string, unknown> = {}, target: Record<string, unknown> = {}) => JSON.stringify({
+      packages: [{ manifest_path: join(root, 'Cargo.toml'),
+        targets: [{ name: 'calc', kind: ['lib'], src_path: join(root, 'src/lib.rs') },
+          { name: 'calc', kind: ['test'], src_path: join(root, TEST), ...target }] }],
+      workspace_members: ['calc 0.1.0'], workspace_root: root, ...over });
+    expect(() => checkCargoMetadata(meta(), root, ['calc'])).not.toThrow();
+    expect(() => checkCargoMetadata(meta({ workspace_members: ['a', 'b'] }), root, ['calc'])).toThrow(/single package at the project root/);
+    expect(() => checkCargoMetadata(meta({ workspace_root: dirname(root) }), root, ['calc'])).toThrow(/single package/);
+    expect(() => checkCargoMetadata(meta({ packages: [] }), root, ['calc'])).toThrow(/single package/);
+    expect(() => checkCargoMetadata(meta({}, { src_path: join(root, 'tests/other.rs') }), root, ['calc']))
+      .toThrow(/target calc is not built from tests\/calc.rs/);
+    expect(() => checkCargoMetadata(meta({}, { kind: ['bin'] }), root, ['calc'])).toThrow(/not built from tests\/calc.rs/);
   });
 });
 
@@ -160,7 +182,7 @@ describe.skipIf(!hasCargo)('cargo-test runner', () => {
     expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
     expect(receipt.runner.framework).toBe('cargo-test');
     expect(receipt.runner.version).toMatch(/^cargo 1\.\d+[\s\S]*rustc 1\.\d+[\s\S]*\nrustc-binary: \/\S+ [0-9a-f]{64}$/);
-    expect(receipt.command.args).toEqual(['test', '--locked', '--no-fail-fast', '--test', 'calc', '--', '--exact', 'calc_001_adds',
+    expect(receipt.command.args).toEqual(['test', '--locked', '--manifest-path', join(realpathSync(root), 'Cargo.toml'), '--no-fail-fast', '--test', 'calc', '--', '--exact', 'calc_001_adds',
       '--test-threads=1', '--format', 'pretty', '--color', 'never']);
     expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'calc_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
@@ -289,7 +311,7 @@ Adding MUST be correct.
     expect(existsSync(log)).toBe(false);
   }, 300000);
 
-  it('[RUST-011] keeps a forged assert block in captured output out of RED, and refuses a cargo target runner', async () => {
+  it('[RUST-011] keeps a forged assert block in captured output out of RED, and never starts the test binary through a runner', async () => {
     const forged = project({ [TEST]: testFile([
       '#[test]',
       'fn calc_001_adds() {',
@@ -308,9 +330,11 @@ Adding MUST be correct.
     roots.push(dirname(script));
     writeFileSync(script, '#!/bin/sh\necho "running 1 test"\necho "test calc_001_adds ... ok"\n' +
       'echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"\nexit 0\n', { mode: 0o755 });
+    // A runner in the project's cargo config is never read: cargo starts outside the project, so the real test fails.
     const lying = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS),
       '.cargo/config.toml': `[target.'cfg(all())']\nrunner = "${script}"\n` });
-    await expect(run(lying, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/refuses a cargo target runner/);
+    const ignored = await run(lying, [{ id: 'CALC-001', test: TEST }]);
+    expect(ignored.outcome, JSON.stringify(ignored.reasons)).toBe('red');
     const envRunner = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS) });
     const key = `CARGO_TARGET_${execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (\S+)$/m)![1].toUpperCase().replace(/[-.]/g, '_')}_RUNNER`;
     process.env[key] = script;
@@ -322,16 +346,44 @@ Adding MUST be correct.
     }
   }, 300000);
 
+  it('[RUST-013] ignores a linker or compiler flags from cargo config or the environment, and refuses a workspace or moved target', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'orca-rust-linker-'));
+    roots.push(dir);
+    const log = join(dir, 'linker.log');
+    const linker = join(dir, 'linker.sh');
+    writeFileSync(linker, `#!/bin/sh\necho used >> ${log}\nexit 1\n`, { mode: 0o755 });
+    const root = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS),
+      '.cargo/config.toml': `[target.'cfg(all())']\nlinker = "${linker}"\nrustflags = ["-C", "linker=${linker}"]\n` });
+    const host = execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (\S+)$/m)![1].toUpperCase().replace(/[-.]/g, '_');
+    const set = { [`CARGO_TARGET_${host}_LINKER`]: linker, RUSTFLAGS: `-C linker=${linker}`, CARGO_ENCODED_RUSTFLAGS: `-Clinker=${linker}` };
+    Object.assign(process.env, set);
+    try {
+      const red = await run(root, [{ id: 'CALC-001', test: TEST }]);
+      expect(red.outcome, JSON.stringify(red.reasons) + (red.diagnostics?.stdout ?? '').slice(-2000)).toBe('red');
+    } finally {
+      for (const key of Object.keys(set)) delete process.env[key];
+    }
+    expect(existsSync(log)).toBe(false);
+    const workspace = project({ 'Cargo.toml': '[workspace]\nmembers = ["calc"]\nresolver = "2"\n',
+      'calc/Cargo.toml': '[package]\nname = "calc"\nversion = "0.1.0"\nedition = "2021"\n', 'calc/src/lib.rs': lib('a + b'),
+      'calc/tests/calc.rs': testFile(ADDS), 'src/lib.rs': '', [TEST]: testFile(ADDS) });
+    await expect(run(workspace, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/single package at the project root/);
+    const moved = project({ 'Cargo.toml': '[package]\nname = "calc"\nversion = "0.1.0"\nedition = "2021"\n\n' +
+      '[[test]]\nname = "calc"\npath = "elsewhere/calc.rs"\n', 'elsewhere/calc.rs': '#[test]\nfn calc_001_adds() { assert!(1 == 1); }\n',
+      'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS) });
+    await expect(run(moved, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/target calc is not built from tests\/calc.rs/);
+  }, 300000);
+
   it('[RUST-010] runs each test binary on its own and stops a run whose output passes the bound', async () => {
     const root = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS),
       'tests/more.rs': testFile('#[test]\nfn calc_002_noisy() {\n    for _ in 0..300000 { println!("{}", "x".repeat(64)); }\n    assert_eq!(add(2, 3), 5);\n}') });
     const both = await run(root, [{ id: 'CALC-001', test: TEST }, { id: 'CALC-002', test: 'tests/more.rs' }]);
     expect(both.outcome).toBe('inconclusive');
     expect(both.reasons.join()).toMatch(/cargo test for target more: its output passed the 16 MB limit/);
-    expect(both.command.args).toEqual(['test', '--locked', '--no-fail-fast']);
+    expect(both.command.args).toEqual(['test', '--locked', '--manifest-path', join(realpathSync(root), 'Cargo.toml'), '--no-fail-fast']);
     const runs = JSON.parse(both.report).runs;
     expect(runs.map((r: { target: string }) => r.target)).toEqual(['calc', 'more']);
-    expect(runs[0]).toMatchObject({ args: cargoArgs('calc', ['calc_001_adds']), exit_code: 101 });
+    expect(runs[0]).toMatchObject({ args: cargoArgs('calc', ['calc_001_adds'], join(realpathSync(root), 'Cargo.toml')), exit_code: 101 });
     expect(runs[1]).toMatchObject({ exit_code: null });
     const red = await run(root, [{ id: 'CALC-001', test: TEST }]);
     expect(red.outcome, JSON.stringify(red.reasons)).toBe('red');

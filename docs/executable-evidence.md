@@ -217,23 +217,38 @@ tdd:
   framework: cargo-test
 ```
 
-Orca runs `cargo` from `PATH` (or `ORCA_CARGO`, an absolute path) directly,
-never through a shell, from a single package with `Cargo.toml` and a committed
-`Cargo.lock` at its root. It runs with `--locked`, so the lockfile is never
-rewritten, and `target/` must be ignored by Git. Orca asks the `rustc` beside
-cargo (or on `PATH`) for its sysroot from the project root, so a rustup proxy
-resolves `rust-toolchain.toml`, and runs cargo with `RUSTC` set to
+Orca runs cargo directly, never through a shell, on a single package with
+`Cargo.toml` and a committed `Cargo.lock` at its root. It runs with `--locked`,
+so the lockfile is never rewritten, and `target/` must be ignored by Git. Orca
+asks the `rustc` beside cargo on `PATH` for its sysroot from the project root, so
+a rustup proxy resolves `rust-toolchain.toml`, and then runs that toolchain's own
+`<sysroot>/bin/cargo` (or `ORCA_CARGO`, an absolute path) with `RUSTC` set to
 `<sysroot>/bin/rustc` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` set
-empty. Those outrank `build.rustc` and the wrappers a `.cargo/config.toml` or the
-environment names, so the compiler that builds the tests is the one bound. A
-target `runner` would start the test binary through another program that can
-print any result: one from a `CARGO_TARGET_<triple>_RUNNER` variable is dropped,
-and a `.cargo/config.toml` (or `.cargo/config`) in the project root, a directory
-above it or `CARGO_HOME` that sets a `runner` key is refused before cargo runs.
-The receipt binds cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and
-that compiler's path and sha256. Tested with Cargo and rustc 1.97 on the
-stable channel. Stable libtest has no machine-readable output, so Orca reads its plain `--format
-pretty` output. Workspaces with member packages are not supported in this slice.
+empty, so the compiler that builds the tests is the one bound.
+
+A cargo config can change what runs and what it prints: a target `runner`
+starts the test binary through another program, and a `linker` or `rustflags`
+can link a different binary. Orca reads no config at all rather than trying to
+parse one. Cargo finds config files from the directory it starts in upward and
+in `CARGO_HOME`, so Orca starts it in a fresh empty directory with
+`--manifest-path <root>/Cargo.toml` and a fresh `CARGO_HOME` whose `registry` and
+`git` link to the real cache; the project's `.cargo/config.toml`, any above it
+and the user's are never read, and a config file above the fresh directory
+refuses the run. Every `CARGO_*` and `RUSTC_*` variable, `RUSTFLAGS` and
+`RUSTDOCFLAGS` are dropped from the environment. A project that needs a config
+setting to build (a registry mirror, private registry credentials, a linker)
+cannot use this runner yet. Test binaries still start in the package root.
+
+Before any test runs, `cargo metadata --no-deps` must show one package that is
+the whole workspace and lives at the root, and each selected binary must be a
+test target built from `tests/<name>.rs` itself; a workspace with members or a
+`[[test]]` entry that builds the binary from another file is refused. A
+`harness = false` entry on the selected file itself means that file supplies its
+own `main`, which is test code and trusted like any other. The receipt binds
+cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and that
+compiler's path and sha256. Tested with Cargo and rustc 1.97 on the stable
+channel. Stable libtest has no machine-readable output, so Orca reads its plain
+`--format pretty` output.
 
 Only integration tests are supported for now: a mapped `test` must be a file
 directly under `tests/`, and its file name names the test binary
@@ -243,7 +258,7 @@ by their path inside the binary (`inner::deep` for a test in `mod inner`). An
 exact `assertion` is that path. Without one, the path must contain the scenario
 id with each character a Rust name cannot hold turned into `_`, compared without
 case (`CALC-001` matches `fn calc_001_adds()`). Exactly one function must match.
-Orca then runs `cargo test --locked --no-fail-fast --test <binary> -- --exact
+Orca then runs `cargo test --locked --manifest-path <root>/Cargo.toml --no-fail-fast --test <binary> -- --exact
 <paths> --test-threads=1 --format pretty` once for each selected binary, so each
 run's libtest output belongs to that binary. Each run's output is bounded while
 it is read (16 MB per stream); a run that passes the bound or the time limit is
@@ -304,6 +319,16 @@ carry the scenario id with every character that a C# name cannot hold turned
 into `_` (`CALC-001` is `CALC_001`). Exactly one result must match, so a
 parameterized test (`[Theory]`, `[TestCase]`, `[DataRow]`) with more than one row
 is inconclusive; select a single test.
+
+The test project must build for one target framework: every framework's run
+writes the same TRX file, so the last would hide the others. A `.csproj`, or a
+`Directory.Build.props` or `Directory.Build.targets` between it and the root,
+that sets `<TargetFrameworks>` to a list or a property is refused before
+anything runs, and a run whose build output holds more than one framework folder
+is inconclusive. A selected file that declares a `partial` type is refused too,
+since the adapters report a method by class and name and the method that ran
+could be another part's. Two required IDs may not map to the same reported
+class and method.
 
 RED comes only from an assertion failure. xUnit and NUnit report any other
 exception as `Full.TypeName : message`, and MSTest as `Test method … threw
@@ -441,6 +466,38 @@ The base uses the current local dependency installation. Its location and
 lockfile hashes are recorded as setup evidence; this is not a historical
 dependency reconstruction. Production modules cannot be declared as harness
 overlays. A base import/setup failure is inconclusive and never RED.
+
+### What gate-code hands to Seal (TW203)
+
+`orca gate-code` runs the same replay against Git HEAD for the change's mapped
+tests. When HEAD fails by assertion and the current tree passes, Seal receives
+`evidence.red_green`, the record its TW203 rule reads:
+
+```json
+{
+  "red":   { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 1, "output": "AssertionError at tests/discount.test.js:3" },
+  "green": { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 0, "output": "" }
+}
+```
+
+`test` is the test file and the executed assertion's name. `exit_code` is the
+runner's exit at HEAD and on the current tree. `output` names, for each failure
+of that test at HEAD, its error class and the test file line it failed at. The
+failure message is never sent: an assertion message quotes the actual and
+expected values, which can be any data the test touched. Only a failure whose
+class is an assertion class (AssertionError, AssertionFailedError,
+ComparisonFailure and the like) makes a record; a crash makes none, because a
+test path such as `tests/expected.test.js` could otherwise read as assertion
+text. A valid record lets Seal clear TW203. Without a valid replay no record
+is sent, and Orca's own B-prime rule keeps TW203 blocking whatever the test log
+says.
+
+Before sending the record, gate-code asks the installed Seal's
+`assessRegressionEvidence` whether it accepts it. A Seal without that function,
+or one that refuses the record, gets no record, and the verdict carries an
+advisory note that names the reason. The verdict file records
+`regression_evidence` (a valid replay) and `red_green_evidence` (the record was
+sent).
 
 ## Receipt consumption and compatibility
 
