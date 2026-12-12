@@ -96,7 +96,17 @@ export interface DebugRef {
   cost: DebugRefCost
 }
 
-export type TaskStatus = 'pending' | 'in_progress' | 'complete'
+export type TaskStatus = 'pending' | 'in_progress' | 'complete' | 'skipped'
+
+/** A predecessor in a graph plan; a bare id is a strict edge (the predecessor's gate must pass). */
+export type PlanDependency = string | { task: string; accept_skipped?: boolean }
+
+export interface TaskSkip {
+  reason: string
+  at: string
+  plan_contract_sha256: string
+  plan_verdict_sha256: string
+}
 
 export interface PlanTask {
   id: string
@@ -111,6 +121,11 @@ export interface PlanTask {
   assertion?: string
   red?: import('../verify/execution.js').ExecutionReceipt
   green?: import('../verify/execution.js').ExecutionReceipt
+  /** Graph plans only (`execution: "dag"`): predecessors that must finish first. */
+  depends_on?: PlanDependency[]
+  /** Graph plans only: an optional task may be skipped with `orca task skip`. */
+  optional?: boolean
+  skip?: TaskSkip
 }
 
 export interface PlanTraceRef {
@@ -127,6 +142,8 @@ export interface PlanEscalation {
 export interface PlanJson {
   schema_version: '1.0'
   change_id: string
+  /** `dag` turns on depends_on/optional (docs/task-graph.md); absent means sequential. */
+  execution?: 'sequential' | 'dag'
   traces_to: PlanTraceRef
   tasks: PlanTask[]
   escalation: PlanEscalation

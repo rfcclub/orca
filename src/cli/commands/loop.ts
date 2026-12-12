@@ -87,7 +87,7 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     gate: async id => {
       const plan = readPlanJson(dir), task = plan.tasks.find(t => t.id === id)!;
       const green = task.green!;
-      const allComplete = plan.tasks.every(t => t.status === 'complete');
+      const allComplete = plan.tasks.every(t => t.status === 'complete' || t.status === 'skipped');
       // Include newly created production/test files in the exact diff seen by Seal.
       await invoke('git', ['add', '--', ...task.files, task.test], 'stage');
       if (allComplete) await orca(['plan-json', 'finish', name], 'finish-apply');

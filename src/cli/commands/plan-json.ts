@@ -4,9 +4,10 @@ import { readDebugLoopJson } from '@gotako/hammerhead-debug';
 import { getChangeDir, changeExists, getProjectRoot } from '../utils.js';
 import { createPlanJson, readPlanJson, writePlanJson, findProducerTask } from '../../harness/plan-json.js';
 import { PlanGuard } from '../../harness/plan-guard.js';
+import { isDagPlan, planWaves, taskEdges, validatePlanGraph } from '../../harness/plan-graph.js';
 import { TransitionGuard } from '../../harness/transition-guard.js';
 import { sha256File, recordPhaseComplete, readPhaseJson } from '../../harness/phase-json.js';
-import type { PlanTask, TaskArtifact, ArtifactRef } from '../../harness/types.js';
+import type { PlanTask, TaskArtifact, ArtifactRef, PlanDependency } from '../../harness/types.js';
 import { executeTests, hashBytes, selectedFile, validateExecutionReceipt } from '../../verify/execution.js';
 
 function flag(args: string[], name: string): string | undefined {
@@ -79,12 +80,13 @@ function cmdInit(name: string, args: string[]): void {
   const trace = flag(args, 'trace');
   const resolvedBy = flag(args, 'resolved-by');
   if (!trace || !resolvedBy) {
-    console.error('Usage: orca plan-json init <name> --trace <INTENT-ID> --resolved-by <name>');
+    console.error('Usage: orca plan-json init <name> --trace <INTENT-ID> --resolved-by <name> [--dag]');
     process.exit(1);
   }
 
   const plan = createPlanJson(changeDir, name, trace);
   plan.traces_to = { target: trace, status: 'RESOLVED', resolved_by: resolvedBy, resolved_at: new Date().toISOString() };
+  if (hasFlag(args, 'dag')) plan.execution = 'dag';
   writePlanJson(changeDir, plan);
 
   console.log(`✓  Created plan.json for "${name}" — traces to ${trace} (resolved by ${resolvedBy})`);
@@ -102,9 +104,11 @@ function cmdAdd(name: string, args: string[]): void {
   const test = flag(args, 'test');
   const assertion = flag(args, 'assertion');
   const consumesArg = flag(args, 'consumes');
+  const dependsArg = flag(args, 'depends-on');
+  const optional = hasFlag(args, 'optional');
 
   if (!id || !behavior || !acceptance || !filesArg || !test) {
-    console.error('Usage: orca plan-json add <name> --id <id> --behavior "..." --acceptance "..." --files a.ts,b.ts --test tests/a.test.ts [--consumes path1,path2]');
+    console.error('Usage: orca plan-json add <name> --id <id> --behavior "..." --acceptance "..." --files a.ts,b.ts --test tests/a.test.ts [--consumes path1,path2] [--depends-on T1,T2?] [--optional]');
     process.exit(1);
   }
 
@@ -134,7 +138,22 @@ function cmdAdd(name: string, args: string[]): void {
 
   const task: PlanTask = { id, status: 'pending', behavior, acceptance, files, test, consumes, produces: [] };
   if (assertion) task.assertion = assertion;
+  // Graph plans (#17): T1,T2 are strict edges; T3? accepts a skipped optional T3.
+  if (dependsArg !== undefined) {
+    task.depends_on = dependsArg.split(',').map(s => s.trim()).filter(Boolean)
+      .map((d): PlanDependency => d.endsWith('?') ? { task: d.slice(0, -1), accept_skipped: true } : d);
+  }
+  if (optional) task.optional = true;
+  if ((task.depends_on || task.optional) && !isDagPlan(plan)) {
+    console.error(`✗  ${id}: --depends-on and --optional need a graph plan; create it with orca plan-json init ${name} --dag`);
+    process.exit(1);
+  }
   plan.tasks.push(task);
+  const graphErrors = validatePlanGraph(plan);
+  if (graphErrors.length > 0) {
+    console.error(`✗  ${id}: ${graphErrors.join('; ')}`);
+    process.exit(1);
+  }
   writePlanJson(changeDir, plan);
   console.log(`✓  Added task "${id}" to plan.json`);
 }
@@ -261,7 +280,13 @@ function cmdFinish(name: string, _args: string[]): void {
     console.error('✗  plan.json has no tasks — nothing to finish');
     process.exit(1);
   }
-  const incomplete = plan.tasks.filter(t => t.status !== 'complete');
+  const graphErrors = validatePlanGraph(plan);
+  if (graphErrors.length > 0) {
+    console.error(`✗  plan.json graph is invalid: ${graphErrors.join('; ')}`);
+    process.exit(1);
+  }
+  // A skipped optional task (orca task skip) is final; it contributes no evidence of its own.
+  const incomplete = plan.tasks.filter(t => t.status !== 'complete' && t.status !== 'skipped');
   if (incomplete.length > 0) {
     console.error(`✗  ${incomplete.length} task(s) not complete yet: ${incomplete.map(t => t.id).join(', ')}`);
     process.exit(1);
@@ -297,12 +322,20 @@ function cmdShow(name: string): void {
 
   console.log(`plan.json — ${plan.change_id}`);
   console.log(`traces_to: ${plan.traces_to.target} [${plan.traces_to.status}]`);
+  if (isDagPlan(plan)) {
+    const errors = validatePlanGraph(plan);
+    if (errors.length) console.log(`graph:     INVALID — ${errors.join('; ')}`);
+    else console.log(`graph:     ${planWaves(plan).map(w => w.join(' ‖ ')).join('  →  ')}`);
+  }
   console.log('');
   for (const task of plan.tasks) {
-    console.log(`${task.id}  [${task.status}]`);
+    console.log(`${task.id}  [${task.status}]${task.optional ? ' (optional)' : ''}`);
     console.log(`  behavior:   ${task.behavior}`);
     console.log(`  acceptance: ${task.acceptance}`);
     console.log(`  files:      ${task.files.join(', ')}`);
+    const edges = taskEdges(task);
+    if (edges.length) console.log(`  depends_on: ${edges.map(e => e.accept_skipped ? `${e.task} (skip ok)` : e.task).join(', ')}`);
+    if (task.skip) console.log(`  skipped:    ${task.skip.at} — ${task.skip.reason}`);
     if (task.debug_ref) {
       console.log(`  debug_ref:  ${task.debug_ref.session} (cycle ${task.debug_ref.resolved_by_cycle}) — ${task.debug_ref.root_cause}`);
     }
