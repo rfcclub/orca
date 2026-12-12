@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { safePath } from './process.js';
@@ -41,17 +41,27 @@ export function createTaskWorktree(root: string, change: string, taskId: string,
     try { return ownerSchema.parse(JSON.parse(readFileSync(recordPath, 'utf8'))); } catch { return undefined; }
   })();
   const branchExists = succeeds(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  // The loop never commits in a task worktree, so a branch it owns still points exactly at its snapshot.
+  const tip = () => succeeds(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])
+    ? git(root, ['rev-parse', '--verify', `refs/heads/${branch}`]) : undefined;
   const ours = !!record && record.branch === branch && record.change === change && record.task === taskId &&
-    branchExists && succeeds(root, ['merge-base', '--is-ancestor', record.snapshot, `refs/heads/${branch}`]);
-  const remove = () => {
+    branchExists && tip() === record.snapshot;
+  const removeAt = (snapshot: string | undefined) => () => {
+    const current = tip();
+    if (current !== undefined && current !== snapshot) {
+      throw new Error(`Branch ${branch} has commits orca loop did not make; it is kept, so review it, then delete it and rerun`);
+    }
     if (existsSync(path)) { try { git(root, ['worktree', 'remove', '--force', path]); } catch { rmSync(path, { recursive: true, force: true }); } }
     git(root, ['worktree', 'prune']);
-    if (succeeds(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])) git(root, ['branch', '-D', branch]);
+    if (current !== undefined) git(root, ['branch', '-D', branch]);
     rmSync(recordPath, { force: true });
   };
   if (branchExists && !ours) {
-    throw new Error(`Branch ${branch} already exists and orca loop has no record of making it; rename or delete it, then rerun`);
+    throw new Error(record && record.branch === branch
+      ? `Branch ${branch} has commits orca loop did not make; it is kept, so review it, then delete it and rerun`
+      : `Branch ${branch} already exists and orca loop has no record of making it; rename or delete it, then rerun`);
   }
+  const remove = removeAt(record?.snapshot);
   if (ours && record!.plan_contract === owner.planContract && existsSync(path) &&
       succeeds(path, ['symbolic-ref', '--short', 'HEAD']) && git(path, ['symbolic-ref', '--short', 'HEAD']) === branch) {
     return { path, branch, remove };
@@ -69,7 +79,8 @@ export function createTaskWorktree(root: string, change: string, taskId: string,
     git(root, ['add', '-u', '--', '.'], { GIT_INDEX_FILE: index });
     const admitted = [...new Set(owner.admit)].filter(file => {
       const full = safePath(root, resolve(root, file));
-      return existsSync(full) && !succeeds(root, ['check-ignore', '-q', '--', file]);
+      // Only regular files: staging a directory would sweep in untracked files nobody admitted.
+      return existsSync(full) && lstatSync(full).isFile() && !succeeds(root, ['check-ignore', '-q', '--', file]);
     });
     if (admitted.length) git(root, ['add', '--', ...admitted], { GIT_INDEX_FILE: index });
     const tree = git(root, ['write-tree'], { GIT_INDEX_FILE: index });
@@ -81,7 +92,7 @@ export function createTaskWorktree(root: string, change: string, taskId: string,
   // Ignored dependencies are not in the snapshot; share the main worktree's installed copy.
   const deps = join(root, 'node_modules');
   if (existsSync(deps) && !existsSync(join(path, 'node_modules'))) symlinkSync(realpathSync(deps), join(path, 'node_modules'), 'dir');
-  return { path, branch, remove };
+  return { path, branch, remove: removeAt(snapshot) };
 }
 
 /** Copy a task's declared production files from its worktree back into the main worktree. */

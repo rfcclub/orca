@@ -86,4 +86,31 @@ describe('task worktrees', () => {
       expect(() => createTaskWorktree(r.root, 'toy', 'T1', owner())).toThrow(/work branch/);
     } finally { r.clean(); }
   });
+
+  it('admits only regular files, so an admitted directory cannot sweep in untracked files', async () => {
+    const r = repo();
+    try {
+      const { createTaskWorktree } = await import(worktreePath);
+      mkdirSync(join(r.root, 'drafts'));
+      writeFileSync(join(r.root, 'drafts/secret.env'), 'SECRET=1');
+      const wt = createTaskWorktree(r.root, 'toy', 'T1', { planContract: 'plan-1', admit: ['drafts', 'src/a.js'] });
+      expect(git(r.root, 'ls-tree', '-r', '--name-only', wt.branch)).not.toContain('drafts/secret.env');
+      expect(existsSync(join(wt.path, 'drafts'))).toBe(false);
+    } finally { r.clean(); }
+  });
+
+  it('keeps a task branch that gained commits outside the loop, on cleanup and on a new plan', async () => {
+    const r = repo();
+    try {
+      const { createTaskWorktree } = await import(worktreePath);
+      const wt = createTaskWorktree(r.root, 'toy', 'T1', owner());
+      writeFileSync(join(wt.path, 'src/a.js'), 'export const a = 9;');
+      git(wt.path, '-c', 'user.name=f', '-c', 'user.email=f@example.invalid', 'commit', '-qam', 'hand edit');
+      const moved = git(r.root, 'rev-parse', wt.branch);
+      expect(() => wt.remove()).toThrow(/commits orca loop did not make/);
+      expect(() => createTaskWorktree(r.root, 'toy', 'T1', owner('plan-2'))).toThrow(/commits orca loop did not make/);
+      expect(git(r.root, 'rev-parse', wt.branch)).toBe(moved);
+      expect(existsSync(wt.path)).toBe(true);
+    } finally { r.clean(); }
+  });
 });
