@@ -36,6 +36,9 @@ function overlayFile(checkout: string, path: string, bytes: Buffer): void {
 /** Base is isolated; the actual caller tree (including dirty source) is executed directly. */
 export function replayTests(root: string, base: string, selection: TestSelection[], harnessPaths: string[] = []): ReplayReceipt {
   root = realpathSync(root);
+  if (frameworkOf(root) === 'python-unittest') {
+    throw new Error('Base/head replay is unsupported for tdd.framework python-unittest');
+  }
   const git = (args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args],
     { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const revision = git(['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`]).trim();

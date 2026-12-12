@@ -120,3 +120,15 @@ describe('plan-json finish checks skip records (#17 follow-up)', () => {
     expect(r.out).toContain('All 2 task(s) complete')
   })
 })
+
+describe('plan-json add --join (#17 slice 2)', () => {
+  it('marks a join task, and refuses one with no predecessors', () => {
+    orca(['plan-json', 'init', change, '--trace', 'intent.md', '--resolved-by', 't', '--dag'])
+    add('A', 'src/a.js')
+    const lonely = add('J0', 'src/j0.js', ['--join'])
+    expect(lonely.status).not.toBe(0)
+    expect(lonely.out).toContain('J0 is a join but depends on nothing')
+    expect(add('J', 'src/wire.js', ['--depends-on', 'A', '--join']).status).toBe(0)
+    expect(JSON.parse(readFileSync(planPath(), 'utf8')).tasks[1].kind).toBe('join')
+  })
+})

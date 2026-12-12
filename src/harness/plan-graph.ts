@@ -43,8 +43,8 @@ export function validatePlanGraph(plan: PlanJson): string[] {
   }
   if (!isDagPlan(plan)) {
     for (const task of tasks) {
-      if (task.depends_on !== undefined || task.optional !== undefined) {
-        errors.push(`${task.id}: depends_on and optional need "execution": "dag" at the top of plan.json`)
+      if (task.depends_on !== undefined || task.optional !== undefined || task.kind !== undefined) {
+        errors.push(`${task.id}: depends_on, optional and kind need "execution": "dag" at the top of plan.json`)
       }
     }
     return errors
@@ -54,6 +54,13 @@ export function validatePlanGraph(plan: PlanJson): string[] {
   const successors = new Map<string, string[]>(tasks.map(t => [t.id, []]))
   for (const task of tasks) {
     if (task.optional !== undefined && typeof task.optional !== 'boolean') errors.push(`${task.id}: optional must be true or false`)
+    if (task.kind !== undefined) {
+      if (task.kind !== 'join') errors.push(`${task.id}: kind must be "join", not ${JSON.stringify(task.kind)}`)
+      else {
+        if (!Array.isArray(task.depends_on) || task.depends_on.length === 0) errors.push(`${task.id} is a join but depends on nothing; a join runs after the tasks it brings together`)
+        if (task.optional === true) errors.push(`${task.id} is a join and cannot be optional; skipping it would skip the full suite`)
+      }
+    }
     if (task.depends_on !== undefined && !Array.isArray(task.depends_on)) {
       errors.push(`${task.id}: depends_on must be a list`)
       continue
@@ -131,10 +138,11 @@ function reachability(ids: string[], successors: Map<string, string[]>): Map<str
 
 /** The graph part of the approved plan contract; undefined for legacy plans so their hash is unchanged. */
 export function graphContract(plan: PlanJson): unknown {
-  if (plan.execution === undefined && plan.tasks.every(t => t.depends_on === undefined && t.optional === undefined)) return undefined
+  if (plan.execution === undefined && plan.tasks.every(t => t.depends_on === undefined && t.optional === undefined && t.kind === undefined)) return undefined
   return {
     execution: plan.execution ?? 'sequential',
-    tasks: plan.tasks.map(t => ({ id: t.id, depends_on: taskEdges(t), optional: t.optional === true })),
+    // kind is bound only where set, so graph plans approved before joins existed keep their hash.
+    tasks: plan.tasks.map(t => ({ id: t.id, depends_on: taskEdges(t), optional: t.optional === true, ...(t.kind ? { kind: t.kind } : {}) })),
   }
 }
 

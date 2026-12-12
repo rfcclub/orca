@@ -30,7 +30,7 @@ describe('validatePlanGraph', () => {
 
   it('keeps depends_on and optional out of legacy plans', () => {
     const errors = validatePlanGraph(plan([task('A'), task('B', { depends_on: ['A'] })], null))
-    expect(errors.join()).toMatch(/B: depends_on and optional need "execution": "dag"/)
+    expect(errors.join()).toMatch(/B: depends_on, optional and kind need "execution": "dag"/)
     expect(validatePlanGraph(plan([task('A', { optional: true })], 'sequential')).length).toBe(1)
   })
 
@@ -150,5 +150,27 @@ describe('planWaves and planBytesBeforeSkips', () => {
     p.tasks[0].status = 'skipped'
     p.tasks[0].skip = { reason: 'r', at: 't', plan_contract_sha256: 'x', plan_verdict_sha256: 'y' }
     expect(planBytesBeforeSkips(p)).toBe(approved)
+  })
+})
+
+describe('join tasks (#17 slice 2)', () => {
+  it('accepts a join that depends on the tasks it brings together', () => {
+    const p = forkJoin(); p.tasks[3].kind = 'join'
+    expect(validatePlanGraph(p)).toEqual([])
+  })
+
+  it('rejects an unknown kind, a join with no predecessors, an optional join, and kind in a legacy plan', () => {
+    expect(validatePlanGraph(plan([task('A', { kind: 'merge' as never })])).join()).toMatch(/A: kind must be "join"/)
+    expect(validatePlanGraph(plan([task('A', { kind: 'join' })])).join()).toMatch(/A is a join but depends on nothing/)
+    expect(validatePlanGraph(plan([task('A'), task('J', { kind: 'join', depends_on: ['A'], optional: true })])).join())
+      .toMatch(/J is a join and cannot be optional/)
+    expect(validatePlanGraph(plan([task('A'), task('J', { kind: 'join' })], null)).join()).toMatch(/kind need "execution": "dag"/)
+  })
+
+  it('binds kind into the graph contract only where it is set', () => {
+    const before = JSON.stringify(graphContract(forkJoin()))
+    expect(before).not.toContain('kind')
+    const p = forkJoin(); p.tasks[3].kind = 'join'
+    expect(JSON.stringify(graphContract(p))).not.toBe(before)
   })
 })

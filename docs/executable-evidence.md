@@ -2,10 +2,10 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Four runners are supported, chosen by `tdd.framework` in
+Orca itself. Five runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
-needs a local Vitest installation), `bun`, `junit-maven` and `go-test`. Any other value is
-refused before a runner starts.
+needs a local Vitest installation), `bun`, `python-unittest`, `junit-maven` and
+`go-test`. Any other value is refused before a runner starts.
 
 ## Bun
 
@@ -38,6 +38,57 @@ the guarantee is parity with Vitest, not more.
 
 Not supported on Bun yet: property receipts and `--base` replay. Both are
 refused with a reason and never fall back to Vitest.
+
+## Python unittest
+
+```yaml
+tdd:
+  framework: python-unittest
+```
+
+Orca runs `python3` from `PATH`, or the absolute path in `ORCA_PYTHON`, without
+a shell and with Python isolated mode (`-I -B`). It starts that path as found,
+without resolving symlinks, so a virtual environment keeps its own packages.
+The receipt binds the launch path, the bytes of the interpreter it resolves to,
+and the version together with `sys.prefix`, so a receipt made in one venv is
+refused in another venv on the same base interpreter. The run points
+`pycache_prefix` at an empty directory, so Python never loads the project's own
+bytecode caches and the source that was hashed is the source that runs. Python 3.8
+or newer is required, because `pycache_prefix` arrived in 3.8; an older interpreter
+is refused before tests run, and a run whose interpreter does not report that
+prefix is inconclusive. Test modules can import from the selected
+test directories and the project root. Selection uses an exact
+`ClassName.test_method` in `assertion`, or an `[id]` marker in a test method's
+docstring. The selected file may contain other tests, and the file's tests run
+in the same process.
+
+Orca counts supported standard `unittest.TestCase` assertion helpers inside the
+test method. A genuine helper failure, including one in a subtest, can establish
+RED; setup/teardown failures, runtime errors, skipped or ambiguous tests,
+overridden helpers, and a method without observed assertions are inconclusive.
+Successful subtests count when the selected method observes assertions; a
+skipped or unexpected-error subtest is inconclusive. A swallowed helper failure
+cannot establish GREEN. Context-manager forms of `assertRaises`,
+`assertRaisesRegex`, `assertWarns`, and `assertWarnsRegex` are inconclusive,
+including when the context is constructed without being entered. The callable
+forms can be recognized. Bare `assert`, property receipts, and `--base` replay
+are unsupported in this slice; replay and property requests are explicitly
+refused and never switch runners.
+
+The interpreter executable is pinned; installed libraries, Python's standard
+library, and data accessed outside the source binding are not independently
+hashed by this adapter. A receipt is not proof that external or ignored
+fixtures are unchanged. Keep required fixtures within independently verified
+inputs before treating a result as acceptance evidence.
+
+Python test code is trusted. It runs in the same process as the reporting
+instrumentation and can alter that instrumentation or its report. The receipt
+records the result Orca observed; it does not prove that the test or report is
+honest. The embedded runner script is not separately hashed in the receipt.
+Acceptance reruns the currently installed runner, but cannot establish which
+script produced an earlier receipt. At timeout Orca sends SIGKILL to the direct
+Python child, even if it ignores SIGTERM. This does not promise to terminate
+subprocess descendants or bound when they close inherited pipes.
 
 ## JUnit 5 through Maven
 
@@ -77,7 +128,16 @@ or disabled test, a parameterized case without an exact name, or a flaky rerun
 is inconclusive. JUnit counts no assertions, so Orca reads the selected
 method's body instead: a passing test is GREEN only when that body calls an
 `assert…`, `fail`, `verify` or `then` helper. An assertion made only inside
-another method is not seen, and that test stays inconclusive. `--base` replay
+another method is not seen, and that test stays inconclusive. This scan is a
+precondition, not proof that an assertion ran: a helper call in a branch that
+never executes still passes it. So each passing Maven assertion in the receipt
+carries `evidence: method-pass`, which means JUnit saw the method return without
+a failure, and nothing more.
+
+The receipt keeps a summary of the Surefire reports, not the reports: each
+testcase's class, name, status and a failure line of at most 2,000 characters,
+and the suite totals. Surefire XML can hold system properties, environment
+values and captured test output, so it is read locally and never saved. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.
@@ -135,7 +195,8 @@ scenarios:
     assertion: value suite computes a value
 ```
 
-Without `assertion`, exactly one executed test name must contain
+Without `assertion`, exactly one executed test name (or, for Python, method
+docstring) must contain
 `[value-correct]`. Skipped, absent, duplicated, reused or empty assertions do not
 establish GREEN. Unknown YAML IDs do not contribute coverage. YAML `status` is
 ignored by executable verify.
