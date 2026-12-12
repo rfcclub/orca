@@ -22,6 +22,9 @@ export class TransitionGuard {
         latestCode.verdict === 'ESCALATE_TO_REVIEWER' ||
         !KNOWN_GATE_VERDICTS.has(latestCode.verdict)
       )) {
+        if (latestCode.harness_unwritable) {
+          throw new Error('latest gate-code receipt is BLOCK: .harness is not writable, so gate-code cannot record a current verdict; make it writable and rerun gate-code')
+        }
         throw new Error(`latest gate-code receipt is ${String(latestCode.verdict)}; cannot finish`)
       }
     }

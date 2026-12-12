@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
-import { normalizeGateVerdict, type GateVerdict } from './types.js'
+import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict } from './types.js'
 import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-source.js'
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
 
@@ -163,17 +163,11 @@ export async function runGatePlan(opts: {
 }
 
 export interface LatestVerdicts {
-  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding; invalid_receipt?: boolean; raw_verdict?: unknown }
+  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding; invalid_receipt?: boolean; raw_verdict?: unknown; harness_unwritable?: boolean }
   plan?: { verdict: GateVerdict; trust_score?: number }
 }
 
-export const KNOWN_GATE_VERDICTS: ReadonlySet<string> = new Set([
-  'PASS',
-  'PASS_WITH_WARNINGS',
-  'REVISE',
-  'ESCALATE_TO_REVIEWER',
-  'BLOCK',
-])
+export const KNOWN_GATE_VERDICTS: ReadonlySet<string> = new Set(GATE_VERDICTS)
 
 /**
  * Directory of per-invocation pending-recheck markers. Each gate-code run writes its own file here
@@ -192,6 +186,22 @@ export function hasPendingRecheck(changeDir: string): boolean {
   if (!existsSync(path)) return false
   try {
     return statSync(path).isDirectory() ? readdirSync(path).length > 0 : true
+  } catch {
+    return true
+  }
+}
+
+/**
+ * True when the change's `.harness` directory exists but cannot be written. gate-code invalidates a
+ * prior verdict by writing its pending marker there before any review; when it cannot, a rerun dies
+ * before it can supersede anything, so no recorded verdict may be treated as current (fail closed).
+ */
+export function harnessUnwritable(changeDir: string): boolean {
+  const harness = join(changeDir, '.harness')
+  if (!existsSync(harness)) return false
+  try {
+    accessSync(harness, constants.W_OK | constants.X_OK)
+    return false
   } catch {
     return true
   }
@@ -229,14 +239,23 @@ function verdictSeverity(verdict: string | undefined): number {
  * Latest code verdict and latest plan verdict of a change; plan records carry `kind: "plan"`.
  * Distinguishes missing history (returns `{}`) from present-but-invalid history (unrecognized
  * verdict or corrupt JSON receipt is normalized to an explicit BLOCK state). An in-progress
- * recheck marker (`.harness/.gate-code-recheck-pending`) always resolves `latest.code` to BLOCK.
+ * recheck marker (`.harness/.gate-code-recheck-pending`) always resolves `latest.code` to BLOCK, and so
+ * does a recorded code verdict whose `.harness` directory cannot be written (see harnessUnwritable).
  */
 export function readLatestVerdicts(changeDir: string): LatestVerdicts {
   const verdictDir = join(changeDir, '.harness', 'gate-verdicts')
   const latest: LatestVerdicts = {}
   if (existsSync(verdictDir)) {
     let hasChangeLevel = false
-    for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
+    let names: string[]
+    try {
+      names = readdirSync(verdictDir)
+    } catch {
+      // A verdict history that exists but cannot be listed is present-but-invalid: fail closed.
+      names = []
+      latest.code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true }
+    }
+    for (const file of names.filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
       let raw: unknown
       try {
         raw = JSON.parse(readFileSync(join(verdictDir, file), 'utf-8'))
@@ -277,6 +296,9 @@ export function readLatestVerdicts(changeDir: string): LatestVerdicts {
   }
   if (hasPendingRecheck(changeDir)) {
     latest.code = { verdict: 'BLOCK', trust_score: 0 }
+  }
+  if (latest.code && harnessUnwritable(changeDir)) {
+    latest.code = { verdict: 'BLOCK', trust_score: 0, harness_unwritable: true }
   }
   return latest
 }

@@ -1,4 +1,4 @@
-import { normalizeGateVerdict, type GateVerdict } from './types.js'
+import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict } from './types.js'
 
 export type PipelineDecision = 'SHIP' | 'HOLD' | 'ESCALATE_TO_REVIEWER'
 
@@ -18,7 +18,7 @@ export interface PipelineResult {
   warnings?: string[]
 }
 
-const KNOWN_VERDICTS: ReadonlySet<string> = new Set(['PASS', 'PASS_WITH_WARNINGS', 'REVISE', 'ESCALATE_TO_REVIEWER', 'BLOCK'])
+const KNOWN_VERDICTS: ReadonlySet<string> = new Set(GATE_VERDICTS)
 
 export function runPipelineGate(entries: PipelineVerdictEntry[]): PipelineResult {
   // Callers outside gate-pipeline may still hand in the old escalation name.
