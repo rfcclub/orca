@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { godotEvidence, godotProjectOf, gutVersion, summarizeGut } from '../../src/verify/godot.js';
+import { godotEvidence, godotProjectOf, gutVersion, linkedProjectEntries, summarizeGut } from '../../src/verify/godot.js';
 
 /** CI downloads Godot and GUT and points these at them (see .github/workflows/verify.yml). */
 const gutAddon = process.env.ORCA_TEST_GUT;
@@ -146,6 +146,59 @@ describe('godot-gut report reading', () => {
     expect(gutVersion('version="10.0.0"')).toBe('10.0.0');
     expect(() => gutVersion('version="9.5.0"')).toThrow(/GUT 9\.6 or later/);
     expect(() => gutVersion('name="Gut"')).toThrow(/found none/);
+  });
+});
+
+describe('godot-gut hardening', () => {
+  it('[GD-009] refuses a reported case whose status, assert count and failure kinds disagree', () => {
+    const root = project({ [TEST]: gdTest(ADDS) }, false);
+    const sel = [{ id: 'CALC-001', test: TEST }];
+    const summary = JSON.parse(summarizeGut(results({ 'res://test/test_calc.gd': { test_calc_001_adds: { status: 'pass', passing: [''] } } })));
+    expect(godotEvidence(root, sel, JSON.stringify(summary), 0).outcome).toBe('green');
+    const tamper = (change: (c: Record<string, unknown>) => void, exit: number) => {
+      const copy = structuredClone(summary);
+      change(copy.cases[0]);
+      return godotEvidence(root, sel, JSON.stringify(copy), exit);
+    };
+    const noAsserts = tamper(c => { c.assertions = 0; }, 0);
+    expect(noAsserts.outcome).toBe('inconclusive');
+    expect(noAsserts.reasons).toContain('A reported case is inconsistent with its status');
+    expect(tamper(c => { c.failures = ['AssertionError: GUT assert']; }, 0).outcome).toBe('inconclusive');
+    expect(tamper(c => { c.status = 'failed'; c.failures = ['Error: unexpected engine-2']; }, 1).outcome).toBe('inconclusive');
+    expect(tamper(c => { c.status = 'failed'; c.failures = ['AssertionError: GUT assert', 'AssertionError: GUT assert']; }, 1).outcome).toBe('inconclusive');
+    expect(tamper(c => { c.status = 'risky'; }, 0).outcome).toBe('inconclusive');
+  });
+
+  it('[GD-010] never copies text of malformed GUT output into the report', () => {
+    const marker = 'synthetic-private-value-9b3e';
+    const inputs = [`${marker} is not json`, `{"${marker}": `, JSON.stringify({ orca: { errors: marker, no_test: 'x' }, test_scripts: {} }),
+      results({ [`user://${marker}.gd`]: { test_a: { status: 'pass', passing: [''] } } })];
+    for (const input of inputs) {
+      const report = summarizeGut(input);
+      expect(report).not.toContain(marker);
+      expect(JSON.parse(report).error).toMatch(/^GUT (results|reported a script outside res:\/\/$)/);
+      expect(JSON.stringify(godotEvidence(project({ [TEST]: gdTest(ADDS) }, false), [{ id: 'CALC-001', test: TEST }], report, 0))).not.toContain(marker);
+    }
+    expect(godotEvidence(project({ [TEST]: gdTest(ADDS) }, false), [{ id: 'CALC-001', test: TEST }], `${marker}{`, 0).reasons.join()).not.toContain(marker);
+  });
+
+  it('[GD-011] refuses a project that holds a symbolic link, including a linked addon folder, before Godot starts', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'orca-godot-outside-'));
+    roots.push(outside);
+    write(outside, { 'texture.txt': 'outside bytes\n', 'gut/gut_cmdln.gd': 'extends SceneTree\n', 'gut/plugin.cfg': 'version="9.6.1"\n' });
+    const root = project({ [TEST]: gdTest(ADDS) }, false);
+    symlinkSync(join(outside, 'texture.txt'), join(root, PROJECT, 'texture.txt'));
+    mkdirSync(join(root, PROJECT, 'addons'), { recursive: true });
+    symlinkSync(join(outside, 'gut'), join(root, PROJECT, 'addons/gut'), 'dir');
+    symlinkSync(outside, join(root, PROJECT, '.godot'), 'dir');
+    expect(linkedProjectEntries(join(root, PROJECT))).toEqual(['addons/gut', 'texture.txt']);
+    const before = process.env.ORCA_GODOT;
+    process.env.ORCA_GODOT = join(outside, 'not-godot');
+    try {
+      await expect(run(root, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/symbolic links.*addons\/gut, texture\.txt/);
+    } finally {
+      if (before === undefined) delete process.env.ORCA_GODOT; else process.env.ORCA_GODOT = before;
+    }
   });
 });
 

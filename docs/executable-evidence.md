@@ -289,6 +289,9 @@ at or above it that holds `project.godot`, and every selected file must belong
 to the same project. The run works on a private copy of that project, so
 Godot's import cache (`.godot/`) and anything a test writes stay out of the
 repository, and Godot's user data and editor settings go to a private home.
+A project that holds a symbolic link (outside `.godot/` and `.git/`), a linked
+`addons/gut` included, is refused before Godot starts, since a link would let
+the copy read files from outside the project that no receipt binds.
 Orca first runs `godot --headless --import` on the copy, which builds the class
 cache that `extends GutTest` needs, then
 `godot --headless -s res://addons/gut/gut_cmdln.gd -gtest=<files> -gconfig= -gexit`.
@@ -321,7 +324,10 @@ run), a GUT error, a failed import or a timeout is inconclusive.
 The receipt keeps a summary of GUT's results: each test's script, name, status,
 assert count and a failure line that names only the kind (`AssertionError: GUT
 assert`, or `Error: unexpected engine-2` with the error types GUT listed), never
-the message, and GUT's run totals. The command's `stdout` and `stderr` are saved
+the message, and GUT's run totals. When a saved receipt is checked, each case's
+status, assert count and failure kinds must agree (a passing case needs an
+assert), and a report Orca cannot read is recorded with a fixed message, never
+the parser's, which could quote what it read. The command's `stdout` and `stderr` are saved
 empty; `orca verify --runner-output` shows the end of the console when a run
 fails. `--base` replay runs in the base checkout and needs no `node_modules`.
 Property receipts are refused, and the Seal mutation probe does not run GUT yet.
