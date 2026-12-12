@@ -178,7 +178,7 @@ describe.skipIf(!hasGTest)('cmake-gtest runner', () => {
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-3000)).toBe('green');
     expect(receipt.runner.framework).toBe('cmake-gtest');
-    expect(receipt.runner.version).toMatch(/^cmake version 3\.\d+[\s\S]*ctest version[\s\S]*\n\/\S+ [0-9a-f]{64} /);
+    expect(receipt.runner.version).toMatch(/^cmake version \d+\.\d+[\s\S]*ctest version[\s\S]*\n\/\S+ [0-9a-f]{64} /);
     expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'Calc.CALC_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
     expect(JSON.parse(receipt.report).runs).toEqual([{ binary: 'calc_test', directory: 'build:.', filter: ['Calc.CALC_001_adds'], exit_code: 0, report: true }]);
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
