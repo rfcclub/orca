@@ -148,7 +148,38 @@ func TestSub(t *testing.T) {
     expect(reasons).toMatch(/for CALC-003; found 0/);
     expect(reasons).toMatch(/for CALC-004; found 2/);
     expect(receipt.assertions.find(a => a.id === 'CALC-002')?.status).toBe('skipped');
-    expect(receipt.assertions.find(a => a.id === 'sub')).toMatchObject({ name: 'TestSub/case_one', status: 'passed' });
+    expect(reasons).toMatch(/sub: selecting the subtest TestSub\/case_one is not supported/);
+  }, 180000);
+
+  it('[GO-009] does not count a logged line before a bare t.Fail as an assertion failure', async () => {
+    const root = project({ 'calc/calc.go': calc('return a - b'), [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
+\tt.Logf("Add(2, 3) = %d", Add(2, 3))
+\tif Add(2, 3) != 5 {
+\t\tt.Fail()
+\t}
+}`) });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome).toBe('inconclusive');
+    expect(receipt.assertions[0].failures).toEqual([]);
+    expect(receipt.reasons.join()).toMatch(/failed without a reported check/);
+  }, 180000);
+
+  it('[GO-010] refuses a subtest whose only check is in a sibling, and a name that another selected package also declares', async () => {
+    const root = project({ [TEST]: testFile(`func TestSub(t *testing.T) {
+\tt.Run("selected", func(t *testing.T) { _ = Add(1, 1) })
+\tt.Run("sibling", func(t *testing.T) { t.Skip("x"); t.Error("never") })
+}`),
+      'other/other.go': 'package other\n', 'other/other_test.go': testFile('func TestCALC_001_adds(t *testing.T) { t.Fatal("other package") }\nfunc TestOther(t *testing.T) { if 1 != 1 { t.Fatal("x") } }').replace('package calc', 'package other'),
+      'calc/more_test.go': testFile(ADDS) });
+    const sub = await run(root, [{ id: 'sub', test: TEST, assertion: 'TestSub/selected' }]);
+    expect(sub.outcome).toBe('inconclusive');
+    expect(sub.reasons.join()).toMatch(/selecting the subtest TestSub\/selected is not supported/);
+    // TestCALC_001_adds is selected in calc only; with TestOther selected in other, -run would also start
+    // other's TestCALC_001_adds.
+    const both = await run(root, [{ id: 'CALC-001', test: 'calc/more_test.go' },
+      { id: 'other', test: 'other/other_test.go', assertion: 'TestOther' }]);
+    expect(both.outcome).toBe('inconclusive');
+    expect(both.reasons.join()).toMatch(/TestCALC_001_adds is also a test in/);
   }, 180000);
 
   it('[GO-005] refuses a non _test.go file and a property selection', async () => {

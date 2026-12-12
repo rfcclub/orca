@@ -158,17 +158,21 @@ Go 1.24. Only a single module at the project root is supported.
 
 A mapped `test` must be a `_test.go` file; its directory is the package. Orca
 reads the file first and finds the top-level `func TestX(t *testing.T)` the
-scenario names: an exact `assertion` (`TestAdd`, or a subtest in Go's form,
-`TestAdd/case_one`), or the one test whose name carries the scenario id with
-every character a Go name cannot hold turned into `_` (`CALC-001` is
-`TestCALC_001_adds`). The function must be declared in that file. Orca then
-runs `go test -json -count=1 -run=^(<names>)$ <packages>`, so other tests in
-the package do not run, and reads the `go test -json` events, which are kept
-in the receipt. When no function matches, `go test` is not started.
+scenario names: an exact `assertion` (`TestAdd`), or the one test whose name
+carries the scenario id with every character a Go name cannot hold turned into
+`_` (`CALC-001` is `TestCALC_001_adds`). The function must be declared in that
+file. Selecting a subtest (`TestAdd/case_one`) is inconclusive for now: `-run`
+would also start its siblings, and its checks cannot be told apart from theirs.
+Orca then runs `go test -json -count=1 -run=^(<names>)$ <packages>`, so other
+tests in the package do not run. The pattern reaches every listed package, so a
+name selected in one package that is also a test in another selected package
+is inconclusive. When no function matches, `go test` is not started.
 
-Go has no assertion type, so a failure reported by the test itself (`t.Error`,
-`t.Fatal`, `t.Fail` and the like, shown as a `file_test.go:N:` line) is the
-assertion failure that makes RED. A panic, a timeout, a build failure, a
+Go has no assertion type, so a failure reported by the test itself is the
+assertion failure that makes RED. `t.Log` prints the same `file_test.go:N:`
+prefix as `t.Error`, so only a line whose location is a `t.Error…`, `t.Fatal…`
+or testify call inside the selected function counts; a failure with no such line
+(a bare `t.Fail()` after a log, for one) is inconclusive. A panic, a timeout, a build failure, a
 skipped test or a package that never finishes is inconclusive. A passing test
 is GREEN only when its function body calls `t.Error…`, `t.Fatal…`, `t.Fail…`
 or a testify `assert.`/`require.` helper; a check made only in a helper

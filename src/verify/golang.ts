@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
 
@@ -37,22 +37,42 @@ function codeOnly(source: string): string {
 
 const TEST_DECL = /^func\s+(Test[\p{L}\p{N}_]*)\s*\(\s*[\p{L}_][\p{L}\p{N}_]*\s+\*testing\.T\s*\)\s*\{/gmu;
 
-/** Top-level test functions declared in one _test.go file, with their bodies. */
-export function declaredTests(source: string): Map<string, string[]> {
+interface Declared { body: string; checkLines: Set<number> }
+
+/** Top-level test functions in one _test.go file: each body, and the source lines a check call spans. */
+function declaredRanges(source: string): Map<string, Declared[]> {
   const code = codeOnly(source);
-  const out = new Map<string, string[]>();
+  const lineAt = (offset: number) => code.slice(0, offset).split('\n').length;
+  const out = new Map<string, Declared[]>();
   for (const m of code.matchAll(TEST_DECL)) {
     let at = m.index! + m[0].length - 1;
     const start = at;
     let depth = 0;
-    let body = '';
+    let end = -1;
     for (; at < code.length; at++) {
       if (code[at] === '{') depth++;
-      else if (code[at] === '}' && --depth === 0) { body = code.slice(start + 1, at); break; }
+      else if (code[at] === '}' && --depth === 0) { end = at; break; }
     }
-    out.set(m[1], [...(out.get(m[1]) ?? []), body]);
+    if (end < 0) continue;
+    const body = code.slice(start + 1, end);
+    const checkLines = new Set<number>();
+    for (const call of body.matchAll(new RegExp(CHECK_CALL.source, 'g'))) {
+      const open = start + 1 + call.index! + call[0].length - 1;
+      let close = open;
+      for (let level = 0; close < end; close++) {
+        if (code[close] === '(') level++;
+        else if (code[close] === ')' && --level === 0) break;
+      }
+      for (let line = lineAt(open); line <= lineAt(close); line++) checkLines.add(line);
+    }
+    out.set(m[1], [...(out.get(m[1]) ?? []), { body, checkLines }]);
   }
   return out;
+}
+
+/** Top-level test functions declared in one _test.go file, with their bodies. */
+export function declaredTests(source: string): Map<string, string[]> {
+  return new Map([...declaredRanges(source)].map(([name, all]) => [name, all.map(d => d.body)]));
 }
 
 const CHECK_CALL = /\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|assert\.\w+|require\.\w+)\s*\(/;
@@ -60,7 +80,7 @@ const CHECK_CALL = /\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|assert\.\
 /** CALC-001 becomes the token CALC_001, which a Go name can carry, right after Test or after a non-alphanumeric. */
 const idToken = (id: string) => new RegExp(`(?:^(?:Test)?|[^A-Za-z0-9])${id.replace(/[^\p{L}\p{N}_]/gu, '_')}(?![0-9])`, 'u');
 
-interface Target { id: string; test: string; pkgDir: string; importPath: string; top: string; name: string; body: string | null; reason?: string }
+interface Target { id: string; test: string; file: string; pkgDir: string; importPath: string; top: string; name: string; declared: Declared | null; reason?: string }
 
 function modulePath(root: string): string {
   const mod = join(root, 'go.mod');
@@ -74,29 +94,42 @@ function modulePath(root: string): string {
 function targetsOf(root: string, selection: TestSelection[]): Target[] {
   const module = modulePath(root);
   const base = realpathSync(root);
-  return selection.map(selected => {
+  const targets: Target[] = selection.map(selected => {
     const file = selectedFile(root, selected.test);
     const rel = relative(base, file).split('\\').join('/');
     if (!rel.endsWith('_test.go')) throw new Error(`go-test test must be a _test.go file: ${selected.test}`);
     const pkgDir = dirname(rel) === '.' ? '.' : `./${dirname(rel)}`;
     const importPath = pkgDir === '.' ? module : `${module}/${dirname(rel)}`;
-    const declared = declaredTests(readFileSync(file, 'utf8'));
-    const target = { id: selected.id, test: selected.test, pkgDir, importPath };
-    let names: string[];
-    let name: string | undefined;
-    if (selected.assertion) {
-      name = selected.assertion;
-      names = [selected.assertion.split('/')[0]].filter(n => declared.has(n));
-    } else {
-      names = [...declared.keys()].filter(n => idToken(selected.id).test(n));
+    const declared = declaredRanges(readFileSync(file, 'utf8'));
+    const target = { id: selected.id, test: selected.test, file: basename(rel), pkgDir, importPath };
+    // go test -run cannot run one subtest alone without its siblings, and a subtest's checks cannot be told
+    // apart from its siblings' in the parent body, so a subtest is not a selection this adapter can isolate.
+    if (selected.assertion?.includes('/')) {
+      return { ...target, top: '', name: '', declared: null,
+        reason: `${selected.id}: selecting the subtest ${selected.assertion} is not supported; select its top-level test` };
     }
-    if (names.length !== 1) {
-      return { ...target, top: '', name: '', body: null,
+    const names = selected.assertion ? [selected.assertion].filter(n => declared.has(n))
+      : [...declared.keys()].filter(n => idToken(selected.id).test(n));
+    if (names.length !== 1 || declared.get(names[0])!.length !== 1) {
+      return { ...target, top: '', name: '', declared: null,
         reason: `Expected exactly one test function in ${selected.test} for ${selected.id}; found ${names.length}` };
     }
-    const bodies = declared.get(names[0])!;
-    return { ...target, top: names[0], name: name ?? names[0], body: bodies.length === 1 ? bodies[0] : null };
+    return { ...target, top: names[0], name: names[0], declared: declared.get(names[0])![0] };
   });
+  // One -run pattern goes to every package, so a name selected in one package must not also be a test in another.
+  const chosen = targets.filter(t => t.top);
+  for (const pkgDir of new Set(chosen.map(t => t.pkgDir))) {
+    const dir = join(root, pkgDir);
+    const local = new Set(chosen.filter(t => t.pkgDir === pkgDir).map(t => t.top));
+    const names = new Set(readdirSync(dir).filter(f => f.endsWith('_test.go'))
+      .flatMap(f => [...declaredRanges(readFileSync(join(dir, f), 'utf8')).keys()]));
+    for (const t of chosen) {
+      if (t.pkgDir !== pkgDir && !local.has(t.top) && names.has(t.top) && !t.reason) {
+        t.reason = `${t.id}: ${t.top} is also a test in ${pkgDir}, which would run it too; select tests that only one package declares`;
+      }
+    }
+  }
+  return targets;
 }
 
 const eventSchema = z.object({
@@ -185,14 +218,20 @@ export function goEvidence(root: string, selection: TestSelection[], report: str
       const matches = cases.filter(c => c.pkg === t.importPath && c.name === t.name);
       if (matches.length !== 1) { reasons.push(`Expected exactly one executed assertion for ${t.id}; found ${matches.length}`); continue; }
       const [match] = matches;
-      if (match.status === 'passed' && !(t.body !== null && CHECK_CALL.test(t.body))) {
+      if (match.status === 'passed' && !CHECK_CALL.test(t.declared!.body)) {
         reasons.push(`${t.id} passed but ${t.top} calls no t.Error, t.Fatal, t.Fail or assert/require helper Orca can see`);
       }
-      if (match.status === 'failed' && match.failures.length === 0) {
-        reasons.push(`${t.id} failed without a reported check (t.Error, t.Fatal) line`);
+      // t.Log prints the same file_test.go:N: prefix as t.Error, so only a line that lands on a check call
+      // inside the selected function counts as an assertion failure.
+      const failures = match.failures.filter(f => {
+        const at = /^AssertionError: ([\w.-]+_test\.go):(\d+): /.exec(f);
+        return at !== null && at[1] === t.file && t.declared!.checkLines.has(Number(at[2]));
+      });
+      if (match.status === 'failed' && failures.length === 0) {
+        reasons.push(`${t.id} failed without a reported check (t.Error, t.Fatal) line in ${t.top}`);
       }
       // go test reports that the function returned without a failure, not that a check ran: method-pass evidence.
-      assertions.push({ id: t.id, test: t.test, name: match.name, status: match.status, failures: match.failures,
+      assertions.push({ id: t.id, test: t.test, name: match.name, status: match.status, failures,
         ...(match.status === 'passed' ? { evidence: 'method-pass' as const } : {}) });
       matchedKeys.push(`${t.importPath}\0${match.name}`);
     }
