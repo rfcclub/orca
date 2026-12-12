@@ -1,52 +1,83 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { z } from 'zod';
 import { safePath } from './process.js';
 
 export interface TaskWorktree { path: string; branch: string; remove: () => void }
+export interface TaskWorktreeOwner {
+  /** The approved plan contract the attempts run under; a different contract never reuses a worktree. */
+  planContract: string;
+  /** Project-relative files the attempt may need that git might not track yet: the plan's task files and tests. */
+  admit: string[];
+}
 
 const git = (cwd: string, args: string[], env?: Record<string, string>) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } }).trim();
+const succeeds = (cwd: string, args: string[]) => { try { git(cwd, args); return true; } catch { return false; } };
+const ownerSchema = z.object({ version: z.literal(1), change: z.string(), task: z.string(), branch: z.string(),
+  snapshot: z.string(), plan_contract: z.string() }).strict();
+const name = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /**
- * A private worktree for one task's model attempts (#17 slice 2). It starts from a snapshot of the main
- * worktree as the loop sees it (HEAD plus staged, unstaged and untracked files that git does not ignore),
- * so earlier tasks' uncommitted output is there. The branch is `<work-branch>--<task>`; the worktree lives
- * under the git directory, outside the project tree. Nothing in the main worktree or index changes.
- * An existing worktree for the same task and branch is reused, so a retry keeps the previous attempt's
- * writes, as a retry in the main worktree does; remove it once its files have been copied back.
+ * A private worktree for one task's model attempts (#17 slice 2), on branch `<work>--<change>--<task>` under
+ * the git directory, outside the project tree. It starts from HEAD plus the main worktree's staged and
+ * unstaged changes to tracked files, plus the admitted task files and tests; other untracked files never
+ * enter the snapshot. An owner record beside it binds it to the change, task, plan contract and snapshot:
+ * a retry under the same plan reuses it (keeping the previous attempt's writes, as a retry in the main
+ * worktree does), and a branch of that name that the record does not prove is ours is refused, never removed.
  */
-export function createTaskWorktree(root: string, taskId: string): TaskWorktree {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) throw new Error(`Task id ${taskId} cannot name a worktree; use letters, digits, . _ -`);
+export function createTaskWorktree(root: string, change: string, taskId: string, owner: TaskWorktreeOwner): TaskWorktree {
+  if (!name.test(change) || !name.test(taskId)) throw new Error(`Change ${change} / task ${taskId} cannot name a worktree; use letters, digits, . _ -`);
   const gitDir = git(root, ['rev-parse', '--absolute-git-dir']);
   const work = git(root, ['symbolic-ref', '--short', 'HEAD']);
-  const branch = `${work}--${taskId}`;
+  if (['main', 'master', 'trunk'].includes(work)) throw new Error('Task worktrees require a work branch');
+  const branch = `${work}--${change}--${taskId}`;
   git(root, ['check-ref-format', '--branch', branch]);
-  const path = join(gitDir, 'orca-worktrees', taskId);
+  const folder = join(gitDir, 'orca-worktrees', change);
+  const path = join(folder, taskId), recordPath = join(folder, `${taskId}.owner.json`);
+  const record = (() => {
+    if (!existsSync(recordPath)) return undefined;
+    try { return ownerSchema.parse(JSON.parse(readFileSync(recordPath, 'utf8'))); } catch { return undefined; }
+  })();
+  const branchExists = succeeds(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  const ours = !!record && record.branch === branch && record.change === change && record.task === taskId &&
+    branchExists && succeeds(root, ['merge-base', '--is-ancestor', record.snapshot, `refs/heads/${branch}`]);
   const remove = () => {
     if (existsSync(path)) { try { git(root, ['worktree', 'remove', '--force', path]); } catch { rmSync(path, { recursive: true, force: true }); } }
     git(root, ['worktree', 'prune']);
-    try { git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]); git(root, ['branch', '-D', branch]); } catch { /* no branch */ }
+    if (succeeds(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])) git(root, ['branch', '-D', branch]);
+    rmSync(recordPath, { force: true });
   };
-  if (existsSync(path)) {
-    let current = '';
-    try { current = git(path, ['symbolic-ref', '--short', 'HEAD']); } catch { /* not a usable worktree */ }
-    if (current === branch) return { path, branch, remove };
+  if (branchExists && !ours) {
+    throw new Error(`Branch ${branch} already exists and orca loop has no record of making it; rename or delete it, then rerun`);
   }
-  // Anything else at this path is debris from a stopped run; the caller holds the project lock.
-  remove();
-  const index = join(gitDir, `orca-snapshot-${taskId}.index`);
+  if (ours && record!.plan_contract === owner.planContract && existsSync(path) &&
+      succeeds(path, ['symbolic-ref', '--short', 'HEAD']) && git(path, ['symbolic-ref', '--short', 'HEAD']) === branch) {
+    return { path, branch, remove };
+  }
+  // Our own worktree from another plan, or debris at our private path: the caller holds the project lock.
+  if (ours || existsSync(path) || record) remove();
+
+  const index = join(gitDir, `orca-snapshot-${change}-${taskId}.index`);
   const identity = { GIT_AUTHOR_NAME: 'orca loop', GIT_AUTHOR_EMAIL: 'orca-loop@localhost',
     GIT_COMMITTER_NAME: 'orca loop', GIT_COMMITTER_EMAIL: 'orca-loop@localhost' };
-  let commit: string;
+  let snapshot: string;
   try {
-    git(root, ['read-tree', 'HEAD'], { GIT_INDEX_FILE: index });
-    git(root, ['add', '-A', '--', '.'], { GIT_INDEX_FILE: index });
+    const mainIndex = resolve(root, git(root, ['rev-parse', '--git-path', 'index']));
+    if (existsSync(mainIndex)) copyFileSync(mainIndex, index); else git(root, ['read-tree', 'HEAD'], { GIT_INDEX_FILE: index });
+    git(root, ['add', '-u', '--', '.'], { GIT_INDEX_FILE: index });
+    const admitted = [...new Set(owner.admit)].filter(file => {
+      const full = safePath(root, resolve(root, file));
+      return existsSync(full) && !succeeds(root, ['check-ignore', '-q', '--', file]);
+    });
+    if (admitted.length) git(root, ['add', '--', ...admitted], { GIT_INDEX_FILE: index });
     const tree = git(root, ['write-tree'], { GIT_INDEX_FILE: index });
-    commit = git(root, ['commit-tree', tree, '-p', 'HEAD', '-m', `orca loop snapshot for ${taskId}`], identity);
+    snapshot = git(root, ['commit-tree', tree, '-p', 'HEAD', '-m', `orca loop snapshot for ${change}/${taskId}`], identity);
   } finally { rmSync(index, { force: true }); }
-  mkdirSync(dirname(path), { recursive: true });
-  git(root, ['worktree', 'add', '--quiet', '-b', branch, path, commit]);
+  mkdirSync(folder, { recursive: true });
+  git(root, ['worktree', 'add', '--quiet', '-b', branch, path, snapshot]);
+  writeFileSync(recordPath, JSON.stringify({ version: 1, change, task: taskId, branch, snapshot, plan_contract: owner.planContract }, null, 2) + '\n', { mode: 0o600 });
   // Ignored dependencies are not in the snapshot; share the main worktree's installed copy.
   const deps = join(root, 'node_modules');
   if (existsSync(deps) && !existsSync(join(path, 'node_modules'))) symlinkSync(realpathSync(deps), join(path, 'node_modules'), 'dir');
