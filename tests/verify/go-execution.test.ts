@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ const ADDS = `func TestCALC_001_adds(t *testing.T) {
 \t}
 }`;
 
-function project(files: Record<string, string>, framework: string | null = 'go-test'): string {
+function project(files: Record<string, string>, framework: string | null = 'go-test', acceptMethodPass = true): string {
   const root = mkdtempSync(join(tmpdir(), 'orca-go-'));
   roots.push(root);
   const all = { 'go.mod': 'module example.com/demo\n\ngo 1.22\n', 'calc/calc.go': calc('return a + b'), ...files };
@@ -27,7 +27,8 @@ function project(files: Record<string, string>, framework: string | null = 'go-t
   }
   if (framework) {
     mkdirSync(join(root, 'openspec'), { recursive: true });
-    writeFileSync(join(root, 'openspec/config.yaml'), `schema: spec-driven\ntdd:\n  framework: ${framework}\n`);
+    writeFileSync(join(root, 'openspec/config.yaml'),
+      `schema: spec-driven\ntdd:\n  framework: ${framework}\n${acceptMethodPass ? '  accept_method_pass: true\n' : ''}`);
   }
   git(root, ['init', '-q']);
   git(root, ['add', '.']);
@@ -89,7 +90,7 @@ describe.skipIf(!hasGo)('go-test runner', () => {
   it('[GO-002] runs a passing Go test to GREEN with only the selected test, and binds the toolchain', async () => {
     const root = project({ [TEST]: testFile(`${ADDS}\nfunc TestPanics(t *testing.T) { var m map[string]int; m["x"] = 1 }`) });
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
-    expect(receipt.outcome, JSON.stringify(receipt.reasons) + receipt.command.stderr).toBe('green');
+    expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stderr ?? '')).toBe('green');
     expect(receipt.runner.framework).toBe('go-test');
     expect(receipt.runner.version).toMatch(/^go version go1\.\d+/);
     expect(receipt.command.args).toEqual(['test', '-json', '-count=1', '-run=^(TestCALC_001_adds)$', './calc']);
@@ -97,18 +98,41 @@ describe.skipIf(!hasGo)('go-test runner', () => {
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
   }, 180000);
 
-  it('[GO-008] saves no test output in the report and labels a pass whose check never ran as method-pass', async () => {
+  it('[GO-008] keeps a pass whose check never ran from GREEN unless the project opts into method-pass', async () => {
     const secret = 'synthetic-private-value-c03d';
-    const root = project({ [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
+    const files = { [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
 \tt.Log("token=${secret}")
 \tif Add(2, 3) == 99 {
 \t\tt.Errorf("never")
 \t}
-}`) });
+}`) };
+    const strict = project(files, 'go-test', false);
+    const refused = await run(strict, [{ id: 'CALC-001', test: TEST }]);
+    expect(refused.outcome).toBe('inconclusive');
+    expect(refused.reasons.join()).toMatch(/CALC-001: the runner saw the test method pass but not that a check ran in it \(method-pass\)/);
+    expect(JSON.stringify(refused)).not.toContain(secret);
+    const root = project(files);
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('green');
     expect(receipt.assertions[0].evidence).toBe('method-pass');
-    expect(receipt.report).not.toContain(secret);
+    expect(JSON.stringify(receipt)).not.toContain(secret);
+    expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
+  }, 180000);
+
+  it('[GO-011] saves neither a check message nor console output in the receipt', async () => {
+    const marker = 'synthetic-private-value-8a1f';
+    const root = project({ 'calc/calc.go': calc('return a - b'), [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
+\tprintln("err ${marker}")
+\tt.Log("log ${marker}")
+\tif got := Add(2, 3); got != 5 {
+\t\tt.Errorf("message ${marker} %d", got)
+\t}
+}`) });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('red');
+    expect(receipt.assertions[0].failures).toEqual([expect.stringMatching(/^AssertionError: calc_test\.go:\d+$/)]);
+    expect(JSON.stringify(receipt)).not.toContain(marker);
+    expect(`${receipt.diagnostics?.stdout}${receipt.diagnostics?.stderr}`).toContain(marker);
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
   }, 180000);
 
@@ -116,7 +140,7 @@ describe.skipIf(!hasGo)('go-test runner', () => {
     const red = project({ 'calc/calc.go': calc('return a - b'), [TEST]: testFile(ADDS) });
     const receipt = await run(red, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('red');
-    expect(receipt.assertions[0].failures[0]).toMatch(/^AssertionError: calc_test\.go:\d+: Add\(2, 3\) = -1, want 5/);
+    expect(receipt.assertions[0].failures[0]).toMatch(/^AssertionError: calc_test\.go:\d+$/);
     expect((await execution()).validateExecutionReceipt(red, receipt)).toBe(true);
     const panic = project({ [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
 \tvar m map[string]int
@@ -225,5 +249,32 @@ Adding MUST be correct.
     expect(receipt.execution.runner.framework).toBe('go-test');
     const checked = checkChangeEvidence(root, change, 'calc-change');
     expect(checked, JSON.stringify(checked.reasons)).toEqual({ valid: true, reasons: [] });
+  }, 300000);
+  it('[GO-012] orca verify keeps runner output out of its console and receipt unless --runner-output is given', async () => {
+    const cli = fileURLToPath(new URL('../../dist/cli/index.js', import.meta.url));
+    const marker = 'synthetic-private-value-3e9d';
+    const root = project({ 'calc/calc.go': calc('return a - b'),
+      [TEST]: testFile(`func TestAdd_adds(t *testing.T) {\n\tt.Log("log ${marker}")\n\tif Add(2, 3) != 5 { t.Fatalf("message ${marker}") }\n}`),
+      'openspec/changes/calc-change/spec.md': `# Calc Specification
+## Requirements
+### Requirement: Add
+Adding MUST be correct.
+#### Scenario: Adds
+- **WHEN** two numbers are added
+- **THEN** the sum is returned
+`,
+      'openspec/changes/calc-change/.traceability.yaml': `scenarios:\n  - scenario: add-adds\n    test: ${TEST}\n    assertion: TestAdd_adds\n`,
+    });
+    const change = join(root, 'openspec/changes/calc-change');
+    const quiet = spawnSync(process.execPath, [cli, 'verify', 'calc-change'], { cwd: root, encoding: 'utf8' });
+    expect(quiet.status).toBe(1);
+    expect(quiet.stdout, quiet.stdout).toMatch(/Runner output: not shown/);
+    expect(quiet.stdout + quiet.stderr).not.toContain(marker);
+    const saved = join(change, '.orca-verify.json');
+    if (existsSync(saved)) expect(readFileSync(saved, 'utf8')).not.toContain(marker);
+    const loud = spawnSync(process.execPath, [cli, 'verify', 'calc-change', '--runner-output'], { cwd: root, encoding: 'utf8' });
+    expect(loud.status).toBe(1);
+    expect(loud.stderr).toContain(marker);
+    if (existsSync(saved)) expect(readFileSync(saved, 'utf8')).not.toContain(marker);
   }, 300000);
 });

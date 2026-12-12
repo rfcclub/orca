@@ -17,6 +17,8 @@ export interface VerifyOptions {
   coverageOnly?: boolean;
   base?: string;
   harness?: string[];
+  /** Print the end of the runner's console when a run fails. Off by default: it can quote any value a test touched. */
+  runnerOutput?: boolean;
 }
 
 export function cmdVerify(name?: string, opts: VerifyOptions = {}): void {
@@ -158,7 +160,9 @@ function verifyChange(name: string, opts: VerifyOptions): boolean {
   for (const reason of reasons) console.log(`  Evidence: ${reason}`);
   if (!passed && !redRecorded && execution?.diagnostics) {
     const lines = `${execution.diagnostics.stdout}\n${execution.diagnostics.stderr}`.trim().split('\n').slice(-40);
-    if (lines.join('')) console.error(`  Runner output (shown here, not saved in the receipt):\n${lines.map(l => `    ${l}`).join('\n')}`);
+    if (!lines.join('')) { /* nothing to show */ }
+    else if (opts.runnerOutput) console.error(`  Runner output (shown here, not saved in the receipt):\n${lines.map(l => `    ${l}`).join('\n')}`);
+    else console.log('  Runner output: not shown, since it can quote test values; rerun with --runner-output to print its end');
   }
   console.log(`  Verdict: ${redRecorded ? 'RED_RECORDED' : expected === 'green' && passed ? coverageOnly ? 'COVERAGE_ONLY_PASS (no tests executed)' : 'PASS' : 'FAIL'}`);
   return accepted;

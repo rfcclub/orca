@@ -71,6 +71,7 @@ switch (command) {
       skip: args.includes('--skip-state-check'), coverageOnly: args.includes('--coverage-only'),
       base: argumentValue(args, '--base'),
       harness: argumentValue(args, '--harness')?.split(',').map(s => s.trim()).filter(Boolean),
+      runnerOutput: args.includes('--runner-output'),
     });
     break;
   case 'check-contract':
@@ -227,6 +228,7 @@ Workflow commands:
                           --coverage-only: historical bookkeeping, never execution proof
                           --base <commit> [--harness tests/helper.ts,vitest.config.ts]
                           Replay identical regression tests at base and current source
+                          --runner-output: on failure, print the end of the runner's console (never saved)
   check-contract <name>   Read-only: list the change's obligations and every spec/mapping problem
                           [--json] [--resolve-github]; runs no tests and writes nothing
   record-red <name>       Record genuine assertion-failure RED with input bindings
