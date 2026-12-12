@@ -230,6 +230,10 @@ intent → plan → branch → apply → gate-code → verify → finish → arc
   produces a PASS/BLOCK verdict, a trust score, and (if `plan.json`
   tasks have tests) a mutation-probe pass confirming each test actually
   pins its behavior, not just asserts something true-by-construction.
+  The probe runs each test with the project's own runner (`tdd.framework`):
+  vitest, bun, python-unittest, go-test or junit-maven. A framework the probe
+  cannot run yet (cargo-test, cmake-gtest and others) gets an advisory note
+  that says the task was not probed, never a run under another tool.
 
 ## Step-by-Step Walkthrough (manual)
 

@@ -7,13 +7,13 @@ vi.mock('../../src/verify/change.ts', () => ({
 }))
 vi.mock('../../src/verify/replay.ts', () => ({ replayTests: () => replay.value }))
 
-const { regressionEvidence } = await import('../../src/harness/gate-code.ts')
+const { redGreenEvidence, regressionEvidence } = await import('../../src/harness/gate-code.ts')
 
-function receipt(base: Record<string, unknown>) {
+function receipt(base: Record<string, unknown>, exits: { base: number | null; head: number | null } = { base: 1, head: 0 }) {
   return {
     passed: true,
-    base: { outcome: 'red', tests: { 't.test.js': 'a'.repeat(64) }, assertions: [{ id: 'v', test: 't.test.js', name: '[v] value', status: 'failed', ...base }] },
-    head: { outcome: 'green', tests: { 't.test.js': 'a'.repeat(64) }, assertions: [{ id: 'v', test: 't.test.js', name: '[v] value', status: 'passed', failures: [] }] },
+    base: { outcome: 'red', command: { exit_code: exits.base }, tests: { 't.test.js': 'a'.repeat(64) }, assertions: [{ id: 'v', test: 't.test.js', name: '[v] value', status: 'failed', ...base }] },
+    head: { outcome: 'green', command: { exit_code: exits.head }, tests: { 't.test.js': 'a'.repeat(64) }, assertions: [{ id: 'v', test: 't.test.js', name: '[v] value', status: 'passed', failures: [] }] },
   }
 }
 
@@ -29,5 +29,23 @@ describe('regressionEvidence failures guard', () => {
       red: [{ test: 't.test.js', name: '[v] value', status: 'failed', test_sha256: 'a'.repeat(64) }],
       green: [{ test: 't.test.js', name: '[v] value', status: 'passed', test_sha256: 'a'.repeat(64) }],
     })
+  })
+
+  it('maps the replay to Seal red_green with each run\'s exit code and the assertion line', () => {
+    replay.value = receipt({ failures: ['AssertionError: expected 1 to be 2\n    at /tmp/orca-replay-x/base/t.test.js:3:9'] })
+    expect(redGreenEvidence('/unused', '/unused/change')).toEqual({
+      red: { test: 't.test.js > [v] value', exit_code: 1, output: 'AssertionError: expected 1 to be 2' },
+      green: { test: 't.test.js > [v] value', exit_code: 0, output: '' },
+    })
+  })
+
+  it.each([
+    ['a RED run that exited 0', { base: 0, head: 0 }],
+    ['a RED run with no exit code', { base: null, head: 0 }],
+    ['a GREEN run that exited nonzero', { base: 1, head: 1 }],
+  ])('refuses %s', (_label, exits) => {
+    replay.value = receipt({ failures: ['AssertionError: expected 1 to be 2'] }, exits)
+    expect(regressionEvidence('/unused', '/unused/change')).toBeUndefined()
+    expect(redGreenEvidence('/unused', '/unused/change')).toBeUndefined()
   })
 })

@@ -4,7 +4,7 @@ import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, re
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { regressionEvidence, runGateCode } from '../../src/harness/gate-code.ts'
+import { redGreenEvidence, regressionEvidence, runGateCode, sealRedGreenSupport } from '../../src/harness/gate-code.ts'
 import { createPhaseJson, LIFECYCLE, readPhaseJson, recordGateVerdict, recordPhaseComplete, sha256String } from '../../src/harness/phase-json.ts'
 import { TransitionGuard } from '../../src/harness/transition-guard.ts'
 import { readLatestVerdicts, recheckPendingPath } from '../../src/harness/gate-plan.ts'
@@ -104,7 +104,7 @@ function createRepoFixture(opts: FixtureOptions = {}) {
   git(root, 'commit', '-qm', 'base')
   symlinkSync(modules, join(root, 'node_modules'), 'dir')
 
-  writeFileSync(join(root, 'source.js'), opts.headSource ?? '// fix off-by-one bug in discount calculation\nexport const discount = (price) => price - 1;\n')
+  writeFileSync(join(root, 'source.js'), opts.headSource ?? '// fix the off-by-one bug in discount calculation\nexport const discount = (price) => price - 1;\n')
   return { root, change }
 }
 
@@ -169,17 +169,79 @@ afterEach(() => {
 })
 
 describe('gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate', () => {
-  it('valid-replay-leaves-seal-revise-unchanged', async () => {
+  it('valid-replay-clears-seal-tw203-through-red-green', async () => {
     const { root, change } = createRepoFixture()
     const testHash = hashBytes(readFileSync(join(root, 'tests/discount.test.js')))
     expect(regressionEvidence(root, change)).toEqual({
       red: [{ test: 'tests/discount.test.js', name: assertionName, status: 'failed', test_sha256: testHash }],
       green: [{ test: 'tests/discount.test.js', name: assertionName, status: 'passed', test_sha256: testHash }],
     })
+    const record = redGreenEvidence(root, change)!
+    expect(record.red).toMatchObject({ test: `tests/discount.test.js > ${assertionName}`, exit_code: 1 })
+    expect(record.red.output).toBe('AssertionError: expected 8 to be 9 // Object.is equality')
+    expect(record.green).toEqual({ test: record.red.test, exit_code: 0, output: '' })
+    expect(await sealRedGreenSupport(record)).toEqual({ ok: true })
+
+    // The same diff and log without the record: the bundled Seal treats the change as a bug fix and keeps TW203.
+    const sealInputs: Array<{ evidence: Record<string, unknown> }> = []
+    const { Seal } = await import('seal-gate')
+    const withoutRecord = await runGateCode({
+      changeDir: change, projectRoot: root, skipStateCheck: true,
+      sealReviewFn: input => {
+        const { red_green: _dropped, ...evidence } = (input as { evidence: Record<string, unknown> }).evidence
+        sealInputs.push(input as { evidence: Record<string, unknown> })
+        return Seal.review({ ...(input as object), evidence } as never)
+      },
+    })
+    expect(sealInputs[0].evidence.red_green).toEqual(record)
+    expect(withoutRecord.blocking_issues.some(i => i.rule_id === 'TW203')).toBe(true)
+    expect(withoutRecord.verdict).toBe('REVISE')
+    expect(withoutRecord.original_seal_verdict).toBeUndefined()
+
     const result = await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true })
-    expect(result.blocking_issues.some(i => i.rule_id === 'TW203')).toBe(true)
-    expect(result.verdict).toBe('REVISE')
+    expect(result.blocking_issues).toEqual([])
+    expect(result.verdict).toBe('PASS')
     expect(result.original_seal_verdict).toBeUndefined()
+    const verdicts = join(change, '.harness/gate-verdicts')
+    const latest = JSON.parse(readFileSync(join(verdicts, readdirSync(verdicts).sort().at(-1)!), 'utf8'))
+    expect(latest).toMatchObject({ regression_evidence: true, red_green_evidence: true, verdict: 'PASS' })
+  }, 90000)
+
+  it('seal-red-green-support-fails-closed-without-the-contract', async () => {
+    const record = {
+      red: { test: 'tests/a.test.js > [a] works', exit_code: 1, output: 'AssertionError: expected 8 to be 9' },
+      green: { test: 'tests/a.test.js > [a] works', exit_code: 0, output: '' },
+    }
+    expect(await sealRedGreenSupport(record)).toEqual({ ok: true })
+    const missing = await sealRedGreenSupport(record, () => Promise.reject(new Error('Cannot find module')))
+    expect(missing).toMatchObject({ ok: false, reason: expect.stringContaining('no evidence.red_green contract') })
+    const noExport = await sealRedGreenSupport(record, async () => ({}))
+    expect(noExport).toMatchObject({ ok: false, reason: expect.stringContaining('assessRegressionEvidence is not exported') })
+    const mismatched = await sealRedGreenSupport({ ...record, green: { ...record.green, test: 'tests/a.test.js > [b] other' } })
+    expect(mismatched).toMatchObject({ ok: false, reason: expect.stringContaining('not for the same test') })
+    const crash = await sealRedGreenSupport({ ...record, red: { ...record.red, output: 'SyntaxError: Unexpected token' } })
+    expect(crash).toMatchObject({ ok: false, reason: expect.stringContaining('no assertion failure') })
+    const exitZero = await sealRedGreenSupport({ ...record, red: { ...record.red, exit_code: 0 } })
+    expect(exitZero).toMatchObject({ ok: false, reason: expect.stringContaining('exited 0') })
+  })
+
+  it('valid-replay-refused-by-seal-keeps-tw203-and-says-why', async () => {
+    const { root, change } = createRepoFixture()
+    const sealInputs: Array<{ evidence: Record<string, unknown> }> = []
+    const { Seal } = await import('seal-gate')
+    // A Seal that does not read evidence.red_green: the gate still sends the record (the bundled Seal
+    // accepts it), but the reviewer ignores it, so TW203 stays.
+    const result = await runGateCode({
+      changeDir: change, projectRoot: root, skipStateCheck: true,
+      sealReviewFn: input => {
+        sealInputs.push(input as { evidence: Record<string, unknown> })
+        const { red_green: _ignored, ...evidence } = (input as { evidence: Record<string, unknown> }).evidence
+        return Seal.review({ ...(input as object), evidence } as never)
+      },
+    })
+    expect(sealInputs[0].evidence.red_green).toBeDefined()
+    expect(result.verdict).not.toBe('PASS')
+    expect(result.blocking_issues.some(i => i.rule_id === 'TW203')).toBe(true)
   }, 90000)
 
   it('valid-replay-with-independent-blocker-preserves-seal-verdict', async () => {
@@ -250,6 +312,7 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
   it.each(negativeMatrix)('%s blocks TW203 (%s)', async (_name, _logLabel, testLog, build) => {
     const { root, change } = build(testLog)
     expect(regressionEvidence(root, change)).toBeUndefined()
+    expect(redGreenEvidence(root, change)).toBeUndefined()
     createPhaseJson(change, 'discount-fix')
     const result = await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true })
     assertBlockedEverywhere(change, result)

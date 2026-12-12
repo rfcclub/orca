@@ -263,6 +263,33 @@ lockfile hashes are recorded as setup evidence; this is not a historical
 dependency reconstruction. Production modules cannot be declared as harness
 overlays. A base import/setup failure is inconclusive and never RED.
 
+### What gate-code hands to Seal (TW203)
+
+`orca gate-code` runs the same replay against Git HEAD for the change's mapped
+tests. When HEAD fails by assertion and the current tree passes, Seal receives
+`evidence.red_green`, the record its TW203 rule reads:
+
+```json
+{
+  "red":   { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 1, "output": "AssertionError: expected 8 to be 9 // Object.is equality" },
+  "green": { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 0, "output": "" }
+}
+```
+
+`test` is the test file and the executed assertion's name. `exit_code` is the
+runner's exit at HEAD and on the current tree. `output` is the first line of each
+assertion failure of that test at HEAD; stack lines name temporary paths and are
+left out. A valid record lets Seal clear TW203. Without a valid replay no record
+is sent, and Orca's own B-prime rule keeps TW203 blocking whatever the test log
+says.
+
+Before sending the record, gate-code asks the installed Seal's
+`assessRegressionEvidence` whether it accepts it. A Seal without that function,
+or one that refuses the record, gets no record, and the verdict carries an
+advisory note that names the reason. The verdict file records
+`regression_evidence` (a valid replay) and `red_green_evidence` (the record was
+sent).
+
 ## Receipt consumption and compatibility
 
 Archive and implementation outcome checks derive the contract from current
