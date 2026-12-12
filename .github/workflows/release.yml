@@ -77,6 +77,16 @@ jobs:
             if [[ "$VERSION" == *-* ]]; then echo "prerelease=true"; else echo "prerelease=false"; fi
           } >> "$GITHUB_OUTPUT"
 
+      # Orca releases last in its train: every tarball it bundles from vendor/ must be
+      # the one attached to a GitHub Release of the repo it comes from, with the same
+      # sha256. A tarball built from a commit, or one whose repo has not released yet,
+      # stops the release. See docs/releasing.md.
+      - name: Check vendored packages are released
+        if: steps.vars.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/check-vendor-releases.sh
+
       - uses: pnpm/action-setup@v4
         if: steps.vars.outputs.release == 'true'
         with:
