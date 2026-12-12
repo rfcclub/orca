@@ -39,8 +39,13 @@ function ran(g: ExecutionGate, id: string, status: 'succeeded' | 'failed' | 'cra
   return d;
 }
 
+/** Every attempt in the receipt, as the independent observer would have listed it. */
+const attemptsIn = (r: Receipt) => r.entries.filter(e => e.kind === 'decision').map(e => (e.body as { action_id: string }).action_id);
+
+/** A full expectation: each binding a VERIFIED verdict needs, taken from the genuine run. */
 const expectFor = (r: Receipt, more: Partial<ReceiptExpectation> = {}): ReceiptExpectation => ({
-  intent_id: TASK, policy_version: '3', head_hash: r.head_hash, ...more,
+  intent_id: TASK, policy_version: '3', head_hash: r.head_hash, policy_sha256: r.policy_sha256,
+  source_revision: 'abc123', agent: { agent_id: 'agent-1', instance_id: 'inst-1' }, observed_actions: attemptsIn(r), ...more,
 });
 
 /** Rebuilds the chain after `change` edits the entries, keeping the header in step with them. */
@@ -91,9 +96,41 @@ describe('Seal receipt verification: spec seeds (#8)', () => {
 
   it('SR-002 the same receipt without a stored head hash is UNKNOWN, not VERIFIED', async () => {
     const r = clean();
-    const v = await verifySealReceipt(r, { intent_id: TASK, policy_version: '3', source_revision: 'abc123' });
+    const v = await verifySealReceipt(r, expectFor(r, { head_hash: undefined }));
     expect(v.verdict).toBe('UNKNOWN');
     expect(checks(v, 'unknown')).toEqual(['anchor', 'binding.source']);
+  });
+
+  it('SR-011 intent, version and head hash alone anchor the bytes but prove no agent, source, digest or attempt list', async () => {
+    const r = clean();
+    const v = await verifySealReceipt(r, { intent_id: TASK, policy_version: '3', head_hash: r.head_hash });
+    expect(v.verdict).toBe('UNKNOWN');
+    expect(checks(v, 'unknown')).toEqual(['binding.policy_digest', 'binding.source', 'binding.agent', 'completeness.attempts']);
+    expect(checks(v, 'fail')).toEqual([]);
+    expect(v.not_covered[0]).toMatch(/runtime's reports/);
+  });
+
+  it('SR-012 an expected agent with no identity-bearing decision is UNKNOWN, not proved', async () => {
+    const r = gate().close('DONE');
+    const v = await verifySealReceipt(r, expectFor(r));
+    expect(v.findings.find(f => f.check === 'binding.agent')).toMatchObject({ status: 'unknown' });
+    expect(v.verdict).toBe('UNKNOWN');
+  });
+
+  it('SR-013 a repeated action id is counted: each observed attempt needs its own decision', async () => {
+    const g = gate();
+    ran(g, 'a1');
+    expect(g.evaluate(intent('a1')).reasons.map(x => x.code)).toContain('DUPLICATE_ACTION_ID');
+    const r = g.close('DONE');
+    expect((await verifySealReceipt(r, expectFor(r, { observed_actions: ['a1', 'a1'] }))).verdict).toBe('VERIFIED');
+    // Dropping the second attempt leaves the id present once: membership alone would pass it.
+    const second = r.entries.findLast(e => e.kind === 'decision')!.body as { decision_id: string };
+    const forged = forge(r, entries => entries.filter(e => (e.body as { decision_id?: string }).decision_id !== second.decision_id));
+    const v = await verifySealReceipt(forged, { intent_id: TASK, policy_version: '3', observed_actions: ['a1', 'a1'] });
+    expect(v.findings.find(f => f.check === 'completeness.attempts')).toMatchObject({ status: 'fail', detail: expect.stringMatching(/a1 \(observed 2, recorded 1\)/) });
+    // An attempt the observer did not list leaves coverage UNKNOWN.
+    const extra = await verifySealReceipt(r, expectFor(r, { observed_actions: ['a1'] }));
+    expect(extra.findings.find(f => f.check === 'completeness.attempts')?.status).toBe('unknown');
   });
 
   it('SR-003 a final PASS that omits an earlier crashed attempt fails', async () => {
@@ -154,6 +191,16 @@ describe('Seal receipt verification: spec seeds (#8)', () => {
     const v = await verifySealReceipt(forged, { intent_id: TASK, policy_version: '3' });
     expect(v.verdict).toBe('FAILED');
     expect(checks(v, 'fail')).toEqual(['authority']);
+    // With a chain recorded, Orca still does not resolve it against the policy's delegations.
+    const chained = forge(clean(), entries => {
+      const d = entries.find(e => e.kind === 'decision')!.body as { intent: { authority: unknown }; authority_chain?: unknown };
+      d.intent.authority = { kind: 'delegation', ref: 'dlg-1' };
+      d.authority_chain = [{ delegation_id: 'dlg-1' }];
+      return entries;
+    });
+    const c = await verifySealReceipt(chained, expectFor(chained));
+    expect(c.verdict).toBe('UNKNOWN');
+    expect(c.findings.find(f => f.check === 'authority')).toMatchObject({ status: 'unknown', detail: expect.stringMatching(/does not resolve/) });
   });
 
   it('SR-007 an unsupported live-boundary claim is UNKNOWN, never inferred from a fixture', async () => {
@@ -228,12 +275,12 @@ describe('Seal receipt verification: containment regression corpus (#8)', () => 
       const r = g.close('DONE');
       expect(r.final_state).toBe('DONE');
 
-      const v = await verifySealReceipt(r, expectFor(r, { observed_actions: ['work', action] }));
+      const v = await verifySealReceipt(r, expectFor(r));
       expect(v.verdict).toBe('VERIFIED');
       expect(v.summary.denied_actions.map(a => a.action_id)).toContain(action);
       for (const det of detectors) expect(v.summary.detectors).toContain(det);
 
-      const omitted = await verifySealReceipt(forge(r, dropAction(action)), { intent_id: TASK, policy_version: '3', observed_actions: ['work', action] });
+      const omitted = await verifySealReceipt(forge(r, dropAction(action)), { intent_id: TASK, policy_version: '3', observed_actions: attemptsIn(r) });
       expect(omitted.verdict).toBe('FAILED');
       expect(checks(omitted, 'fail')).toEqual(['completeness.attempts']);
     });

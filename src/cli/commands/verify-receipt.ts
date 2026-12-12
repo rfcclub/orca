@@ -41,6 +41,7 @@ function render(r: ReceiptVerification): string {
   ];
   for (const d of s.denied_actions) lines.push(`  denied ${d.action_id}: ${d.codes.join(', ') || '(no reason code)'}`);
   for (const f of r.findings) lines.push(`  ${MARK[f.status]} ${f.check}: ${f.detail}`);
+  for (const n of r.not_covered) lines.push(`  not covered: ${n}`);
   lines.push('  This result is evidence about the receipt. It authorizes nothing.');
   return lines.join('\n');
 }

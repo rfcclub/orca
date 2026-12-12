@@ -257,9 +257,10 @@ rules. Fields and diagnostic codes: [Contract inventory](docs/contract-inventory
 ### orca verify-receipt <receipt.json>
 
 Checks a Seal agent-execution receipt against a trusted expectation file: the
-approved intent, policy version and stored head hash, and optionally the agent
-and the attempts an independent observer saw. It writes nothing and authorizes
-nothing:
+approved intent and policy version, plus the stored head hash, policy digest,
+source revision, agent and the attempts an independent observer saw. Each of
+those left out is UNKNOWN, so VERIFIED needs all of them. It writes nothing and
+authorizes nothing:
 
 ```bash
 orca verify-receipt receipt.json --expect expectation.json

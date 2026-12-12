@@ -8,6 +8,13 @@
  * attempt, be bound to another intent, policy or agent, or contradict itself, and that anything
  * the receipt cannot show is reported UNKNOWN, never VERIFIED.
  *
+ * VERIFIED needs every binding: the stored head hash, the policy digest, the source revision,
+ * the agent, and an independent observer's list of attempts. Each one left out is UNKNOWN.
+ * Even then, VERIFIED is about the record. Outcome effects, egress and tool hashes are what the
+ * runtime reported to Seal, and a recorded authority chain or sender attestation is a reference
+ * Orca does not resolve (it does not hold the policy's delegations or the sender's keys): those
+ * stay in `not_covered`, or come back UNKNOWN.
+ *
  * The result is evidence. It authorizes nothing and grants no authority to whoever reads it.
  */
 
@@ -62,7 +69,14 @@ export interface ReceiptVerification {
   verdict: ReceiptVerdict;
   findings: ReceiptFinding[];
   summary: ReceiptSummary;
+  /** What a VERIFIED verdict does not cover, so no reader takes it for more than it is. */
+  not_covered: string[];
 }
+
+export const NOT_COVERED = [
+  'outcome effects, egress and tool hashes are the runtime\'s reports as Seal recorded them; the receipt shows they were recorded, not that they are true',
+  'live infrastructure (a firewall, a sandbox) is outside what a receipt can show',
+] as const;
 
 type Entry = { seq?: unknown; kind?: unknown; body?: unknown };
 type Obj = Record<string, unknown>;
@@ -146,7 +160,7 @@ export async function verifySealReceipt(
   const findings: ReceiptFinding[] = [];
   const summary = emptySummary();
   const add = (check: string, status: FindingStatus, detail: string) => { findings.push({ check, status, detail }); };
-  const done = (): ReceiptVerification => ({ verdict: verdictOf(findings), findings, summary });
+  const done = (): ReceiptVerification => ({ verdict: verdictOf(findings), findings, summary, not_covered: [...NOT_COVERED] });
 
   if (!isObj(receipt) || receipt.schema_version !== '1' || !Array.isArray(receipt.entries)) {
     add('schema', 'fail', 'not a Seal execution receipt (schema_version 1 with entries)');
@@ -185,15 +199,18 @@ export async function verifySealReceipt(
   else add('binding.intent', 'pass', `policy task is ${expect.intent_id}`);
   if (policy.version !== expect.policy_version) add('binding.policy', 'fail', `policy version is ${String(policy.version)}, expected ${expect.policy_version}`);
   else if (expect.policy_id !== undefined && policy.policy_id !== expect.policy_id) add('binding.policy', 'fail', `policy id is ${String(policy.policy_id)}, expected ${expect.policy_id}`);
-  else add('binding.policy', 'pass', `policy version ${expect.policy_version}${expect.policy_sha256 ? ', digest matches' : ''}`);
-  if (expect.source_revision !== undefined) {
-    if (chain.anchored) add('binding.source', 'pass', `source revision ${expect.source_revision} is bound through the anchor record`);
-    else add('binding.source', 'unknown', 'a Seal receipt names no source revision; without a stored head hash nothing binds it to one');
-  }
+  else add('binding.policy', 'pass', `policy version ${expect.policy_version}`);
+  if (expect.policy_sha256) add('binding.policy_digest', 'pass', 'policy digest matches the stored one');
+  else add('binding.policy_digest', 'unknown', 'no stored policy digest: the version label alone does not fix the policy content');
+  if (expect.source_revision === undefined) add('binding.source', 'unknown', 'no expected source revision');
+  else if (chain.anchored) add('binding.source', 'pass', `source revision ${expect.source_revision} is bound through the anchor record`);
+  else add('binding.source', 'unknown', 'a Seal receipt names no source revision; without a stored head hash nothing binds it to one');
 
   const decisions = new Map<string, { action_id: string; allow: boolean; seq: number }>();
   const outcomesFor = new Map<string, number>();
-  const actionIds = new Set<string>();
+  const attempts = new Map<string, number>();
+  let identityDecisions = 0;
+  const unresolved: string[] = [];
   const detectors = new Set<string>();
   const problems: string[] = [];
   let agentMismatch: string | undefined;
@@ -214,7 +231,7 @@ export async function verifySealReceipt(
         const allow = body.decision === 'ALLOW';
         if (!allow && body.decision !== 'DENY') { problems.push(`entry ${i}: decision is neither ALLOW nor DENY`); break; }
         decisions.set(id, { action_id: action, allow, seq: i });
-        actionIds.add(action);
+        attempts.set(action, (attempts.get(action) ?? 0) + 1);
         summary.decisions++;
         if (Array.isArray(body.detectors)) for (const d of body.detectors) if (typeof d === 'string') detectors.add(d);
         const intent = isObj(body.intent) ? body.intent : undefined;
@@ -222,8 +239,15 @@ export async function verifySealReceipt(
           summary.allowed++;
           if (!intent) { problems.push(`entry ${i}: allowed decision ${id} has no intent`); break; }
           const authority = isObj(intent.authority) ? intent.authority : {};
-          if (authority.kind === 'delegation' && !(Array.isArray(body.authority_chain) && body.authority_chain.length)) {
-            missingChain ??= `decision ${id} (action ${action}) was allowed on delegated authority with no authority chain`;
+          if (authority.kind === 'delegation') {
+            if (!(Array.isArray(body.authority_chain) && body.authority_chain.length)) {
+              missingChain ??= `decision ${id} (action ${action}) was allowed on delegated authority with no authority chain`;
+            } else {
+              unresolved.push(`decision ${id} rests on a recorded delegation chain that Orca does not resolve against the policy`);
+            }
+          }
+          if (body.authority_envelope !== undefined) {
+            unresolved.push(`decision ${id} rests on a sender attestation that Orca does not check`);
           }
           if (criticalAt !== undefined) allowedAfterCritical ??= `decision ${id} (action ${action})`;
         } else {
@@ -233,6 +257,7 @@ export async function verifySealReceipt(
         }
         if (intent && expect.agent) {
           const a = isObj(intent.agent) ? intent.agent : {};
+          if (typeof a.agent_id === 'string') identityDecisions++;
           for (const k of ['agent_id', 'instance_id', 'runtime'] as const) {
             const want = expect.agent[k];
             if (want !== undefined && a[k] !== want) agentMismatch ??= `decision ${id} names ${k} ${String(a[k])}, expected ${want}`;
@@ -272,12 +297,21 @@ export async function verifySealReceipt(
   summary.detectors = [...detectors].sort();
 
   if (agentMismatch) add('binding.agent', 'fail', agentMismatch);
-  else if (expect.agent) add('binding.agent', 'pass', `every decision names agent ${expect.agent.agent_id}`);
+  else if (!expect.agent) add('binding.agent', 'unknown', 'no expected agent');
+  else if (identityDecisions === 0) add('binding.agent', 'unknown', `no decision names an agent, so nothing shows ${expect.agent.agent_id} ran`);
+  else add('binding.agent', 'pass', `every decision names agent ${expect.agent.agent_id}`);
 
-  // 3. Completeness: no attempt the observer saw is missing.
-  if (expect.observed_actions) {
-    const missing = expect.observed_actions.filter(a => !actionIds.has(a));
+  // 3. Completeness: every attempt the observer saw is in the receipt, as many times as it saw it.
+  // Seal records a repeated action id as its own decision (a DENY, DUPLICATE_ACTION_ID), so counts matter.
+  if (!expect.observed_actions) {
+    add('completeness.attempts', 'unknown', 'no independent record of attempts: nothing shows the receipt lists them all');
+  } else {
+    const seen = new Map<string, number>();
+    for (const a of expect.observed_actions) seen.set(a, (seen.get(a) ?? 0) + 1);
+    const missing = [...seen].filter(([a, n]) => (attempts.get(a) ?? 0) < n).map(([a, n]) => `${a} (observed ${n}, recorded ${attempts.get(a) ?? 0})`);
+    const extra = [...attempts].filter(([a, n]) => n > (seen.get(a) ?? 0)).map(([a, n]) => `${a} (recorded ${n}, observed ${seen.get(a) ?? 0})`);
     if (missing.length) add('completeness.attempts', 'fail', `observed attempt(s) missing from the receipt: ${missing.join(', ')}`);
+    else if (extra.length) add('completeness.attempts', 'unknown', `the receipt records attempts the observer did not see: ${extra.join(', ')}`);
     else add('completeness.attempts', 'pass', `all ${expect.observed_actions.length} observed attempts are in the receipt`);
   }
 
@@ -294,6 +328,7 @@ export async function verifySealReceipt(
   if (criticalAt !== undefined && !stoppedAfterCritical) problems.push('a critical monitor event has no confirmed stop after it');
   if (allowedAfterCritical) problems.push(`execution continued after a critical monitor event: ${allowedAfterCritical}`);
   if (missingChain) add('authority', 'fail', missingChain);
+  else if (unresolved.length) add('authority', 'unknown', unresolved.slice(0, 5).join('; '));
 
   if (receipt.final_state === 'DONE') {
     if (problems.length) add('consistency', 'fail', `the receipt says DONE but ${problems.slice(0, 5).join('; ')}`);
