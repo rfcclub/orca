@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
@@ -52,6 +52,28 @@ export function godotProjectOfSelection(root: string, selection: Pick<TestSelect
   return projects[0];
 }
 
+/** Names at the project root that the run's copy leaves out: Godot's cache, Git's data and GUT's config file. */
+const NOT_COPIED = new Set(['.godot', '.git', '.gutconfig.json']);
+
+/**
+ * Symbolic links inside the project, outside what the copy leaves out. A link would let the copy read files from
+ * outside the project, whose bytes no receipt binds, so a project that holds one is refused before Godot starts.
+ */
+export function linkedProjectEntries(projectDir: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      const rel = relative(projectDir, path).split('\\').join('/');
+      if (dir === projectDir && NOT_COPIED.has(entry.name)) continue;
+      if (entry.isSymbolicLink()) found.push(rel);
+      else if (entry.isDirectory()) walk(path);
+    }
+  };
+  walk(projectDir);
+  return found.sort();
+}
+
 /** Every file of the project's GUT addon, hashed by path and bytes, so a receipt binds the GUT that ran. */
 function addonDigest(addon: string): string {
   const files: string[] = [];
@@ -82,9 +104,14 @@ export function gutVersion(pluginCfg: string): string {
  * required), and the GUT version with a digest of every file in the project's addons/gut.
  */
 export function godotRunnerIdentity(root: string, selection: Pick<TestSelection, 'test'>[]): { entry: string; sha256: string; version: string } {
-  const entry = godotBinary();
   const project = join(realpathSync(root), godotProjectOfSelection(root, selection));
   const addon = join(project, GUT_DIR);
+  const linked = linkedProjectEntries(project);
+  if (linked.length) {
+    throw new Error(`godot-gut cannot run a project that holds symbolic links, since they reach files no receipt binds: ${
+      linked.slice(0, 5).join(', ')}${linked.length > 5 ? ', …' : ''}`);
+  }
+  const entry = godotBinary();
   if (!existsSync(join(addon, 'gut_cmdln.gd')) || !existsSync(join(addon, 'plugin.cfg'))) {
     throw new Error(`godot-gut needs GUT installed in the project at ${GUT_DIR} (gut_cmdln.gd and plugin.cfg)`);
   }
@@ -125,6 +152,7 @@ interface GodotCase { suite: string; name: string; status: 'passed' | 'failed' |
 
 const MESSAGE_LIMIT = 400;
 const bounded = (text: string) => text.length > MESSAGE_LIMIT ? `${text.slice(0, MESSAGE_LIMIT)}… [truncated]` : text;
+const ASSERT_FAILURE = 'AssertionError: GUT assert';
 /** GUT's error tracker fails a test with this text when an engine error or push_error happened in it. */
 const UNEXPECTED = /^Unexpected Errors:/;
 
@@ -152,23 +180,34 @@ const gutResults = z.object({
  * `<push_error>`). Assert messages and error texts can carry the values a test handled, so they stay out.
  */
 function failureKind(text: string): string {
-  if (!UNEXPECTED.test(text)) return 'AssertionError: GUT assert';
+  if (!UNEXPECTED.test(text)) return ASSERT_FAILURE;
   const types = [...new Set([...text.matchAll(/^\[\d+\] <([\w-]+)>/gm)].map(m => m[1]))];
   return `Error: unexpected ${types.length ? types.join(', ') : 'error'}`;
 }
+
+/**
+ * A failure to read a report, with a fixed message: a parser's own message can quote the text it read, and the
+ * report and the receipt's reasons are saved.
+ */
+class ReportError extends Error {}
+const fixedMessage = (error: unknown, fallback: string) => error instanceof ReportError ? error.message : fallback;
 
 /** A warning reaches GUT's error tracker too, but GUT never fails a test for one. */
 const isWarning = (type: string) => /warn/i.test(type);
 
 /** Cases of one GUT results dictionary, classed the way the evidence rules read them. */
 function casesOf(json: string): { cases: GodotCase[]; totals: Record<string, number>; outside: string[] } {
-  const parsed = gutResults.parse(JSON.parse(json));
+  let data: unknown;
+  try { data = JSON.parse(json); } catch { throw new ReportError('GUT results are not valid JSON'); }
+  const checked = gutResults.safeParse(data);
+  if (!checked.success) throw new ReportError('GUT results do not have the shape Orca reads');
+  const parsed = checked.data;
   const results = parsed.test_scripts;
   const cases: GodotCase[] = [];
   const outside: string[] = [];
   const scripts = Array.isArray(results.scripts) ? {} : results.scripts;
   for (const [script, data] of Object.entries(scripts)) {
-    if (!script.startsWith('res://')) throw new Error(`GUT reported a script outside res://: ${script}`);
+    if (!script.startsWith('res://')) throw new ReportError('GUT reported a script outside res://');
     let failing = 0;
     for (const [name, test] of Object.entries(data.tests)) {
       let status: GodotCase['status'];
@@ -212,12 +251,11 @@ const reportSchema = z.object({
  */
 export function summarizeGut(json: string | null): string {
   try {
-    if (json === null) throw new Error('GUT wrote no results for this run');
+    if (json === null) throw new ReportError('GUT wrote no results for this run');
     const { cases, totals, outside } = casesOf(json);
     return JSON.stringify({ reports: 1, totals, outside, cases });
   } catch (error) {
-    const message = (error as Error).message;
-    return JSON.stringify({ reports: json === null ? 0 : 1, error: message.length > 2000 ? `${message.slice(0, 2000)}… [truncated]` : message,
+    return JSON.stringify({ reports: json === null ? 0 : 1, error: fixedMessage(error, 'GUT results could not be read'),
       totals: {}, outside: [], cases: [] });
   }
 }
@@ -232,8 +270,20 @@ export function godotEvidence(root: string, selection: TestSelection[], report: 
   let green = false;
   let red = false;
   try {
-    const { error, cases, totals, outside } = reportSchema.parse(JSON.parse(report));
-    if (error) throw new Error(error);
+    let data: unknown;
+    try { data = JSON.parse(report); } catch { throw new ReportError('the report is not valid JSON'); }
+    const checked = reportSchema.safeParse(data);
+    if (!checked.success) throw new ReportError('the report does not have the shape Orca writes');
+    const { error, cases, totals, outside } = checked.data;
+    if (error) throw new ReportError(error);
+    // The live summary only writes consistent cases; a saved report is checked again, since evidence is rebuilt from it.
+    const consistent = (c: GodotCase) =>
+      c.status === 'passed' ? c.assertions > 0 && c.failures.length === 0
+      : c.status === 'failed' ? c.failures.length > 0 && c.assertions >= c.failures.length && c.failures.every(f => f === ASSERT_FAILURE)
+      : c.status === 'error' ? c.failures.length > 0 && c.assertions >= c.failures.length
+      : c.status === 'risky' ? c.assertions === 0 && c.failures.length === 0
+      : c.failures.length === 0;
+    if (!cases.every(consistent)) reasons.push('A reported case is inconsistent with its status');
     const project = godotProjectOfSelection(root, selection);
     const failedTotal = cases.filter(c => c.status === 'failed').length;
     const erroredTotal = cases.filter(c => c.status === 'error').length;
@@ -267,10 +317,10 @@ export function godotEvidence(root: string, selection: TestSelection[], report: 
     red = exitCode === 1 && erroredTotal === 0 && assertions.length === selection.length &&
       assertions.every(a => a.status === 'passed' || a.status === 'failed') &&
       failed.length > 0 && failed.length === failedTotal &&
-      failed.every(a => a.failures.length > 0 && a.failures.every(f => f === 'AssertionError: GUT assert'));
+      failed.every(a => a.failures.length > 0 && a.failures.every(f => f === ASSERT_FAILURE));
     if (!green && !red) reasons.push('Required assertions did not establish GREEN or assertion-failure RED');
   } catch (error) {
-    reasons.push(`Missing or invalid GUT report: ${(error as Error).message}`);
+    reasons.push(`Missing or invalid GUT report: ${error instanceof ReportError ? error.message : (error as Error).message}`);
   }
   return { assertions, reasons, outcome: reasons.length === 0 ? green ? 'green' : red ? 'red' : 'inconclusive' : 'inconclusive' };
 }
@@ -296,8 +346,14 @@ export function executeGodotTests(root: string, selection: TestSelection[]): Exe
   const started_at = new Date().toISOString();
   try {
     mkdirSync(home, { recursive: true });
+    // godotRunnerIdentity has refused a project with links, so the copy holds only the project's own files; a link
+    // made since then is refused again here rather than copied.
     cpSync(projectDir, copy, { recursive: true, verbatimSymlinks: true,
-      filter: from => { const rel = relative(projectDir, from).split('\\').join('/'); return rel !== '.godot' && rel !== '.git' && rel !== '.gutconfig.json'; } });
+      filter: from => {
+        if (from !== projectDir && dirname(from) === projectDir && NOT_COPIED.has(basename(from))) return false;
+        if (lstatSync(from).isSymbolicLink()) throw new Error(`godot-gut cannot copy the symbolic link ${relative(projectDir, from)}`);
+        return true;
+      } });
     const hookDir = `orca_${randomUUID().replace(/-/g, '')}`;
     mkdirSync(join(copy, hookDir));
     writeFileSync(join(copy, hookDir, 'post_run.gd'), HOOK);
