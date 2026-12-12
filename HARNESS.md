@@ -387,6 +387,19 @@ verdict files, as `REQUEST_REVIEWERS`:
 | `REQUEST_REVIEWERS` | 30–49 | not a stop and not a wait for a human: commit, push and open or update the PR; the push requests review. Never PASS, SHIP or a merge |
 | `BLOCK` | < 30, or a hard rule (see below) | exits non-zero — do not proceed |
 
+Every `gate-code` verdict file records `applies_to`: the `base` commit the
+reviewed working-tree change was based on and its `diff_sha256`, so a review
+can be tied to that exact change. A `REQUEST_REVIEWERS` verdict file also holds
+`review_request`, built only from what gate-code already has (no network call,
+no message to anyone): for each reason the finding, rule, severity, a bounded
+evidence excerpt and the question the reviewer has to answer; what was not
+verified (SEAL assumptions and advisory notes, self-check limitations and
+unresolved assumptions); the test commands with their exit codes and output
+hashes; the build result; and the next action. It never copies the code or the
+diff (the pull request against the base is the diff). A cut excerpt says where
+the full text is, at most 20 items of a kind are kept, and a missing item is
+written as `unknown`.
+
 A handful of hard rules `BLOCK`/`ESCALATE` regardless of trust score —
 the ones most likely to fire inside a Orca-driven change:
 
