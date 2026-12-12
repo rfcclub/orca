@@ -275,7 +275,9 @@ inconclusive. So are any other panic, including `unwrap`, `panic!` and an
 `assert!` with a custom message (whose text cannot be told apart from `panic!`;
 an `assert_eq!` or `assert_ne!` with a custom message still starts with the
 macro's own words and counts),
-a failing `Result` return, a compile failure, an ignored test and a
+a failing `Result` return (std prints `Error: …` in the test's captured output,
+and a test that did so is never RED, even if it also printed something shaped
+like an assert panic; a panic line that names another test is refused), a compile failure, an ignored test and a
 `#[should_panic]` test (that attribute before or after `#[test]`). A passing
 test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
 (or a `debug_` form); that scan is a precondition, so each passing Rust

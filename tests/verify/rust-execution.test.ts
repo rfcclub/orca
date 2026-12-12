@@ -51,6 +51,22 @@ const summary = (stdout: string, code: number | null, filter = FILTER) =>
   summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', filter, MANIFEST), exit_code: code, stdout }], filter);
 
 describe('RUST-001 reading test files and output', () => {
+  it('reads nested block comments as comments, so an assert inside one does not count', () => {
+    const tests = declaredTests(`#[test]
+fn hidden() {
+    /* outer /* inner */ assert_eq!(add(2, 3), 5); */
+}
+#[test]
+fn seen() { /* a /* b */ c */ assert!(true); }
+/* /* unclosed */
+#[test]
+fn gone() { assert!(true); }`);
+    expect([...tests.keys()]).toEqual(['hidden', 'seen']);
+    expect(tests.get('hidden')![0].checkLines).toEqual([]);
+    expect(tests.get('hidden')![0].body).not.toMatch(/assert/);
+    expect(tests.get('seen')![0].checkLines).toEqual([6]);
+  });
+
   it('finds #[test] functions with their module path, ignoring comments, strings and helpers', () => {
     const tests = declaredTests(`// #[test] fn fake() {}
 #[test]
@@ -144,6 +160,19 @@ fn calc_002_helper() { check(add(2, 3)); }`) }, null);
       summary(failing('tests/calc.rs:7:20', 'calc_002_helper'), 101, ['calc_002_helper']), 101);
     expect(helper.outcome).toBe('inconclusive');
     expect(helper.reasons.join()).toMatch(/not on an assert macro line of calc_002_helper/);
+    // A Result test prints a copy of an assert panic at the real assert line and returns Err: std reports the Err,
+    // and no genuine panic follows to trip the twice-panicked guard.
+    const captured = (lines: string[]) => stream(['running 1 test', 'test calc_001_adds ... FAILED', '', 'failures:', '',
+      '---- calc_001_adds stdout ----', ...lines, '', '', 'failures:', '    calc_001_adds', '',
+      'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out']);
+    const panicLines = ["thread 'calc_001_adds' panicked at tests/calc.rs:5:5:", 'assertion `left == right` failed'];
+    expect(rustEvidence(root, sel, summary(captured(panicLines), 101), 101).outcome).toBe('red');
+    const returnedErr = rustEvidence(root, sel, summary(captured([...panicLines, 'Error: "nope"']), 101), 101);
+    expect(returnedErr.outcome).toBe('inconclusive');
+    expect(returnedErr.reasons.join()).not.toMatch(/AssertionError/);
+    const elsewhere = rustEvidence(root, sel, summary(captured(["thread 'other' panicked at tests/calc.rs:5:5:", 'assertion `left == right` failed']), 101), 101);
+    expect(elsewhere.outcome).toBe('inconclusive');
+    expect(elsewhere.reasons.join()).toMatch(/a panic of other is printed in the output of calc_001_adds/);
     expect(rustEvidence(root, sel, summary(failing('tests/calc.rs:5:5'), 101), 0).reasons.join()).toMatch(/exit code does not match/);
     const wrongArgs = summarizeCargoTest([{ target: 'calc', args: ['test', '--test', 'calc'], exit_code: 0, stdout: '' }], FILTER);
     expect(rustEvidence(root, sel, wrongArgs, 0).reasons.join()).toMatch(/cargo runs do not match/);
