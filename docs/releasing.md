@@ -7,9 +7,10 @@ the release, and closing it is the decision to release.
    `v1.7.0-beta.3`, or a version without a pre-release part for a stable release.
 2. Put the issues and pull requests that belong in the release on that milestone.
    Move anything that will not make it to a later milestone.
-3. On master, set `version` in `package.json` to the same version, without the `v`.
-   In the same change, vendor the releases of seal, hammerhead and pilotfish from the
-   same train (see below): `scripts/vendor-release.sh seal v0.6.0-beta.3`, then
+3. On master, set `version` in `package.json` to the same version, without the `v`,
+   and write the train's four versions into `release-train.json`. Once seal, hammerhead
+   and pilotfish have released (see below), vendor their tarballs with
+   `scripts/vendor-release.sh seal`, `… hammerhead` and `… pilotfish`, then run
    `pnpm install`.
 4. Close the milestone once it has no open issues or pull requests.
 
@@ -24,8 +25,10 @@ It stops with an error, and releases nothing, when:
 - the milestone title is not `v` plus the version in `package.json` at that commit,
 - the milestone still has an open issue or pull request,
 - a tag with that name already exists and points to a different commit,
-- a tarball in `vendor/` is not the one attached to a GitHub Release of its repo, with
-  the same sha256 (`scripts/check-vendor-releases.sh`).
+- the bundled packages do not match the train in `release-train.json`
+  (`scripts/check-vendor-releases.sh`): each package's dependency, `files` entries and
+  the single tarball in `vendor/` must name the train's version, and the tarball must be
+  byte-identical to the one on that version's published GitHub Release.
 
 A milestone whose title is not a version (for example `forge prep`) is skipped
 without error, so milestones can still be used for planning.
@@ -72,8 +75,9 @@ Release in this order:
 3. **orca**, last. Orca bundles the other three from `vendor/`. Before closing orca's
    milestone, replace each vendored tarball with the one attached to that repo's
    GitHub Release for this train. Orca's release refuses to run while a vendored
-   tarball has no matching release (`scripts/check-vendor-releases.sh`); replace
-   them with `scripts/vendor-release.sh <seal|hammerhead|pilotfish> <tag>`.
+   tarball does not match the train in `release-train.json`
+   (`scripts/check-vendor-releases.sh`); `scripts/vendor-release.sh <seal|hammerhead|pilotfish>`
+   vendors the release that file names.
 
 Each release attaches the `npm pack` tarball and its sha256, which is what orca vendors.
 When a train ships, open the next milestone in all four repos.
