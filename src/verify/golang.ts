@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
-import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
+import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
 type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
 
@@ -178,7 +178,8 @@ function casesOf(stdout: string): { cases: GoCase[]; packages: Map<string, strin
     if (!action) throw new Error(`test ${name} started but never finished`);
     const lines = output.get(key) ?? [];
     const crashed = lines.some(l => /^panic: |\[recovered\]|^\s*panic: |test timed out after/.test(l));
-    const reported = lines.map(l => l.trimEnd()).filter(l => /^\s+[\w.-]+_test\.go:\d+: /.test(l)).map(l => l.trim());
+    // Only where the check sits: the message after it can quote any value the test touched.
+    const reported = lines.map(l => /^\s+([\w.-]+_test\.go:\d+): /.exec(l)?.[1]).filter((l): l is string => !!l);
     cases.push({ pkg, name, status: action === 'pass' ? 'passed' : action === 'skip' ? 'skipped' : crashed ? 'error' : 'failed',
       failures: action === 'fail' ? (crashed ? ['Error: panic or timeout'] : reported.map(r => bounded(`AssertionError: ${r}`))) : [] });
   }
@@ -224,7 +225,7 @@ export function goEvidence(root: string, selection: TestSelection[], report: str
       // t.Log prints the same file_test.go:N: prefix as t.Error, so only a line that lands on a check call
       // inside the selected function counts as an assertion failure.
       const failures = match.failures.filter(f => {
-        const at = /^AssertionError: ([\w.-]+_test\.go):(\d+): /.exec(f);
+        const at = /^AssertionError: ([\w.-]+_test\.go):(\d+)$/.exec(f);
         return at !== null && at[1] === t.file && t.declared!.checkLines.has(Number(at[2]));
       });
       if (match.status === 'failed' && failures.length === 0) {
@@ -286,8 +287,10 @@ export function executeGoTests(root: string, selection: TestSelection[]): Execut
   if (JSON.stringify(sourceBinding(root)) !== JSON.stringify(source) ||
       selection.some(s => hashBytes(readFileSync(selectedFile(root, s.test))) !== tests[s.test]) ||
       hashBytes(readFileSync(entry)) !== runner.sha256) reasons.push('Execution inputs changed while the runner was running');
-  return { version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
+  // go test -json carries every line the tests print, so the console stays out of the saved receipt.
+  return withDiagnostics({ version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
     source, tests, runner, selection, command: { executable: entry, args: run ? args : [], exit_code: result.status,
-      stdout: tail(result.stdout ?? ''), stderr: tail(result.stderr ?? '') }, report, report_sha256: hashBytes(report),
-    assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() };
+      stdout: '', stderr: '' }, report, report_sha256: hashBytes(report),
+    assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() },
+  { stdout: tail(result.stdout ?? ''), stderr: tail(result.stderr ?? '') });
 }
