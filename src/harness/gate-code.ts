@@ -12,7 +12,7 @@ import { recheckPendingPath } from './gate-plan.js'
 import { parseSpec } from '../spec/parser.js'
 import { readApprovedSpecSource } from '../verify/spec-source.js'
 import { createPropertySealBridge } from './property-seal.js'
-import { GATE_VERDICTS, LEGACY_ESCALATION, normalizeGateVerdict, type GateVerdict, type VerdictEntry } from './types.js'
+import { GATE_VERDICTS, LEGACY_ESCALATIONS, normalizeGateVerdict, type GateVerdict, type VerdictEntry } from './types.js'
 import { executeTests, sourceBinding, validateExecutionReceipt, type ExecutionReceipt } from '../verify/execution.js'
 import { readTestContract } from '../verify/change.js'
 import { replayTests } from '../verify/replay.js'
@@ -44,7 +44,7 @@ interface SealReviewPayload {
 
 const BUG_FIX_PATTERN = /\b(fix(?:ed)?|bug|defect|regression)\b/i
 // SEAL may still answer with the legacy escalation name; it is normalized before anything is recorded.
-const VALID_SEAL_VERDICTS: ReadonlySet<string> = new Set<string>([...GATE_VERDICTS, LEGACY_ESCALATION])
+const VALID_SEAL_VERDICTS: ReadonlySet<string> = new Set<string>([...GATE_VERDICTS, ...LEGACY_ESCALATIONS])
 
 /** The blocking issue a fail-closed BLOCK receipt carries. */
 interface FailClosedIssue { type: string; severity: string; rule_id: string; next_action: string }
@@ -128,7 +128,7 @@ function validateSealReviewPayload(raw: unknown): { ok: true; value: SealReviewP
  * Option B-prime monotonic TW203 enforcement: Orca may only add strictness and never
  * removes a SEAL finding or weakens a SEAL verdict. When a bug-fix diff has non-empty
  * test_log and Orca's own live base/head replay is absent or invalid, B-prime produces
- * BLOCK (tightening PASS, PASS_WITH_WARNINGS, and REVISE; preserving ESCALATE_TO_REVIEWER
+ * BLOCK (tightening PASS, PASS_WITH_WARNINGS, and REVISE; preserving REQUEST_REVIEWERS
  * and BLOCK) with a stated reason and records the original SEAL verdict in evidence.
  */
 function enforceMonotonicTw203(

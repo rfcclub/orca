@@ -117,15 +117,15 @@ describe('#36 escalation from SEAL', () => {
     expect([...KNOWN_GATE_VERDICTS]).toEqual([...GATE_VERDICTS])
   })
 
-  it('records a SEAL ESCALATE_TO_HUMAN as ESCALATE_TO_REVIEWER and finish reports the escalation, not BLOCK', async () => {
+  it('records a SEAL ESCALATE_TO_HUMAN as REQUEST_REVIEWERS and finish reports the escalation, not BLOCK', async () => {
     const { root, change } = project()
     const result = await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true,
       sealReviewFn: async () => ({ verdict: 'ESCALATE_TO_HUMAN', trust_score: 40, blocking_issues: [], next_action: 'ask' }) })
-    expect(result.verdict).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.verdict).toBe('REQUEST_REVIEWERS')
     const latest = readLatestVerdicts(change).code
-    expect(latest?.verdict).toBe('ESCALATE_TO_REVIEWER')
+    expect(latest?.verdict).toBe('REQUEST_REVIEWERS')
     expect(latest?.invalid_receipt).toBeUndefined()
-    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/ESCALATE_TO_REVIEWER/)
+    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/REQUEST_REVIEWERS/)
   })
 })
 

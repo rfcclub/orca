@@ -32,7 +32,7 @@ describe('runPipelineGate', () => {
       { verdict: 'REVISE', change: 'b' },
       { verdict: 'REVISE', change: 'c' },
     ]
-    expect(runPipelineGate(verdicts).decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(runPipelineGate(verdicts).decision).toBe('REQUEST_REVIEWERS')
   })
 
   // #40: REVISE asks for changes, so it never ships. Below three it holds; at three it escalates.
@@ -50,10 +50,10 @@ describe('runPipelineGate', () => {
   it('an explicit escalation still escalates when another change has REVISE, and both are named', () => {
     const result = runPipelineGate([
       { verdict: 'REVISE', change: 'a' },
-      { verdict: 'ESCALATE_TO_REVIEWER', change: 'b' },
+      { verdict: 'REQUEST_REVIEWERS', change: 'b' },
       { verdict: 'PASS', change: 'c' },
     ])
-    expect(result.decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.decision).toBe('REQUEST_REVIEWERS')
     expect(result.blocking).toEqual(['b', 'a'])
   })
 
@@ -62,11 +62,11 @@ describe('runPipelineGate', () => {
       { verdict: 'REVISE', change: 'a' },
       { verdict: 'REVISE', change: 'b' },
       { verdict: 'REVISE', change: 'c' },
-      { verdict: 'ESCALATE_TO_REVIEWER', change: 'd' },
+      { verdict: 'REQUEST_REVIEWERS', change: 'd' },
     ])
-    expect(result.decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.decision).toBe('REQUEST_REVIEWERS')
     expect(result.blocking).toEqual(['d', 'a', 'b', 'c'])
-    expect(result.summary).toContain('1 change(s) need an independent reviewer')
+    expect(result.summary).toContain('1 change(s) ask independent reviewers to check')
     expect(result.summary).toContain('3 change(s) require revision')
   })
 
@@ -80,12 +80,12 @@ describe('runPipelineGate', () => {
     expect(result.aggregate_trust_score).toBeUndefined()
   })
 
-  it('ESCALATE when any verdict is ESCALATE_TO_REVIEWER', () => {
+  it('ESCALATE when any verdict is REQUEST_REVIEWERS', () => {
     const verdicts: PipelineVerdictEntry[] = [
       { verdict: 'PASS', change: 'a' },
-      { verdict: 'ESCALATE_TO_REVIEWER', change: 'b' },
+      { verdict: 'REQUEST_REVIEWERS', change: 'b' },
     ]
-    expect(runPipelineGate(verdicts).decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(runPipelineGate(verdicts).decision).toBe('REQUEST_REVIEWERS')
   })
 
   it('computes aggregate trust score', () => {
@@ -116,7 +116,7 @@ describe('runPipelineGate plan verdicts (gate-plan SC-018..SC-021)', () => {
   const code = (change: string, plan?: PipelineVerdictEntry['plan']): PipelineVerdictEntry =>
     ({ verdict: 'PASS', change, trust_score: 90, plan })
 
-  for (const verdict of ['BLOCK', 'REVISE', 'ESCALATE_TO_REVIEWER'] as const) {
+  for (const verdict of ['BLOCK', 'REVISE', 'REQUEST_REVIEWERS'] as const) {
     it(`SC-018: plan verdict ${verdict} holds the pipeline and names the change`, () => {
       const result = runPipelineGate([code('a', { verdict, required: true })])
       expect(result.decision).not.toBe('SHIP')

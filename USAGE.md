@@ -302,11 +302,17 @@ orca craft user-auth
 
 ### orca gate-pipeline
 
-Aggregates every change's gate verdicts into one SHIP/HOLD/ESCALATE pipeline decision:
+Aggregates every change's gate verdicts into one SHIP/HOLD/REQUEST_REVIEWERS pipeline decision:
 
 ```bash
 orca gate-pipeline
 ```
+
+`REQUEST_REVIEWERS` means the work is done as far as the author can judge and
+independent reviewers are asked to check it: commit, push and open or update
+the pull request; the push requests review. It exits non-zero and never counts
+as SHIP or permission to merge. The old names `ESCALATE_TO_HUMAN` and
+`ESCALATE_TO_REVIEWER` are read as `REQUEST_REVIEWERS`, in stored files too.
 
 ### orca learn <name>
 

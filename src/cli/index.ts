@@ -236,7 +236,7 @@ Harness commands:
   gate-plan <name>        Run SEAL plan review with criteria locked from the approved intent [--llm [provider]]
   gate-code <name>        Run SEAL gate on current diff [--skip-state-check] [--llm [provider]]
   craft <name>            Show craft review verdict (maintainability)
-  gate-pipeline           Aggregate all change verdicts → SHIP/HOLD/ESCALATE
+  gate-pipeline           Aggregate all change verdicts → SHIP/HOLD/REQUEST_REVIEWERS
   learn <name>            Extract lessons from gate history
   plan-json <action> <name> [options]
                           Weak-model task list, nested inside phase.json's apply phase
