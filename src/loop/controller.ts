@@ -24,6 +24,8 @@ export interface LoopDeps {
   attempt: (id: string, remainingMs: number, maxTokens: number) => Promise<{ status: string; reason?: string }>;
   complete: (id: string) => Promise<void>;
   gate: (id: string) => Promise<string>;
+  /** Run the project's full suite before a join task's gate; true when it passes (#17 slice 2). */
+  suite?: (id: string) => Promise<{ passed: boolean; summary: string }>;
   /** Close Apply and run the change-level gate when the last open task was skipped after every other task's gate (#17). */
   finalize?: () => Promise<string>;
   verify: () => Promise<boolean>;
@@ -207,6 +209,13 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
         check(); state!.stages[task.id] = 'gate'; save(); event('green', { task: task.id });
       }
       if (state!.stages[task.id] === 'gate') {
+        if (task.kind === 'join') {
+          // Every predecessor is gated and in the main worktree now; the whole suite must pass before this gate.
+          if (!deps.suite) throw new Error(`${task.id} is a join task, but no suite command is configured (loop.config.json "suite")`);
+          const suite = await deps.suite(task.id);
+          check(); event('suite', { task: task.id, passed: suite.passed });
+          if (!suite.passed) return stop(`Full suite failed at join ${task.id}: ${suite.summary}`);
+        }
         const result = await deps.gate(task.id);
         check(); event('gate', { task: task.id, verdict: result });
         if (!passed(result)) return stop(`Code gate ${result}`);
