@@ -46,14 +46,27 @@ export function createTaskWorktree(root: string, change: string, taskId: string,
     ? git(root, ['rev-parse', '--verify', `refs/heads/${branch}`]) : undefined;
   const ours = !!record && record.branch === branch && record.change === change && record.task === taskId &&
     branchExists && tip() === record.snapshot;
+  const registered = () => git(root, ['worktree', 'list', '--porcelain']).split('\n')
+    .some(line => line === `worktree ${path}` || (existsSync(path) && line === `worktree ${realpathSync(path)}`));
   const removeAt = (snapshot: string | undefined) => () => {
     const current = tip();
     if (current !== undefined && current !== snapshot) {
       throw new Error(`Branch ${branch} has commits orca loop did not make; it is kept, so review it, then delete it and rerun`);
     }
-    if (existsSync(path)) { try { git(root, ['worktree', 'remove', '--force', path]); } catch { rmSync(path, { recursive: true, force: true }); } }
+    if (existsSync(path)) {
+      // Only a worktree git still has registered here is ours to remove; anything else at the path is kept.
+      if (!registered()) throw new Error(`${path} is not a git worktree orca loop can account for; it is kept, so check it, then delete it and rerun`);
+      try { git(root, ['worktree', 'remove', '--force', path]); } catch (error) {
+        throw new Error(`Could not remove task worktree ${path}; it is kept: ${(error as Error).message.split('\n')[0]}`);
+      }
+    }
     git(root, ['worktree', 'prune']);
-    if (current !== undefined) git(root, ['branch', '-D', branch]);
+    // update-ref deletes only if the branch still points at the snapshot, even if another git client moved it since.
+    if (current !== undefined) {
+      try { git(root, ['update-ref', '-d', `refs/heads/${branch}`, current]); } catch {
+        throw new Error(`Branch ${branch} moved while orca loop was cleaning up; it is kept, so review it, then delete it and rerun`);
+      }
+    }
     rmSync(recordPath, { force: true });
   };
   if (branchExists && !ours) {

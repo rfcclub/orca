@@ -132,6 +132,8 @@ export interface PlanTask {
   depends_on?: PlanDependency[]
   /** Graph plans only: an optional task may be skipped with `orca task skip`. */
   optional?: boolean
+  /** Graph plans only: a join task also runs the project's full suite (loop.config.json `suite`) before its gate. */
+  kind?: 'join'
   skip?: TaskSkip
 }
 

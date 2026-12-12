@@ -245,3 +245,51 @@ console.log(JSON.stringify({files:{[t.files[0]]:'export const value='+n+';'}}));
     expect(JSON.parse(readFileSync(join(f.dir, '.orca-verify.json'), 'utf8')).execution_verified).toBe(true);
   } finally { f.clean(); rmSync(log, { recursive: true, force: true }); }
 }, 60000);
+
+async function joinFixture(suiteExit: number | null) {
+  const f = await fixture();
+  const out = mkdtempSync(join(tmpdir(), 'orca-loop-suite-'));
+  const path = join(f.dir, 'plan.json'), plan = JSON.parse(readFileSync(path, 'utf8'));
+  plan.execution = 'dag'; plan.tasks[1].depends_on = ['T1']; plan.tasks[1].kind = 'join';
+  writeFileSync(path, JSON.stringify(plan, null, 2) + '\n');
+  const gate = await import(gateModule); expect((await gate.runGatePlan({ changeDir: f.dir })).verdict).toBe('PASS');
+  if (suiteExit !== null) {
+    // The suite records that it ran (outside the project) and what it saw, then exits with the given code.
+    const marker = join(out, 'suite-ran');
+    const config = JSON.parse(readFileSync(f.configPath, 'utf8'));
+    config.suite = { command: process.execPath, args: ['-e',
+      `require('fs').writeFileSync(${JSON.stringify(marker)}, require('fs').readFileSync('a.js','utf8')); console.error('suite says ${suiteExit}'); process.exit(${suiteExit})`] };
+    writeFileSync(f.configPath, JSON.stringify(config));
+  }
+  return { ...f, marker: join(out, 'suite-ran'), clean: () => { f.clean(); rmSync(out, { recursive: true, force: true }); } };
+}
+
+it('loop CLI runs the configured suite before a join task gate and completes when it passes (#17 slice 2)', async () => {
+  const f = await joinFixture(0);
+  try {
+    const result = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(readFileSync(f.marker, 'utf8')).toBe('export const value=2;');   // T1 was in place when the suite ran
+    const events = readFileSync(join(f.dir, '.harness/loop-events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    expect(events.filter(e => e.kind === 'suite').map(e => e.detail)).toEqual([{ task: 'T2', passed: true }]);
+  } finally { f.clean(); }
+}, 60000);
+
+it('loop CLI stops at a join when the suite fails, naming the failure (#17 slice 2)', async () => {
+  const f = await joinFixture(1);
+  try {
+    const result = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(result.status, result.stdout + result.stderr).toBe(2);
+    expect(JSON.parse(result.stdout).reason).toBe('Full suite failed at join T2: exit 1: suite says 1');
+  } finally { f.clean(); }
+}, 60000);
+
+it('loop CLI refuses a plan with a join task when no suite is configured (#17 slice 2)', async () => {
+  const f = await joinFixture(null);
+  try {
+    const result = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(result.status).toBe(2);
+    expect(JSON.parse(result.stdout).reason).toContain('join task T2 needs "suite"');
+    expect(existsSync(join(f.dir, '.harness/loop-state.json'))).toBe(false);
+  } finally { f.clean(); }
+}, 60000);

@@ -290,3 +290,45 @@ describe('orca loop --parallel on a graph plan (#17 slice 2)', () => {
     } finally { f.clean(); }
   });
 });
+
+describe('join tasks run the full suite before their gate (#17 slice 2)', () => {
+  const graph = [{ id: 'A' }, { id: 'B' }, { id: 'JOIN', depends_on: ['A', 'B'], kind: 'join' }];
+
+  it('runs the suite after every predecessor is gated and before the join gate', async () => {
+    const f = fixture(graph as never);
+    try {
+      const api = await import(controllerPath);
+      const suite = async (id: string) => { f.calls.push('suite:' + id); return { passed: true, summary: 'exit 0' }; };
+      expect((await api.runLoop(f.options, { ...f.deps, suite })).status).toBe('complete');
+      expect(f.calls.slice(f.calls.indexOf('gate:B'))).toEqual(['gate:B', 'start:JOIN', 'attempt:JOIN', 'complete:JOIN',
+        'suite:JOIN', 'gate:JOIN', 'verify']);
+    } finally { f.clean(); }
+  });
+
+  it('stops on a failing suite, and resume runs the suite again before the gate', async () => {
+    const f = fixture(graph as never);
+    try {
+      const api = await import(controllerPath);
+      const failing = async (id: string) => { f.calls.push('suite:' + id); return { passed: false, summary: 'exit 1: OrderServiceTest failed' }; };
+      const stopped = await api.runLoop(f.options, { ...f.deps, suite: failing });
+      expect(stopped.status).toBe('stopped');
+      expect(stopped.reason).toBe('Full suite failed at join JOIN: exit 1: OrderServiceTest failed');
+      expect(f.calls).not.toContain('gate:JOIN');
+      f.calls.length = 0;
+      const suite = async (id: string) => { f.calls.push('suite:' + id); return { passed: true, summary: 'exit 0' }; };
+      expect((await api.runLoop(f.options, { ...f.deps, suite })).status).toBe('complete');
+      expect(f.calls).toEqual(['suite:JOIN', 'gate:JOIN', 'verify']);
+    } finally { f.clean(); }
+  });
+
+  it('refuses to gate a join when the driver has no suite', async () => {
+    const f = fixture(graph as never);
+    try {
+      const api = await import(controllerPath);
+      const result = await api.runLoop(f.options, f.deps);
+      expect(result.status).toBe('stopped');
+      expect(result.reason).toMatch(/JOIN is a join task, but no suite command is configured/);
+      expect(f.calls).not.toContain('gate:JOIN');
+    } finally { f.clean(); }
+  });
+});

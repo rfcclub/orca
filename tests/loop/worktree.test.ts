@@ -113,4 +113,23 @@ describe('task worktrees', () => {
       expect(existsSync(wt.path)).toBe(true);
     } finally { r.clean(); }
   });
+
+  it('keeps a task worktree git refuses to remove, and anything unregistered at its path', async () => {
+    const r = repo();
+    try {
+      const { createTaskWorktree } = await import(worktreePath);
+      const wt = createTaskWorktree(r.root, 'toy', 'T1', owner());
+      git(r.root, 'worktree', 'lock', wt.path);
+      expect(() => wt.remove()).toThrow(/Could not remove task worktree/);
+      expect(existsSync(join(wt.path, 'src/a.js'))).toBe(true);
+      expect(git(r.root, 'branch', '--list', wt.branch)).toContain(wt.branch);
+      git(r.root, 'worktree', 'unlock', wt.path);
+      wt.remove();
+      const gitDir = git(r.root, 'rev-parse', '--absolute-git-dir');
+      const stray = join(gitDir, 'orca-worktrees/toy/T2');
+      mkdirSync(stray, { recursive: true }); writeFileSync(join(stray, 'keep.txt'), 'not ours');
+      expect(() => createTaskWorktree(r.root, 'toy', 'T2', owner())).toThrow(/not a git worktree orca loop can account for/);
+      expect(readFileSync(join(stray, 'keep.txt'), 'utf8')).toBe('not ours');
+    } finally { r.clean(); }
+  });
 });
