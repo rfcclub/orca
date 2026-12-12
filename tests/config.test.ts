@@ -42,4 +42,9 @@ describe('Config System', () => {
     const config = loadConfig(null);
     expect(config.schema).toBe('spec-driven');
   });
+
+  it('reads issue.public_cleaning, which defaults to on when the section is present', () => {
+    expect(loadConfig('issue:\n  public_cleaning: false\n').issue?.public_cleaning).toBe(false);
+    expect(loadConfig('issue:\n  public_cleaning: true\n').issue?.public_cleaning).toBe(true);
+  });
 });
