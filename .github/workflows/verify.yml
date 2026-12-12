@@ -16,6 +16,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
+      - name: Godot probe (temporary)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/godot-probe/probe.sh
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm exec vitest run --maxWorkers=2
