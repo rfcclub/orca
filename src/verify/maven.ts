@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
-import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
+import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
 type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
 
@@ -128,7 +128,8 @@ function casesOf(files: Record<string, string>, nonce: string): { cases: MavenCa
         className: className.split('$')[0],
         fullName: [...nested, node.attrs.name ?? ''].join(' > '),
         status,
-        failures: failure ? [bounded(`${failure.name === 'failure' ? 'AssertionError' : 'Error'}: ${failure.attrs.type ?? 'unknown'}: ${failure.attrs.message ?? ''}`.trimEnd())] : [],
+        // Only the kind and the exception type: a failure message can quote any value the test touched.
+        failures: failure ? [bounded(`${failure.name === 'failure' ? 'AssertionError' : 'Error'}: ${failure.attrs.type ?? 'unknown'}`)] : [],
       });
     }
   }
@@ -282,10 +283,12 @@ export function executeMavenTests(root: string, selection: TestSelection[]): Exe
       reasons.push('Execution inputs changed while the runner was running (is target/ ignored by git?)');
     }
     const tail = (text: string) => text.length > 64000 ? text.slice(-64000) : text;
-    return { version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
-      source, tests, runner, selection, command: { executable: entry, args, exit_code: run.status,
-        stdout: tail(run.stdout ?? ''), stderr: tail(run.stderr ?? '') }, report, report_sha256: hashBytes(report),
-      assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() };
+    // Maven's console repeats failure messages and whatever the tests print, so it stays out of the saved receipt.
+    return withDiagnostics({ version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
+      source, tests, runner, selection, command: { executable: entry, args, exit_code: run.status, stdout: '', stderr: '' },
+      report, report_sha256: hashBytes(report),
+      assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() },
+    { stdout: tail(run.stdout ?? ''), stderr: tail(run.stderr ?? '') });
   } finally {
     for (const file of ours()) rmSync(join(reports, file), { force: true });
     for (const file of existsSync(reports) ? readdirSync(reports).filter(f => f.endsWith(`-${nonce}.txt`)) : []) {

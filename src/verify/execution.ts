@@ -32,6 +32,17 @@ export interface ExecutionReceipt {
   reasons: string[];
   started_at: string;
   finished_at: string;
+  /**
+   * Console output kept for this process only: it is not enumerable, so JSON.stringify leaves it out of every
+   * saved receipt. Runners that set it save empty command stdout and stderr.
+   */
+  diagnostics?: { stdout: string; stderr: string };
+}
+
+/** Attach console output that callers can print but no saved receipt carries. */
+export function withDiagnostics<T extends ExecutionReceipt>(receipt: T, diagnostics: { stdout: string; stderr: string }): T {
+  Object.defineProperty(receipt, 'diagnostics', { value: diagnostics, enumerable: false, configurable: true, writable: true });
+  return receipt;
 }
 
 export const hashBytes = (bytes: string | Buffer): string =>
@@ -117,8 +128,8 @@ function reportEvidence(root: string, selection: TestSelection[], report: string
  * The project's tdd.framework from openspec/config.yaml or orca/config.yaml; vitest when neither sets one.
  * Only that key is read, so placeholders or values elsewhere in the file cannot change how tests execute.
  */
-/** tdd.framework from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
-export function frameworkOf(root: string): string {
+/** A tdd key from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
+function tddSetting(root: string, name: string): string | undefined {
   for (const dir of ['openspec', LEGACY_WORKSPACE_DIR, 'orca']) {
     const path = join(root, dir, 'config.yaml');
     if (!existsSync(path)) continue;
@@ -127,12 +138,33 @@ export function frameworkOf(root: string): string {
       const top = /^(\w+):\s*$/.exec(line.trimEnd());
       if (top) { section = top[1]; continue; }
       if (/^\S/.test(line)) { section = ''; continue; }
-      const key = /^\s+framework:\s*(\S+)\s*$/.exec(line);
+      const key = new RegExp(`^\\s+${name}:\\s*(\\S+)\\s*$`).exec(line);
       if (section === 'tdd' && key) return key[1];
     }
-    return 'vitest';
+    return undefined;
   }
-  return 'vitest';
+  return undefined;
+}
+
+/** tdd.framework from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
+export function frameworkOf(root: string): string {
+  return tddSetting(root, 'framework') ?? 'vitest';
+}
+
+/**
+ * tdd.accept_method_pass: true opts the project into GREEN that rests on method-pass evidence, where the runner saw
+ * the test method return but could not see a check run. Without it such a run is not GREEN.
+ */
+export function acceptsMethodPass(root: string): boolean {
+  return tddSetting(root, 'accept_method_pass') === 'true';
+}
+
+/** The reason method-pass GREEN is refused, or undefined when the receipt does not rest on it or the project opted in. */
+export function methodPassRefusal(root: string, receipt: Pick<ExecutionReceipt, 'outcome' | 'assertions'>): string | undefined {
+  const ids = receipt.assertions.filter(a => a.evidence === 'method-pass').map(a => a.id);
+  if (receipt.outcome !== 'green' || ids.length === 0 || acceptsMethodPass(root)) return undefined;
+  return `${ids.join(', ')}: the runner saw the test method pass but not that a check ran in it (method-pass); ` +
+    'set tdd.accept_method_pass: true to accept that as GREEN';
 }
 
 export function validateExecutionReceipt(root: string, receipt: ExecutionReceipt): boolean {
@@ -148,12 +180,22 @@ export function validateExecutionReceipt(root: string, receipt: ExecutionReceipt
         (receipt.property_report_sha256 !== hashBytes(receipt.property_report ?? '') ||
          propertyEvidence(root, receipt.selection, receipt.property_report ?? '', receipt.property_invocation, receipt.outcome).length)) return false;
     return evidence.outcome === receipt.outcome && evidence.outcome !== 'inconclusive' &&
-      JSON.stringify(evidence.assertions) === JSON.stringify(receipt.assertions);
+      JSON.stringify(evidence.assertions) === JSON.stringify(receipt.assertions) && !methodPassRefusal(root, receipt);
   } catch { return false; }
 }
 
 /** Invoke the local runner directly; selection and status never come from a shell command. */
 export function executeTests(root: string, selection: TestSelection[]): ExecutionReceipt {
+  const receipt = runTests(root, selection);
+  const refusal = methodPassRefusal(root, receipt);
+  if (refusal) {
+    receipt.outcome = 'inconclusive';
+    receipt.reasons = [...receipt.reasons, refusal];
+  }
+  return receipt;
+}
+
+function runTests(root: string, selection: TestSelection[]): ExecutionReceipt {
   if (selection.length === 0 || new Set(selection.map(s => s.id)).size !== selection.length) {
     throw new Error('Execution needs unique required assertion IDs');
   }
