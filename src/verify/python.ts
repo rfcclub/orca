@@ -7,25 +7,34 @@ import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type Tes
 
 type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
 
-/** Select python3 without invoking a shell; an explicit override must be absolute. */
+/**
+ * Select python3 without invoking a shell; an explicit override must be absolute.
+ * The path is returned as found, not resolved: a venv's python3 is a symlink to the base interpreter,
+ * and starting the resolved file would lose the venv's pyvenv.cfg and its packages.
+ */
 export function pythonBinary(): string {
   const given = process.env.ORCA_PYTHON;
   if (given !== undefined && !isAbsolute(given)) throw new Error('ORCA_PYTHON must be an absolute path');
   const candidates = given ? [given] : (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, 'python3'));
   for (const candidate of candidates) {
     try {
-      const entry = realpathSync(candidate);
-      if (statSync(entry).isFile()) { accessSync(entry, constants.X_OK); return entry; }
+      const real = realpathSync(candidate);
+      if (statSync(real).isFile()) { accessSync(real, constants.X_OK); return candidate; }
     } catch { /* Try the next PATH entry. */ }
   }
   throw new Error('python3 binary not found on PATH (set ORCA_PYTHON)');
 }
 
+/**
+ * The launch path, the bytes of the interpreter it resolves to, and the version with sys.prefix,
+ * so a receipt from one venv is not accepted for another venv on the same base interpreter.
+ */
 export function pythonRunnerIdentity(): { entry: string; sha256: string; version: string } {
   const entry = pythonBinary();
-  const version = execFileSync(entry, ['--version'], { encoding: 'utf8', timeout: 10000 }).trim();
-  if (!/^Python 3\./.test(version)) throw new Error('python-unittest requires Python 3');
-  return { entry, sha256: hashBytes(readFileSync(entry)), version };
+  const out = execFileSync(entry, ['-I', '-c', 'import sys; print("Python " + sys.version.split()[0]); print("prefix=" + sys.prefix)'],
+    { encoding: 'utf8', timeout: 10000 }).trim();
+  if (!/^Python 3\./.test(out)) throw new Error('python-unittest requires Python 3');
+  return { entry, sha256: hashBytes(readFileSync(realpathSync(entry))), version: out };
 }
 
 // The runner never counts helpers called in setup or teardown. Replacing a helper, fail,
@@ -65,7 +74,8 @@ for name in helper_names:
                 return method(self, *args, **kwargs)
             except AssertionError as error:
                 if active:
-                    self._orca_failed_assertions.add(id(error))
+                    # Keep the exception itself: an id() can be reused once a swallowed one is freed.
+                    self._orca_failed_assertions.append(error)
                 raise
         return wrapper
     wrapped[name] = make_wrapper(original, name)
@@ -121,7 +131,7 @@ class Result(unittest.TestResult):
         super().startTest(test)
         test._orca_in_method = False
         test._orca_assertions = 0
-        test._orca_failed_assertions = set()
+        test._orca_failed_assertions = []
         test._orca_method_finished = False
         test._orca_subtest_failed = False
         test._orca_context_unverified = False
@@ -142,7 +152,7 @@ class Result(unittest.TestResult):
 
     def addFailure(self, test, err):
         super().addFailure(test, err)
-        observed = id(err[1]) in test._orca_failed_assertions
+        observed = any(e is err[1] for e in test._orca_failed_assertions)
         status = 'failed' if observed and test._orca_trusted else 'unverified'
         self.events[id(test)].append((status, 'AssertionError: ' + str(err[1]) if status == 'failed' else ''))
 
@@ -175,7 +185,7 @@ class Result(unittest.TestResult):
         super().addSubTest(test, subtest, err)
         if err is not None:
             test._orca_subtest_failed = True
-            observed = id(err[1]) in test._orca_failed_assertions
+            observed = any(e is err[1] for e in test._orca_failed_assertions)
             status = 'failed' if observed and test._orca_trusted else 'unverified'
             message = 'AssertionError: ' + str(err[1]) if status == 'failed' else ''
             self.events[id(test)].append((status, message))
@@ -272,7 +282,9 @@ export function executePythonTests(root: string, selection: TestSelection[]): Ex
   const output = join(temp, 'report.json');
   writeFileSync(script, runnerSource, { mode: 0o600 });
   const files = [...new Set(selection.map(s => relative(base, selectedFile(root, s.test))))];
-  const args = ['-I', '-B', script, base, output, JSON.stringify(files)];
+  // -B only stops writes; an empty pycache_prefix stops Python reading the project's own bytecode caches,
+  // so the source that was hashed is the source that runs.
+  const args = ['-I', '-B', '-X', `pycache_prefix=${join(temp, 'pycache')}`, script, base, output, JSON.stringify(files)];
   const started_at = new Date().toISOString();
   try {
     const run = spawnSync(runner.entry, args, { cwd: root, encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });
@@ -283,7 +295,7 @@ export function executePythonTests(root: string, selection: TestSelection[]): Ex
     try {
       if (JSON.stringify(sourceBinding(root)) !== JSON.stringify(source) ||
           selection.some(s => hashBytes(readFileSync(selectedFile(root, s.test))) !== tests[s.test]) ||
-          hashBytes(readFileSync(runner.entry)) !== runner.sha256) reasons.push('Execution inputs changed while the runner was running');
+          hashBytes(readFileSync(realpathSync(runner.entry))) !== runner.sha256) reasons.push('Execution inputs changed while the runner was running');
     } catch { reasons.push('Execution inputs changed while the runner was running'); }
     return { version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
       source, tests, runner, selection, command: { executable: runner.entry, args, exit_code: run.status,

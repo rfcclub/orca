@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { executeTests, hashBytes, validateExecutionReceipt } from '../../src/verify/execution.js';
@@ -198,6 +198,71 @@ describe('Python unittest executable evidence', () => {
     } finally {
       if (previous === undefined) delete process.env.ORCA_PYTHON;
       else process.env.ORCA_PYTHON = previous;
+    }
+  }, 30000);
+
+  it('[evidence-binding-fresh-acceptance] runs inside the selected venv and refuses a receipt from another venv on the same interpreter', () => {
+    const venvs = mkdtempSync(join(tmpdir(), 'orca-python-venvs-'));
+    roots.push(venvs);
+    const make = (name: string) => {
+      const dir = join(venvs, name);
+      execFileSync('python3', ['-m', 'venv', '--without-pip', dir]);
+      const python = join(dir, 'bin/python3');
+      const purelib = execFileSync(python, ['-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'], { encoding: 'utf8' }).trim();
+      return { dir, python, purelib };
+    };
+    const a = make('a');
+    const b = make('b');
+    writeFileSync(join(a.purelib, 'orca_marker.py'), 'value = 1\n');
+    const root = project(testCase('        import orca_marker\n        self.assertEqual(orca_marker.value, 1)'));
+    const previous = process.env.ORCA_PYTHON;
+    try {
+      process.env.ORCA_PYTHON = a.python;
+      const { dir, execution } = contract(root);
+      expect(execution.outcome, JSON.stringify(execution.reasons) + execution.command.stderr).toBe('green');
+      expect(execution.runner.entry).toBe(a.python);
+      expect(execution.runner.version).toContain(`prefix=${a.dir}`);
+      expect(checkChangeEvidence(root, dir, 'value-change', { execute: false }).valid).toBe(true);
+      process.env.ORCA_PYTHON = b.python;
+      const switched = checkChangeEvidence(root, dir, 'value-change', { execute: false });
+      expect(switched.valid).toBe(false);
+      expect(switched.reasons.join()).toMatch(/Runner binding changed/);
+    } finally {
+      if (previous === undefined) delete process.env.ORCA_PYTHON;
+      else process.env.ORCA_PYTHON = previous;
+    }
+  }, 60000);
+
+  it('[evidence-binding-changed-or-malformed-evidence] runs the hashed source even when a stale bytecode cache would be accepted', () => {
+    const root = project(testCase('        import source\n        self.assertEqual(source.value, 1)'));
+    writeFileSync(join(root, '.gitignore'), '__pycache__/\n');
+    const sourcePath = join(root, 'source.py');
+    const stamp = new Date('2026-01-01T00:00:00Z');
+    writeFileSync(sourcePath, 'value = 2\n');
+    utimesSync(sourcePath, stamp, stamp);
+    execFileSync('python3', ['-c', 'import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)', sourcePath]);
+    writeFileSync(sourcePath, 'value = 1\n');
+    utimesSync(sourcePath, stamp, stamp);
+    // The stale cache matches the source's size and mtime, so a plain import would load value = 2.
+    expect(execFileSync('python3', ['-c', 'import source; print(source.value)'], { cwd: root, encoding: 'utf8' }).trim()).toBe('2');
+    execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'add', '.gitignore'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'ignore caches'], { cwd: root });
+    const receipt = executeTests(root, selection);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('green');
+  }, 30000);
+
+  it('[python-runner-assertion-failure] does not count a bare assert after a swallowed helper failure as RED', () => {
+    const root = project(testCase([
+      '        try:',
+      '            self.assertEqual(1, 2)',
+      '        except AssertionError:',
+      '            pass',
+      '        assert False, "bare assert"',
+    ].join('\n')));
+    for (let i = 0; i < 3; i++) {
+      const receipt = executeTests(root, selection);
+      expect(receipt.outcome).toBe('inconclusive');
+      expect(receipt.assertions[0]?.status).toBe('unverified');
     }
   }, 30000);
 

@@ -47,8 +47,13 @@ tdd:
 ```
 
 Orca runs `python3` from `PATH`, or the absolute path in `ORCA_PYTHON`, without
-a shell and with Python isolated mode (`-I -B`). The interpreter path, bytes,
-and version are bound to the receipt. Test modules can import from the selected
+a shell and with Python isolated mode (`-I -B`). It starts that path as found,
+without resolving symlinks, so a virtual environment keeps its own packages.
+The receipt binds the launch path, the bytes of the interpreter it resolves to,
+and the version together with `sys.prefix`, so a receipt made in one venv is
+refused in another venv on the same base interpreter. The run points
+`pycache_prefix` at an empty directory, so Python never loads the project's own
+bytecode caches and the source that was hashed is the source that runs. Test modules can import from the selected
 test directories and the project root. Selection uses an exact
 `ClassName.test_method` in `assertion`, or an `[id]` marker in a test method's
 docstring. The selected file may contain other tests, and the file's tests run
