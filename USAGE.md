@@ -236,6 +236,24 @@ orca verify user-auth --base <commit>  # fail at base, pass at current source
 
 Output: `.orca-verify.json` in the change directory.
 
+### orca check-contract <name>
+
+Reads one change's spec (Standard `spec.md` files or a Lightweight criteria
+source) and its `.traceability.yaml`, and prints the obligation inventory with
+every problem it finds in one pass. It runs no tests, writes no file and
+approves nothing; a GitHub Spec Source is read only with `--resolve-github`:
+
+```bash
+orca check-contract user-auth                  # human-readable inventory
+orca check-contract user-auth --json           # machine-readable result
+orca check-contract value-fix --resolve-github # also read a github: source
+```
+
+Exit code 0 means no error-severity diagnostic. `execution` is always
+`NOT_RUN`: a valid contract is not test evidence; run `orca verify` for that.
+`orca verify` reads the same compiled contract, so both apply one set of
+rules. Fields and diagnostic codes: [Contract inventory](docs/contract-inventory.md).
+
 ### orca archive <name>
 
 Archives a verified change:

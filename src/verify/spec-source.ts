@@ -19,7 +19,7 @@ const heading = /^##[ \t]+Acceptance Criteria[ \t]*\r?$/;
 const criterion = /^ {0,3}- (AC-[1-9]\d*): WHEN (\S.*) THEN (\S.*)$/;
 
 /** Preserve line positions, but let only Markdown outside literals define headings and metadata. */
-function visibleLines(lines: string[], keepCommentPrefix = false): string[] {
+export function visibleLines(lines: string[], keepCommentPrefix = false): string[] {
   let fence: string | undefined;
   let comment = false;
   return lines.map(line => {
@@ -84,8 +84,8 @@ export function hasSpecSource(intent: string): boolean {
   return hasBindingField(approvalSection(intent));
 }
 
-/** Extract only the exact bytes under the explicitly named, unique heading. */
-function criteriaSection(text: string): string {
+/** Extract only the exact bytes under the explicitly named, unique heading, and the 0-based line it starts after. */
+export function criteriaSectionAt(text: string): { section: string; startLine: number } {
   const lines = text.split('\n');
   const starts: number[] = [];
   const sections: number[] = [];
@@ -96,62 +96,111 @@ function criteriaSection(text: string): string {
   });
   if (starts.length !== 1) throw new Error('Spec source needs exactly one ## Acceptance Criteria section');
   const end = sections.find(index => index > starts[0]);
-  return lines.slice(starts[0] + 1, end).join('\n') + (end === undefined ? '' : '\n');
+  return { section: lines.slice(starts[0] + 1, end).join('\n') + (end === undefined ? '' : '\n'), startLine: starts[0] + 1 };
 }
 
-export function resolveSpecSource(changeDir: string, source: string): ResolvedSpecSource {
+export interface CriterionLine {
+  /** 0-based line inside the criteria section. */
+  index: number;
+  id?: string;
+  text: string;
+  problem?: 'malformed' | 'duplicate';
+}
+
+/** Every non-blank line of a criteria section, each either one criterion or a stated problem. */
+export function scanCriteria(section: string): CriterionLine[] {
+  const seen = new Set<string>();
+  const out: CriterionLine[] = [];
+  section.split('\n').forEach((raw, index) => {
+    const line = raw.trimEnd();
+    if (!line.trim()) return;
+    const match = criterion.exec(line);
+    if (!match) { out.push({ index, text: line, problem: 'malformed' }); return; }
+    if (seen.has(match[1])) { out.push({ index, id: match[1], text: line, problem: 'duplicate' }); return; }
+    seen.add(match[1]);
+    out.push({ index, id: match[1], text: line });
+  });
+  return out;
+}
+
+export const MALFORMED_CRITERION = 'Use one `- AC-1: WHEN ... THEN ...` line per lightweight criterion';
+
+/** The source text a Spec Source names. A GitHub source is a network read. */
+export function readSpecSourceText(changeDir: string, source: string): string {
   if (['specs', 'proposal.md', 'design.md', 'tasks.md', 'plan.json', 'phase.json'].some(f => existsSync(join(changeDir, f))) ||
       (source !== LOCAL && existsSync(join(changeDir, 'spec.md')))) {
     throw new Error('Lightweight spec source cannot be combined with full-workflow artifacts or a second spec');
   }
-  let text: string;
   if (source === LOCAL) {
     const file = join(changeDir, 'spec.md');
     if (!existsSync(file) || !lstatSync(file).isFile()) throw new Error('Local spec source requires a regular spec.md');
-    text = readFileSync(file, 'utf8');
+    const text = readFileSync(file, 'utf8');
     if (visibleLines(text.split(/\r?\n/), true).some(line => /^#{3,4}[ \t]+(?:Requirement|Scenario|Property):/.test(line))) {
       throw new Error('A full local spec must use the full workflow');
     }
-  } else {
-    const issue = ISSUE_SOURCE.exec(source);
-    const number = Number(issue?.[2]);
-    if (!issue || !Number.isSafeInteger(number)) throw new Error('Spec Source must be local:spec.md or github:owner/repo#number');
-    try {
-      text = new GhCliPort(issue[1]).getIssueBodySync(number);
-    } catch {
-      throw new Error(`GitHub issue spec unavailable: ${source}; confirm gh authentication and issue access`);
-    }
+    return text;
   }
-  const section = criteriaSection(text);
-  const ids: string[] = [];
-  for (const raw of section.split('\n')) {
-    const line = raw.trimEnd();
-    if (!line.trim()) continue;
-    const match = criterion.exec(line);
-    if (!match) throw new Error('Use one `- AC-1: WHEN ... THEN ...` line per lightweight criterion');
-    if (ids.includes(match[1])) throw new Error(`Duplicate lightweight criterion: ${match[1]}`);
-    ids.push(match[1]);
+  const issue = ISSUE_SOURCE.exec(source);
+  const number = Number(issue?.[2]);
+  if (!issue || !Number.isSafeInteger(number)) throw new Error('Spec Source must be local:spec.md or github:owner/repo#number');
+  try {
+    return new GhCliPort(issue[1]).getIssueBodySync(number);
+  } catch {
+    throw new Error(`GitHub issue spec unavailable: ${source}; confirm gh authentication and issue access`);
   }
-  if (!ids.length) throw new Error('Spec source has no acceptance criteria');
-  return { source, sha256: hashBytes(source === LOCAL ? text : section), ids, criteria: section };
 }
 
-export function readApprovedSpecSource(changeDir: string, intent: string): ResolvedSpecSource | undefined {
+export const isLocalSource = (source: string) => source === LOCAL;
+export const sourceDigest = (source: string, text: string, section: string) => hashBytes(source === LOCAL ? text : section);
+
+export function resolveSpecSource(changeDir: string, source: string): ResolvedSpecSource {
+  const text = readSpecSourceText(changeDir, source);
+  const { section } = criteriaSectionAt(text);
+  const lines = scanCriteria(section);
+  const bad = lines.find(l => l.problem);
+  if (bad?.problem === 'malformed') throw new Error(MALFORMED_CRITERION);
+  if (bad?.problem === 'duplicate') throw new Error(`Duplicate lightweight criterion: ${bad.id}`);
+  const ids = lines.map(l => l.id!);
+  if (!ids.length) throw new Error('Spec source has no acceptance criteria');
+  return { source, sha256: sourceDigest(source, text, section), ids, criteria: section };
+}
+
+export interface SpecSourceFields {
+  approved: boolean;
+  source: string;
+  expected: string;
+}
+
+/**
+ * The Spec Source binding written in ## Intent Approval, read without resolving the source.
+ * Undefined when the intent names no binding; throws when the binding fields are malformed.
+ */
+export function readSpecSourceFields(intent: string): SpecSourceFields | undefined {
   const approved = approvalSection(intent);
   if (!hasBindingField(approved)) return undefined;
-  if (!approved.some(line => /^Status:[ \t]*APPROVED[ \t]*$/.test(line))) {
-    throw new Error('Lightweight spec source needs an approved intent');
-  }
   const field = (name: string) => {
     const prefix = name + ':';
     const matches = approved.filter(line => line.startsWith(prefix));
     if (matches.length !== 1) throw new Error(`Exactly one ${name} is required inside ## Intent Approval`);
     return matches[0].slice(prefix.length).trim();
   };
+  const isApproved = approved.some(line => /^Status:[ \t]*APPROVED[ \t]*$/.test(line));
+  if (!isApproved) {
+    // a draft is not checked: take the source it names, if it names exactly one
+    const named = approved.filter(line => line.startsWith('Spec Source:'));
+    return { approved: false, source: named.length === 1 ? named[0].slice('Spec Source:'.length).trim() : '', expected: '' };
+  }
   const source = field('Spec Source');
   const expected = field('Spec SHA-256');
   if (!/^[a-f0-9]{64}$/.test(expected)) throw new Error('Spec SHA-256 must be the approved 64-character lowercase digest');
-  const actual = resolveSpecSource(changeDir, source);
-  if (actual.sha256 !== expected) throw new Error('The approved spec source changed; obtain approval for the new digest and rerun verification');
+  return { approved: true, source, expected };
+}
+
+export function readApprovedSpecSource(changeDir: string, intent: string): ResolvedSpecSource | undefined {
+  const fields = readSpecSourceFields(intent);
+  if (!fields) return undefined;
+  if (!fields.approved) throw new Error('Lightweight spec source needs an approved intent');
+  const actual = resolveSpecSource(changeDir, fields.source);
+  if (actual.sha256 !== fields.expected) throw new Error('The approved spec source changed; obtain approval for the new digest and rerun verification');
   return actual;
 }
