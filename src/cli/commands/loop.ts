@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getProjectRoot, getChangeDir, listChanges } from '../utils.js';
-import { runLoop, type LoopBudgets } from '../../loop/controller.js';
+import { planContract, runLoop, type LoopBudgets } from '../../loop/controller.js';
 import { runBounded, safePath, processIdentity } from '../../loop/process.js';
 import { validateLoopConfig, requireTaskRed } from '../../loop/worker.js';
 import { createTaskWorktree, copyTaskFiles } from '../../loop/worktree.js';
@@ -95,8 +95,9 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
       const parentOwner = { pid: process.pid, started: processIdentity(process.pid) };
       if (parallel === 1) return runWorker(worker, { root, changeDir: dir, taskId: id, config, remainingMs, maxTokens, parentOwner }, 'attempt');
       // Parallel attempts each write only in their own worktree; RED, GREEN and gates stay in this one.
-      const task = readPlanJson(dir).tasks.find(t => t.id === id)!;
-      const worktree = createTaskWorktree(root, id);
+      const plan = readPlanJson(dir), task = plan.tasks.find(t => t.id === id)!;
+      const worktree = createTaskWorktree(root, name, id, { planContract: planContract(dir),
+        admit: plan.tasks.flatMap(t => [...t.files, t.test]) });
       const result = await runWorker(worker, { root: worktree.path, redRoot: root, changeDir: dir, taskId: id, config,
         remainingMs, maxTokens, parentOwner }, `attempt-${id}`);
       // A retry reuses the worktree; it goes away once GREEN files are back in the main worktree.
