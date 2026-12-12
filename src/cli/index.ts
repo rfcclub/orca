@@ -29,6 +29,7 @@ import { cmdPropertyProbe } from './commands/property-probe.js';
 import { cmdLoop, cmdLoopWatch } from './commands/loop.js';
 import { readFileSync } from 'node:fs';
 import { getChangeDir } from './utils.js';
+import { cmdCheckContract } from './commands/check-contract.js';
 import { resolveSpecSource } from '../verify/spec-source.js';
 
 const command = process.argv[2];
@@ -72,6 +73,13 @@ switch (command) {
       harness: argumentValue(args, '--harness')?.split(',').map(s => s.trim()).filter(Boolean),
       runnerOutput: args.includes('--runner-output'),
     });
+    break;
+  case 'check-contract':
+    if (!args[0] || args[0].startsWith('--')) {
+      console.error('Usage: orca check-contract <name> [--json] [--resolve-github]');
+      process.exit(1);
+    }
+    process.exitCode = cmdCheckContract(args[0], { json: args.includes('--json'), resolveGithub: args.includes('--resolve-github') });
     break;
   case 'spec-digest': {
     if (args.length !== 2 || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(args[0])) {
@@ -221,6 +229,8 @@ Workflow commands:
                           --base <commit> [--harness tests/helper.ts,vitest.config.ts]
                           Replay identical regression tests at base and current source
                           --runner-output: on failure, print the end of the runner's console (never saved)
+  check-contract <name>   Read-only: list the change's obligations and every spec/mapping problem
+                          [--json] [--resolve-github]; runs no tests and writes nothing
   record-red <name>       Record genuine assertion-failure RED with input bindings
   property-probe <name>   Record isolated mutation outcome (--property, --mutation)
                           --equivalence <review.json>: operator-signed equivalence review
