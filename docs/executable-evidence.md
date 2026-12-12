@@ -236,6 +236,16 @@ into `_` (`CALC-001` is `CALC_001`). Exactly one result must match, so a
 parameterized test (`[Theory]`, `[TestCase]`, `[DataRow]`) with more than one row
 is inconclusive; select a single test.
 
+The test project must build for one target framework: every framework's run
+writes the same TRX file, so the last would hide the others. A `.csproj`, or a
+`Directory.Build.props` or `Directory.Build.targets` between it and the root,
+that sets `<TargetFrameworks>` to a list or a property is refused before
+anything runs, and a run whose build output holds more than one framework folder
+is inconclusive. A selected file that declares a `partial` type is refused too,
+since the adapters report a method by class and name and the method that ran
+could be another part's. Two required IDs may not map to the same reported
+class and method.
+
 RED comes only from an assertion failure. xUnit and NUnit report any other
 exception as `Full.TypeName : message`, and MSTest as `Test method … threw
 exception:`, so those are errors, not RED; MSTest's assertion failures read

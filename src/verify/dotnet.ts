@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
@@ -50,6 +50,30 @@ export function testProjectOf(root: string, test: string): string {
     if (projects.length === 1) return relative(base, join(dir, projects[0])).split('\\').join('/');
     if (dir === base) throw new Error(`no .csproj at or above ${test}`);
   }
+}
+
+/**
+ * The files that make a test project build for more than one target framework: the .csproj itself and any
+ * Directory.Build.props or Directory.Build.targets between it and the root that sets `<TargetFrameworks>` to a list
+ * or to a property. Each framework's run writes the same TRX file, so the last one would hide the others.
+ */
+export function multiTargetFiles(root: string, project: string): string[] {
+  const base = realpathSync(root);
+  const file = join(base, project);
+  const candidates = [file];
+  for (let dir = dirname(file); ; dir = dirname(dir)) {
+    for (const name of ['Directory.Build.props', 'Directory.Build.targets']) candidates.push(join(dir, name));
+    if (dir === base || dirname(dir) === dir) break;
+  }
+  return candidates.filter(f => existsSync(f) && statSync(f).isFile() &&
+    [...readFileSync(f, 'utf8').replace(/<!--[\s\S]*?-->/g, '').matchAll(/<TargetFrameworks\b[^>]*>([^<]*)</g)]
+      .some(m => /[;$@%]/.test(m[1].trim().replace(/;$/, ''))))
+    .map(f => relative(base, f).split('\\').join('/'));
+}
+
+/** True when the file declares a partial type, whose test methods may live in another file the adapters report alike. */
+export function declaresPartialType(source: string): boolean {
+  return /\bpartial\s+(?:class|struct|record)\b/.test(codeOnly(source));
 }
 
 /** Strip comments and string and char literals (verbatim, raw and interpolated too) so only code is read. */
@@ -307,8 +331,13 @@ export function dotnetEvidence(root: string, selection: TestSelection[], report:
         (totals.failed ?? 0) + (totals.error ?? 0) + (totals.timeout ?? 0) + (totals.aborted ?? 0) !== failedTotal + erroredTotal) {
       reasons.push('Reporter assertion totals are inconsistent');
     }
+    const identities: string[] = [];
     for (const selected of selection) {
       const source = readFileSync(selectedFile(root, selected.test), 'utf8');
+      if (declaresPartialType(source)) {
+        reasons.push(`${selected.test} declares a partial type, so Orca cannot bind its results to this file`);
+        continue;
+      }
       const classes = new Set(declaredClasses(source).map(c => c.split('+')[0]));
       const token = idToken(selected.id);
       const matches = cases.filter(c => classes.has(c.className))
@@ -318,6 +347,7 @@ export function dotnetEvidence(root: string, selection: TestSelection[], report:
         continue;
       }
       const [match] = matches;
+      identities.push(`${match.className}\0${match.fullName}`);
       if (match.status === 'passed' && !methodCallsAssertion(source, match.fullName.split(' > ').pop() ?? '')) {
         reasons.push(`${selected.id} passed but its test method calls no assertion Orca can see`);
       }
@@ -325,7 +355,7 @@ export function dotnetEvidence(root: string, selection: TestSelection[], report:
       assertions.push({ id: selected.id, test: selected.test, name: match.fullName, status: match.status, failures: match.failures,
         ...(match.status === 'passed' ? { evidence: 'method-pass' as const } : {}) });
     }
-    if (new Set(assertions.map(a => `${a.test}\0${a.name}`)).size !== assertions.length) {
+    if (new Set(identities).size !== identities.length) {
       reasons.push('An executed assertion was reused for multiple required IDs');
     }
     green = exitCode === 0 && failedTotal === 0 && erroredTotal === 0 && assertions.length === selection.length &&
@@ -353,6 +383,10 @@ export function executeDotnetTests(root: string, selection: TestSelection[]): Ex
   if (selection.some(s => s.property)) throw new Error('property receipts are not supported for tdd.framework dotnet-test');
   const projects = [...new Set(selection.map(s => testProjectOf(root, s.test)))];
   if (projects.length !== 1) throw new Error(`dotnet-test runs one test project at a time; the selection spans ${projects.join(', ')}`);
+  const partial = selection.filter(s => declaresPartialType(readFileSync(selectedFile(root, s.test), 'utf8'))).map(s => s.test);
+  if (partial.length) throw new Error(`dotnet-test cannot bind results to one file: ${partial.join(', ')} declares a partial type`);
+  const multi = multiTargetFiles(root, projects[0]);
+  if (multi.length) throw new Error(`dotnet-test needs a test project with one target framework (<TargetFramework>); ${multi.join(', ')} sets several`);
   const classes = selection.flatMap(s => declaredClasses(readFileSync(selectedFile(root, s.test), 'utf8')).filter(c => !c.includes('+')));
   if (classes.length === 0) throw new Error('the selected .cs files declare no class');
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
@@ -371,6 +405,10 @@ export function executeDotnetTests(root: string, selection: TestSelection[]): Ex
     const report = summarizeTrx(existsSync(trx) ? readFileSync(trx, 'utf8') : null);
     const reasons: string[] = [];
     if (run.error) reasons.push(`Runner failed: ${run.error.message}`);
+    // A framework list that no file above shows (an SDK or a command-line property) still builds one output folder
+    // per framework under the artifacts path.
+    const output = join(temp, 'artifacts', 'bin', basename(projects[0], '.csproj'));
+    if (existsSync(output) && readdirSync(output).length > 1) reasons.push('The test project built for more than one target framework');
     const evidence = dotnetEvidence(root, selection, report, run.status);
     reasons.push(...evidence.reasons);
     if (JSON.stringify(sourceBinding(root)) !== JSON.stringify(source) ||

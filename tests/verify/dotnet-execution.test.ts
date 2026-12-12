@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { declaredClasses, dotnetEvidence, dotnetFilter, failureKind, methodCallsAssertion, summarizeTrx, testProjectOf } from '../../src/verify/dotnet.js';
+import { declaredClasses, declaresPartialType, dotnetEvidence, dotnetFilter, failureKind, methodCallsAssertion, multiTargetFiles, summarizeTrx,
+  testProjectOf } from '../../src/verify/dotnet.js';
 
 const hasDotnet = (() => {
   try { return Number(execFileSync('dotnet', ['--version'], { encoding: 'utf8' }).split('.')[0]) >= 8; } catch { return false; }
@@ -113,6 +114,23 @@ internal sealed class Box<T, U> { }`)).toEqual(['A.B.Outer', 'A.B.Outer+Inner', 
     expect(methodCallsAssertion(source, 'F')).toBe(true);
     expect(methodCallsAssertion(source, 'Missing')).toBe(false);
     expect(methodCallsAssertion(`${source}\nclass Other { public void A() { Assert.True(true); } }`, 'A')).toBe(false);
+  });
+
+  it('sees a partial type and a test project that builds for several target frameworks', () => {
+    expect(declaresPartialType('public partial class CalcTests { }')).toBe(true);
+    expect(declaresPartialType('internal sealed partial record Row(int A);')).toBe(true);
+    expect(declaresPartialType('// partial class Old\npublic class CalcTests { string s = "partial class"; }')).toBe(false);
+    const root = mkdtempSync(join(tmpdir(), 'orca-dotnet-tfm-'));
+    roots.push(root);
+    mkdirSync(join(root, 'tests/Calc.Tests'), { recursive: true });
+    writeFileSync(join(root, PROJECT), XUNIT.replace('<TargetFramework>net8.0</TargetFramework>', '<TargetFrameworks>net8.0;</TargetFrameworks>'));
+    expect(multiTargetFiles(root, PROJECT)).toEqual([]);
+    writeFileSync(join(root, PROJECT), XUNIT.replace('<TargetFramework>net8.0</TargetFramework>',
+      '<!-- <TargetFrameworks>a;b</TargetFrameworks> --><TargetFrameworks>net8.0;net7.0</TargetFrameworks>'));
+    expect(multiTargetFiles(root, PROJECT)).toEqual([PROJECT]);
+    writeFileSync(join(root, PROJECT), XUNIT);
+    writeFileSync(join(root, 'Directory.Build.props'), '<Project><PropertyGroup><TargetFrameworks>$(AllTargets)</TargetFrameworks></PropertyGroup></Project>');
+    expect(multiTargetFiles(root, PROJECT)).toEqual(['Directory.Build.props']);
   });
 
   it('builds a filter for each class and its nested classes, escaping filter operators', () => {
@@ -269,6 +287,29 @@ public class CalcTests {
     await expect(run(root, [{ id: 'CALC-001', test: TEST }, { id: 'x', test: 'tests/Other.Tests/OtherTests.cs' }]))
       .rejects.toThrow(/one test project at a time/);
   });
+
+  it('[CS-011] refuses a project with several target frameworks and keeps a partial test class inconclusive', async () => {
+    const perTarget = xunitClass(`    [Fact] public void CALC_001_adds()
+    {
+#if NET8_0
+        Assert.Equal(5, Calculator.Add(2, 3));
+#else
+        Assert.Equal(6, Calculator.Add(2, 3));
+#endif
+    }`);
+    const multi = project({ [PROJECT]: XUNIT.replace('<TargetFramework>net8.0</TargetFramework>', '<TargetFrameworks>net8.0;net7.0</TargetFrameworks>'),
+      [TEST]: perTarget });
+    await expect(run(multi, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/one target framework .*Calc\.Tests\.csproj sets several/);
+    const props = project({ [TEST]: perTarget,
+      'Directory.Build.props': '<Project><PropertyGroup><TargetFrameworks>net8.0;net7.0</TargetFrameworks></PropertyGroup></Project>' });
+    await expect(run(props, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/Directory\.Build\.props sets several/);
+    // The mapped file holds an overload that asserts; the test the adapter runs is the other part's, which asserts nothing.
+    const msClass = (body: string) => `using Microsoft.VisualStudio.TestTools.UnitTesting;\nusing Calc;\nnamespace Calc.Tests;\n[TestClass]\npublic partial class CalcTests {\n${body}\n}\n`;
+    const partial = project({ [PROJECT]: MSTEST,
+      [TEST]: msClass('    public void CALC_001_adds(int unused) { Assert.AreEqual(5, Calculator.Add(2, 3)); }'),
+      'tests/Calc.Tests/CalcTests.More.cs': msClass('    [TestMethod] public void CALC_001_adds() { }') });
+    await expect(run(partial, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/CalcTests\.cs declares a partial type/);
+  }, 300000);
 
   it('[CS-009] replays a regression test RED at base and GREEN now', async () => {
     const root = project({ 'src/Calc/Calc.cs': calc('return a - b;'), [TEST]: xunitClass('    [Fact] public void Other() { Assert.True(true); }') });
