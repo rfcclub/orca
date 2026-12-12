@@ -129,6 +129,40 @@ describe('#36 escalation from SEAL', () => {
   })
 })
 
+describe('#13 review request record', () => {
+  it('records base, diff, findings, what is not verified and the tests for a REQUEST_REVIEWERS verdict, without the diff', async () => {
+    const { root, change } = project('export const v = 2; // SECRET_DIFF_MARKER\n')
+    const long = 'x'.repeat(2000)
+    await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true,
+      sealReviewFn: async () => ({ verdict: 'ESCALATE_TO_REVIEWER', trust_score: 40, next_action: 'ask',
+        blocking_issues: [{ type: 'SCOPE_RISK', severity: 'MEDIUM', rule_id: 'AX501', evidence: long }],
+        assumptions_detected: ['L2 review not run'] }) })
+    const receipt = latestReceipt(join(change, '.harness/gate-verdicts'))
+    const head = git(root, 'rev-parse', 'HEAD').trim()
+    expect(receipt.applies_to).toEqual({ base: head, diff_sha256: receipt.bound_diff_sha256 })
+    const r = receipt.review_request
+    expect(r.applies_to).toEqual(receipt.applies_to)
+    expect(r.reasons).toHaveLength(1)
+    expect(r.reasons[0]).toMatchObject({ finding: 'SCOPE_RISK', rule_id: 'AX501', severity: 'MEDIUM' })
+    expect(r.reasons[0].evidence.text.length).toBeLessThan(long.length)
+    expect(r.reasons[0].evidence.truncated).toMatchObject({ original_chars: 2000 })
+    expect(r.reasons[0].question).toMatch(/AX501/)
+    expect(r.not_verified).toEqual([{ text: 'L2 review not run' }])
+    expect(r.tests).toEqual([expect.objectContaining({ command: 'npm test', exit_code: 0 })])
+    expect(r.build).toBe('unknown')
+    expect(r.next_action).toMatch(/commit, push and open or update the pull request/)
+    expect(JSON.stringify(r)).not.toContain('SECRET_DIFF_MARKER')
+  })
+
+  it('carries base and diff on every verdict, and a review request only on REQUEST_REVIEWERS', async () => {
+    const { root, change } = project()
+    await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true, sealReviewFn: PASS })
+    const receipt = latestReceipt(join(change, '.harness/gate-verdicts'))
+    expect(receipt.applies_to.base).toMatch(/^[0-9a-f]{40}$/)
+    expect(receipt.review_request).toBeUndefined()
+  })
+})
+
 describe('#37 fail-closed write failure after a SEAL failure', () => {
   it('reports the original SEAL error with the write failure attached, and stays blocked', async () => {
     const { root, change } = project()

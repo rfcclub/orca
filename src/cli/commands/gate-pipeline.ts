@@ -31,7 +31,8 @@ export function cmdGatePipeline(): void {
         if (!code || code.spec_source?.source !== approved.source || code.spec_source.sha256 !== approved.sha256) {
           throw new Error('No code verdict bound to the approved Lightweight spec; rerun gate-code')
         }
-        if (code.verdict !== 'PASS' && code.verdict !== 'PASS_WITH_WARNINGS') {
+        // A review request keeps its verdict once every freshness check below holds; it never ships.
+        if (code.verdict !== 'PASS' && code.verdict !== 'PASS_WITH_WARNINGS' && code.verdict !== 'REQUEST_REVIEWERS') {
           throw new Error(`Lightweight code gate returned ${code.verdict}, not a passing verdict`)
         }
         const headMatches = () => code.bound_head_sha === reviewedCodeHead(changeDir)
