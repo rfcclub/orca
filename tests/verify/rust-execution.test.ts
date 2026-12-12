@@ -51,6 +51,22 @@ const summary = (stdout: string, code: number | null, filter = FILTER) =>
   summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', filter, MANIFEST), exit_code: code, stdout }], filter);
 
 describe('RUST-001 reading test files and output', () => {
+  it('reads nested block comments as comments, so an assert inside one does not count', () => {
+    const tests = declaredTests(`#[test]
+fn hidden() {
+    /* outer /* inner */ assert_eq!(add(2, 3), 5); */
+}
+#[test]
+fn seen() { /* a /* b */ c */ assert!(true); }
+/* /* unclosed */
+#[test]
+fn gone() { assert!(true); }`);
+    expect([...tests.keys()]).toEqual(['hidden', 'seen']);
+    expect(tests.get('hidden')![0].checkLines).toEqual([]);
+    expect(tests.get('hidden')![0].body).not.toMatch(/assert/);
+    expect(tests.get('seen')![0].checkLines).toEqual([6]);
+  });
+
   it('finds #[test] functions with their module path, ignoring comments, strings and helpers', () => {
     const tests = declaredTests(`// #[test] fn fake() {}
 #[test]

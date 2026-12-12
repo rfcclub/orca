@@ -116,10 +116,38 @@ export function rustRunnerIdentity(root: string): { entry: string; sha256: strin
   return { entry, sha256, version };
 }
 
-/** Strip comments, string, raw string and char literals so declarations and macro calls are read from code only. */
+const LITERAL_OR_LINE_COMMENT = /r(#*)"[\s\S]*?"\1|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\\n])'|\/\/[^\n]*/y;
+
+/**
+ * Strip comments, string, raw string and char literals so declarations and macro calls are read from code only.
+ * Rust block comments nest, so `/*` and `*\/` are counted; an unclosed one blanks the rest of the file.
+ */
 function codeOnly(source: string): string {
-  return source.replace(/r(#*)"[\s\S]*?"\1|b?"(?:\\.|[^"\\])*"|b?'(?:\\.|[^'\\\n])'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
-    m => m.replace(/[^\n]/g, ' '));
+  const blank = (text: string) => text.replace(/[^\n]/g, ' ');
+  let out = '';
+  for (let at = 0; at < source.length;) {
+    if (source.startsWith('/*', at)) {
+      let depth = 0;
+      let end = at;
+      while (end < source.length) {
+        if (source.startsWith('/*', end)) { depth++; end += 2; }
+        else if (source.startsWith('*/', end)) { end += 2; if (--depth === 0) break; }
+        else end++;
+      }
+      out += blank(source.slice(at, end));
+      at = end;
+      continue;
+    }
+    LITERAL_OR_LINE_COMMENT.lastIndex = at;
+    const literal = LITERAL_OR_LINE_COMMENT.exec(source);
+    if (literal) {
+      out += blank(literal[0]);
+      at += literal[0].length;
+      continue;
+    }
+    out += source[at++];
+  }
+  return out;
 }
 
 const TEST_DECL = /((?:#\[[^\]]*\]\s*)*)#\[test\]\s*((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?fn\s+([A-Za-z_]\w*)\s*\(\s*\)\s*(->[^{]*)?\{/g;
