@@ -253,6 +253,10 @@ function casesOf(output: string, target: string): { cases: RustCase[]; result: T
   const cases: RustCase[] = [];
   let result: TargetResult | null = null;
   const panics = new Map<string, { at: string; message: string }>();
+  // libtest prints each failed test's captured output under `---- name stdout ----`; a test that returns Err
+  // has `Error: …` there, from std's Termination report, and no panic of its own.
+  const returnedErr = new Set<string>();
+  let section: string | null = null;
   let inBlock = false;
   let blocks = 0;
   const lines = output.split('\n');
@@ -276,8 +280,13 @@ function casesOf(output: string, target: string): { cases: RustCase[]; result: T
       cases.push({ target, name: status[1], status: status[2] === 'ok' ? 'passed' : status[2] === 'FAILED' ? 'failed' : 'ignored', failures: [] });
       continue;
     }
+    const header = /^---- (\S+) stdout ----$/.exec(line);
+    if (header) { section = header[1]; continue; }
+    if (line === 'failures:') { section = null; continue; }
+    if (section !== null && line.startsWith('Error: ')) returnedErr.add(section);
     const panic = /^thread '([^']+)'(?: \(\d+\))? panicked at (\S+):$/.exec(line);
     if (panic) {
+      if (section !== null && panic[1] !== section) throw new Error(`a panic of ${panic[1]} is printed in the output of ${section}`);
       if (panics.has(panic[1])) throw new Error(`test ${panic[1]} panicked twice`);
       panics.set(panic[1], { at: panic[2].split('\\').join('/'), message: (lines[i + 1] ?? '').trimEnd() });
       continue;
@@ -295,7 +304,8 @@ function casesOf(output: string, target: string): { cases: RustCase[]; result: T
     // A failure without a standard assert panic (unwrap, panic!, a Result error) is not an assertion failure.
     // Only the macro's own words: a custom message or the asserted expression can quote any value the test touched.
     const macro = panic ? ASSERT_PANIC.exec(panic.message) : null;
-    if (panic && macro) c.failures = [bounded(`AssertionError: ${panic.at}: ${macro[0].replace(/: $/, '')}`)];
+    // A test that returned Err did not fail at an assert, whatever its output prints that looks like one.
+    if (panic && macro && !returnedErr.has(c.name)) c.failures = [bounded(`AssertionError: ${panic.at}: ${macro[0].replace(/: $/, '')}`)];
     else c.status = 'error';
   }
   return { cases, result };
