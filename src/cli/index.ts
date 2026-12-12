@@ -257,8 +257,12 @@ Optional GitHub issue commands (local intent.md works without GitHub):
   issue draft <n> [--post]  Draft missing sections as tagged lines (needs drafting.provider)
   issue open <n> --name <change>
                           Create the change folder from an approved issue
-  issue create --from-change <name> --shape <bug|enhancement> [--title <t>] [--dry-run]
-                          Create one issue from a change's intent.md (once; never approved)
+  issue create --from-change <name> --shape <bug|enhancement> [--title <t>] [--dry-run] [--public-cleaning=on|off]
+                          Create one issue from a change's intent.md (once; never approved; private text cleaned)
+  issue claim <n>         Claim an approved, unowned issue for the gh login (owner:<login>, status:in-development)
+  issue status <n> <in-development|pr-open|needs-human|done> [--question <q>]
+                          Move a claimed issue; needs-human posts the question and only a human reviewer moves it back
+  issue release <n>       Human reviewer frees a stale claim
   issue init --reviewer <login> [--agent <login>] [--force]
                           Set up a repo: orca labels, workflow, openspec/actors.yaml
   gha run                 GitHub Action entry point (reads the event payload; sets labels/comments)

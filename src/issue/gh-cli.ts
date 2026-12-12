@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'child_process';
 import type { GitHubPort } from './github.js';
-import type { Comment, Issue } from './types.js';
+import type { Comment, Issue, LabelEvent } from './types.js';
 
 /** Runs `gh <args>` and resolves with stdout; rejects with stderr in the message on a non-zero exit. */
 export type GhExec = (args: string[], input?: string) => Promise<string>;
@@ -120,5 +120,18 @@ export class GhCliPort implements GitHubPort {
       if (isNotFound(e)) return null;
       throw e;
     }
+  }
+
+  async listLabelEvents(number: number): Promise<LabelEvent[]> {
+    checkNumber(number);
+    const pages: Array<Array<{ event?: string; label?: { name?: string }; actor?: { login?: string } }>> =
+      JSON.parse(await this.exec(['api', '--paginate', '--slurp', this.api(`issues/${number}/events?per_page=100`)]));
+    return pages.flat()
+      .filter(e => (e.event === 'labeled' || e.event === 'unlabeled') && e.label?.name)
+      .map(e => ({ action: e.event as LabelEvent['action'], label: e.label!.name!, actor: e.actor?.login ?? '' }));
+  }
+
+  async currentLogin(): Promise<string> {
+    return (await this.exec(['api', 'user', '--jq', '.login'])).trim();
   }
 }

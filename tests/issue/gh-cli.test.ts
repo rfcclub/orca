@@ -113,4 +113,23 @@ describe('GhCliPort creation helpers', () => {
     const { port: p } = port([new Error('gh api failed (exit 1): 500 boom')]);
     await expect(p.ensureLabel('x', 'ededed', 'd')).rejects.toThrow(/500/);
   });
+
+  it('lists label events in order and skips other events', async () => {
+    const { port: p, calls } = port([JSON.stringify([[
+      { event: 'labeled', label: { name: 'orca:approved' }, actor: { login: 'github-actions[bot]' } },
+      { event: 'commented', actor: { login: 'alice' } },
+    ], [
+      { event: 'unlabeled', label: { name: 'owner:agent-b' }, actor: { login: 'agent-b' } },
+    ]])]);
+    expect(await p.listLabelEvents(7)).toEqual([
+      { action: 'labeled', label: 'orca:approved', actor: 'github-actions[bot]' },
+      { action: 'unlabeled', label: 'owner:agent-b', actor: 'agent-b' },
+    ]);
+    expect(calls[0].args).toEqual(['api', '--paginate', '--slurp', 'repos/GotakoVN/orca/issues/7/events?per_page=100']);
+  });
+
+  it('reads the current login', async () => {
+    const { port: p } = port(['agent-a\n']);
+    expect(await p.currentLogin()).toBe('agent-a');
+  });
 });
