@@ -2,11 +2,11 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Eight runners are supported, chosen by `tdd.framework` in
+Orca itself. Nine runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
 needs a local Vitest installation), `bun`, `python-unittest`, `junit-maven`,
-`go-test`, `cargo-test`, `dotnet-test` and `cmake-gtest`. Any other value is refused
-before a runner starts.
+`go-test`, `cargo-test`, `dotnet-test`, `cmake-gtest` and `godot-gut`. Any other value is
+refused before a runner starts.
 
 ## Bun
 
@@ -418,6 +418,66 @@ test its name, file, status and the location of each failed check, never the
 message. Build logs and test output are not saved; `orca verify
 --runner-output` shows their end when a run fails. `--base` replay builds the base checkout the same way and
 needs no `node_modules`. Property receipts are refused.
+
+## Godot (GUT)
+
+```yaml
+tdd:
+  framework: godot-gut
+```
+
+Orca runs Godot 4 from `ORCA_GODOT` (an absolute path) or from `PATH` (`godot4`,
+then `godot`) directly, never through a shell. GUT 9.6 or later must be
+installed in the project at `addons/gut`. The receipt binds Godot's real path,
+sha256 and `godot --version`, and GUT's version from `addons/gut/plugin.cfg`
+with a digest of every file in `addons/gut`, so a receipt made with one GUT is
+refused with another. Tested with Godot 4.8 and GUT 9.6.1.
+
+A mapped `test` must be a `.gd` file; the Godot project is the nearest directory
+at or above it that holds `project.godot`, and every selected file must belong
+to the same project. The run works on a private copy of that project, so
+Godot's import cache (`.godot/`) and anything a test writes stay out of the
+repository, and Godot's user data and editor settings go to a private home.
+Orca first runs `godot --headless --import` on the copy, which builds the class
+cache that `extends GutTest` needs, then
+`godot --headless -s res://addons/gut/gut_cmdln.gd -gtest=<files> -gconfig= -gexit`.
+`-gconfig=` and leaving `.gutconfig.json` out of the copy keep the project's GUT
+config, which can name pre- and post-run scripts, from changing the run. Only
+the selected scripts run, with their inner test classes.
+
+An exact `assertion` names the test function (`test_calc_001_adds`), or an
+inner class and its function (`TestAdd > test_adds`). Without one, the function
+name must carry the scenario id as its own token, in any case, with every
+character a GDScript name cannot hold turned into `_` (`CALC-001` matches
+`test_calc_001_adds`). Exactly one test must match, and two required IDs may not
+map to the same test.
+
+Orca adds a GUT post-run hook to the copy that saves GUT's own results, with
+every failure of a test, and every error GUT's error tracker saw. GUT counts
+asserts as they run, so a passing test is GREEN on its own: no
+`tdd.accept_method_pass` is needed, and a test that ran no assert (GUT's
+"risky") is not GREEN. RED comes only from failed asserts (including
+`fail_test`). GUT fails a test with "Unexpected Errors" when an engine error or
+`push_error` happens in it; such a test is an error, not RED, even after a
+failed assert. GUT does not fail a test for an error in `before_each` or
+`after_each`, or for a failed assert in `before_all` or `after_all`; Orca reads
+those from the tracker and the script's assert counts, and any of them makes the
+run inconclusive. An error a test checked with `assert_push_error` or
+`assert_engine_error` is handled and does not count, nor does a warning. A
+pending test, a script that fails to parse (GUT skips it, so its tests never
+run), a GUT error, a failed import or a timeout is inconclusive.
+
+The receipt keeps a summary of GUT's results: each test's script, name, status,
+assert count and a failure line that names only the kind (`AssertionError: GUT
+assert`, or `Error: unexpected engine-2` with the error types GUT listed), never
+the message, and GUT's run totals. The command's `stdout` and `stderr` are saved
+empty; `orca verify --runner-output` shows the end of the console when a run
+fails. `--base` replay runs in the base checkout and needs no `node_modules`.
+Property receipts are refused, and the Seal mutation probe does not run GUT yet.
+
+A test runs inside the same Godot process as GUT and the hook, so a test written
+to forge its result (by rewriting GUT's state or the results file, or quitting
+early) can; the guarantee is parity with the other runners, not more.
 
 ## Assertion mapping
 
