@@ -806,69 +806,80 @@ export async function probePlanTasks<T extends { advisory_notes?: string[]; trus
   let trustDrop = 0
 
   const probeOpts: Array<{ taskId: string; opt: ProbeOpt }> = []
-  for (const task of testTasks) {
-    const testFile = resolve(join(projectRoot, task.test))
-    if (!existsSync(testFile)) {
-      advisory.push(`mutation-probe: ${task.id} — test file not found: ${task.test}`)
-      continue
-    }
-    // The probe runs the project's own configured test runner, not one fixed tool.
-    const runner = probeRunner(projectRoot, testFile)
-    if ('skip' in runner) {
-      advisory.push(`mutation-probe: ${task.id} — not probed: ${runner.skip}`)
-      continue
-    }
-    probeOpts.push({
-      taskId: task.id,
-      opt: {
-        criterion: task.acceptance,
-        test_file: testFile,
-        workdir: projectRoot,
-        cap: 1, // pinned/unpinned is binary — one survivor is already proof, stop probing
-        ...runner,
-      },
-    })
-  }
-  if (probeOpts.length === 0) {
-    return advisory.length === (result.advisory_notes?.length ?? 0)
-      ? { result, probed: false }
-      : { result: { ...result, advisory_notes: advisory }, probed: true }
-  }
-
-  const matchedTaskIds = new Set<string>()
+  // What each probe made outside the project (a build or cache folder) goes once every mutation has run.
+  const cleanups: Array<() => void> = []
   try {
-    const probeResult = await validateWithProbe(spec.content, spec.testLog, spec.diffOutput, probeOpts.map(p => p.opt))
-    for (const issue of probeResult.issues) {
-      if (issue.type !== 'SPEC_UNTESTED') continue // Level-1 issues already counted by Seal.review() itself
-      advisory.push(`mutation-probe: ${issue.evidence}`)
-      trustDrop += issue.trust_deduction ?? 0
+    for (const task of testTasks) {
+      const testFile = resolve(join(projectRoot, task.test))
+      if (!existsSync(testFile)) {
+        advisory.push(`mutation-probe: ${task.id} — test file not found: ${task.test}`)
+        continue
+      }
+      // The probe runs the project's own configured test runner, not one fixed tool.
+      const runner = probeRunner(projectRoot, testFile)
+      if ('skip' in runner) {
+        advisory.push(`mutation-probe: ${task.id} — not probed: ${runner.skip}`)
+        continue
+      }
+      const { cleanup, ...run } = runner
+      if (cleanup) cleanups.push(cleanup)
+      probeOpts.push({
+        taskId: task.id,
+        opt: {
+          criterion: task.acceptance,
+          test_file: testFile,
+          workdir: projectRoot,
+          cap: 1, // pinned/unpinned is binary — one survivor is already proof, stop probing
+          ...run,
+        },
+      })
     }
-    for (const { taskId, opt } of probeOpts) {
-      const entry = probeResult.coverage.find(
-        c => c.pinned !== undefined && c.criterion.includes(opt.criterion.slice(0, 100)),
-      )
-      if (entry) matchedTaskIds.add(taskId)
+    if (probeOpts.length === 0) {
+      return advisory.length === (result.advisory_notes?.length ?? 0)
+        ? { result, probed: false }
+        : { result: { ...result, advisory_notes: advisory }, probed: true }
     }
-  } catch {
-    // validateWithProbe itself failed — every task falls through to the direct fallback below.
-  }
 
-  // Fallback: any task whose criterion text never matched a Level-1 coverage entry (including
-  // every task, if validateWithProbe threw) is probed directly rather than silently dropped.
-  for (const { taskId, opt } of probeOpts) {
-    if (matchedTaskIds.has(taskId)) continue
-    let outcome: ProbeOutcome
+    const matchedTaskIds = new Set<string>()
     try {
-      outcome = await checkTestPinsBehavior(opt)
+      const probeResult = await validateWithProbe(spec.content, spec.testLog, spec.diffOutput, probeOpts.map(p => p.opt))
+      for (const issue of probeResult.issues) {
+        if (issue.type !== 'SPEC_UNTESTED') continue // Level-1 issues already counted by Seal.review() itself
+        advisory.push(`mutation-probe: ${issue.evidence}`)
+        trustDrop += issue.trust_deduction ?? 0
+      }
+      for (const { taskId, opt } of probeOpts) {
+        const entry = probeResult.coverage.find(
+          c => c.pinned !== undefined && c.criterion.includes(opt.criterion.slice(0, 100)),
+        )
+        if (entry) matchedTaskIds.add(taskId)
+      }
     } catch {
-      continue
+      // validateWithProbe itself failed — every task falls through to the direct fallback below.
     }
-    if ('skipped' in outcome && outcome.skipped) continue
-    if ('pinned' in outcome && outcome.pinned === false) {
-      advisory.push(
-        `mutation-probe (fallback — criterion unmatched in spec.md): ${taskId} — test does NOT pin its behavior (SPEC_UNTESTED); ${outcome.survivors.length} survivor(s)`,
-      )
-      trustDrop += 3
+
+    // Fallback: any task whose criterion text never matched a Level-1 coverage entry (including
+    // every task, if validateWithProbe threw) is probed directly rather than silently dropped.
+    for (const { taskId, opt } of probeOpts) {
+      if (matchedTaskIds.has(taskId)) continue
+      let outcome: ProbeOutcome
+      try {
+        outcome = await checkTestPinsBehavior(opt)
+      } catch {
+        continue
+      }
+      if ('skipped' in outcome && outcome.skipped) continue
+      if ('pinned' in outcome && outcome.pinned === false) {
+        advisory.push(
+          `mutation-probe (fallback — criterion unmatched in spec.md): ${taskId} — test does NOT pin its behavior (SPEC_UNTESTED); ${outcome.survivors.length} survivor(s)`,
+        )
+        trustDrop += 3
+      }
+    }
+
+  } finally {
+    for (const cleanup of cleanups) {
+      try { cleanup() } catch { /* a folder that cannot be removed does not change the verdict */ }
     }
   }
 

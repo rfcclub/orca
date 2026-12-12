@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -41,7 +41,12 @@ function project(framework: string | null, files: Record<string, string>): strin
 async function probe(root: string, test: string) {
   const runner = probeRunner(root, join(root, test))
   if ('skip' in runner) throw new Error(runner.skip)
-  return checkTestPinsBehavior({ test_file: join(root, test), workdir: root, ...runner } as never)
+  const { cleanup, ...run } = runner
+  try {
+    return await checkTestPinsBehavior({ test_file: join(root, test), workdir: root, ...run } as never)
+  } finally {
+    cleanup?.()
+  }
 }
 
 describe('probeRunner picks the configured runner', () => {
@@ -85,10 +90,27 @@ describe('probeRunner picks the configured runner', () => {
     if ('skip' in runner) throw new Error(runner.skip)
     expect(runner.run_command[1].slice(0, 5)).toEqual(['test', 'tests/Calc.Tests/Calc.Tests.csproj', '--nologo', '--framework', 'net8.0'])
     expect(runner.run_command[1].at(-1)).toBe('FullyQualifiedName~Calc.Tests.CalcTests.|FullyQualifiedName~Calc.Tests.CalcTests+')
+    // Each probe builds in a private folder of its own, which only its cleanup removes; nothing is built yet.
+    const artifacts = runner.run_command[1][runner.run_command[1].indexOf('--artifacts-path') + 1]
+    expect(artifacts.startsWith(tmpdir())).toBe(true)
+    expect(existsSync(artifacts)).toBe(false)
+    const other = probeRunner(root, join(root, 'tests/Calc.Tests/CalcTests.cs'))
+    if ('skip' in other) throw new Error(other.skip)
+    const otherArtifacts = other.run_command[1][other.run_command[1].indexOf('--artifacts-path') + 1]
+    expect(dirname(otherArtifacts)).not.toBe(dirname(artifacts))
+    runner.cleanup!()
+    expect(existsSync(dirname(artifacts))).toBe(false)
+    expect(existsSync(dirname(otherArtifacts))).toBe(true)
+    other.cleanup!()
+    expect(existsSync(dirname(otherArtifacts))).toBe(false)
+    // A skip leaves no folder behind.
+    const probeFolders = () => readdirSync(tmpdir()).filter(name => name.startsWith('orca-probe-dotnet-')).length
+    const before = probeFolders()
     const multi = project('dotnet-test', { ...files,
       'tests/Calc.Tests/Calc.Tests.csproj': csproj(XUNIT, '<TargetFrameworks>net8.0;net7.0</TargetFrameworks>') })
     expect(probeRunner(multi, join(multi, 'tests/Calc.Tests/CalcTests.cs'))).toEqual({
       skip: 'tests/Calc.Tests/Calc.Tests.csproj evaluates to net8.0, net7.0 target frameworks, not one' })
+    expect(probeFolders()).toBe(before)
     const partial = project('dotnet-test', { ...files, 'tests/Calc.Tests/Calc.Tests.csproj': csproj(XUNIT),
       'tests/Calc.Tests/CalcTests.cs': 'namespace Calc.Tests;\npublic partial class CalcTests { }\n' })
     expect(probeRunner(partial, join(partial, 'tests/Calc.Tests/CalcTests.cs'))).toMatchObject({ skip: expect.stringMatching(/partial type/) })

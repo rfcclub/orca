@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdirSync, rmSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs'
+import { execFileSync } from 'child_process'
+import { dirname, join } from 'path'
 import { tmpdir } from 'os'
 import { probePlanTasks, type ValidateWithProbeFn, type CheckTestPinsBehaviorFn } from '../../src/harness/gate-code.ts'
 import { writePlanJson } from '../../src/harness/plan-json.ts'
@@ -86,6 +87,32 @@ describe('probePlanTasks', () => {
     expect(probed).toBe(true)
     expect(result.trust_score).toBe(95)
     expect(result.advisory_notes?.[0]).toContain('T1 — mutation survived')
+  })
+
+  it.runIf((() => { try { execFileSync('python3', ['--version'], { stdio: 'ignore' }); return true } catch { return false } })())(
+    'removes what a probe made outside the project once every mutation has run, and passes Seal no cleanup', async () => {
+    writeFileSync(join(tmpDir, 'openspec', 'config.yaml'), 'schema: spec-driven\ntdd:\n  framework: python-unittest\n')
+    writeFileSync(join(tmpDir, 'test_thing.py'), 'import unittest\n')
+    writePlan([baseTask({ test: 'test_thing.py' })])
+    let made = ''
+    const seen: Record<string, unknown>[] = []
+    const capture = (opt: unknown) => {
+      const o = opt as Record<string, unknown> & { run_command: [string, string[]] }
+      seen.push(o)
+      const prefix = o.run_command[1].find(a => a.startsWith('pycache_prefix='))!.slice('pycache_prefix='.length)
+      made = dirname(prefix)
+      expect(existsSync(made)).toBe(true)
+    }
+    const validateWithProbe: ValidateWithProbeFn = async (_s, _l, _d, opts) => {
+      for (const opt of opts) capture(opt)
+      return { issues: [], coverage: [] }
+    }
+    const checkTestPinsBehavior: CheckTestPinsBehaviorFn = async opt => { capture(opt); return { pinned: true, survivors: [] } }
+    await probePlanTasks(baseResult, changeDir, specInfo, { validateWithProbe, checkTestPinsBehavior }, tmpDir)
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every(o => !('cleanup' in o))).toBe(true)
+    expect(made).toMatch(/orca-probe-pyc-/)
+    expect(existsSync(made)).toBe(false)
   })
 
   it('unmatched criterion falls back to checkTestPinsBehavior directly, never silently drops', async () => {

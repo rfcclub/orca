@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import { mkdtempSync, readFileSync, realpathSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { frameworkOf } from '../verify/execution.js'
 import { bunBinary } from '../verify/bun.js'
@@ -25,6 +25,8 @@ export type ProbeRunner =
       assertion_evidence?: 'bun' | 'output-text'
       failure_pattern?: RegExp
       timeout_ms?: number
+      /** Removes what this probe made outside the project; the caller runs it once every mutation has run. */
+      cleanup?: () => void
     }
   | { skip: string }
 
@@ -53,12 +55,12 @@ export function goProbe(source: string, file: string): { run: string; failure_pa
  * both. -B only stops writes, so the run also gets an empty pycache_prefix that nothing ever writes to
  * (Python 3.8+, checked here, because an older interpreter ignores the option and would read the cache).
  */
-function pythonProbeArgs(python: string): string[] {
+function pythonProbeArgs(python: string): { args: string[]; cleanup: () => void } {
   const version = execFileSync(python, ['-I', '-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], { encoding: 'utf8' }).trim()
   const [major, minor] = version.split('.').map(Number)
   if (major < 3 || (major === 3 && minor < 8)) throw new Error(`Python ${version} has no pycache_prefix (3.8+ is required)`)
-  const cache = join(mkdtempSync(join(tmpdir(), 'orca-probe-pyc-')), 'empty')
-  return ['-B', '-X', `pycache_prefix=${cache}`]
+  const own = mkdtempSync(join(tmpdir(), 'orca-probe-pyc-'))
+  return { args: ['-B', '-X', `pycache_prefix=${join(own, 'empty')}`], cleanup: () => rmSync(own, { recursive: true, force: true }) }
 }
 /** Surefire prints the assertion's exception class at the start of the failure's stack. */
 const JUNIT_ASSERTION = /^\s*(?:\[ERROR\]\s+)?(?:org\.opentest4j\.AssertionFailedError|java\.lang\.AssertionError|org\.junit\.ComparisonFailure|junit\.framework\.(?:AssertionFailedError|ComparisonFailure))\b/m
@@ -73,8 +75,10 @@ export const DOTNET_ASSERTION = /^\s+Error Message:\r?\n\s+(?:Assert\.\w+\(\) Fa
 
 /**
  * The .NET probe runs the classes the test file declares, in its test project, pinned to the one target framework
- * MSBuild evaluates (a second framework's run could kill a mutation the first one missed), with build output in a
- * temporary folder so nothing lands in the project's bin/ or obj/.
+ * MSBuild evaluates (a second framework's run could kill a mutation the first one missed). Build output goes to a
+ * private temporary folder that belongs to this probe alone: its mutations rebuild there incrementally (each one
+ * rewrites the test file, so MSBuild sees it newer than the last build), no other probe shares it, and `cleanup`
+ * removes it. A skip or an error removes it at once.
  */
 function dotnetProbe(root: string, rel: string): ProbeRunner {
   const source = readFileSync(join(root, rel), 'utf8')
@@ -84,15 +88,26 @@ function dotnetProbe(root: string, rel: string): ProbeRunner {
   const project = testProjectOf(root, rel)
   const { entry } = dotnetRunnerIdentity(root)
   const env = { ...process.env, DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1', MSBUILDDISABLENODEREUSE: '1' }
-  const artifacts = join(mkdtempSync(join(tmpdir(), 'orca-probe-dotnet-')), 'artifacts')
-  const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', project, '-nologo', `-property:ArtifactsPath=${artifacts}`,
-    '-getProperty:TargetFramework', '-getProperty:TargetFrameworks'], { cwd: root, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 }))
-  if (frameworks.length !== 1) return { skip: `${project} evaluates to ${frameworks.length ? frameworks.join(', ') : 'no'} target frameworks, not one` }
-  return {
-    run_command: [entry, ['test', project, '--nologo', '--framework', frameworks[0], '--artifacts-path', artifacts, '--filter', dotnetFilter(classes)]],
-    assertion_evidence: 'output-text',
-    failure_pattern: DOTNET_ASSERTION,
-    timeout_ms: 600_000,
+  const own = mkdtempSync(join(tmpdir(), 'orca-probe-dotnet-'))
+  const cleanup = () => rmSync(own, { recursive: true, force: true })
+  const artifacts = join(own, 'artifacts')
+  try {
+    const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', project, '-nologo', `-property:ArtifactsPath=${artifacts}`,
+      '-getProperty:TargetFramework', '-getProperty:TargetFrameworks'], { cwd: root, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 }))
+    if (frameworks.length !== 1) {
+      cleanup()
+      return { skip: `${project} evaluates to ${frameworks.length ? frameworks.join(', ') : 'no'} target frameworks, not one` }
+    }
+    return {
+      run_command: [entry, ['test', project, '--nologo', '--framework', frameworks[0], '--artifacts-path', artifacts, '--filter', dotnetFilter(classes)]],
+      assertion_evidence: 'output-text',
+      failure_pattern: DOTNET_ASSERTION,
+      timeout_ms: 600_000,
+      cleanup,
+    }
+  } catch (error) {
+    cleanup()
+    throw error
   }
 }
 
@@ -115,11 +130,13 @@ export function probeRunner(root: string, testFile: string): ProbeRunner {
         return { run_command: [bunBinary(), ['test', rel]], assertion_evidence: 'bun' }
       case 'python-unittest': {
         const python = pythonBinary()
+        const { args, cleanup } = pythonProbeArgs(python)
         return {
-          run_command: [python, [...pythonProbeArgs(python), '-m', 'unittest', rel]],
+          run_command: [python, [...args, '-m', 'unittest', rel]],
           assertion_evidence: 'output-text',
           failure_pattern: ASSERTION_ERROR_LINE,
           timeout_ms: 120_000,
+          cleanup,
         }
       }
       case GO_FRAMEWORK: {
