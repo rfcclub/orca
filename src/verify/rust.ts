@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
@@ -21,46 +21,62 @@ export function cargoBinary(platform: NodeJS.Platform = process.platform): strin
   throw new Error(`${name} not found on PATH (set ORCA_CARGO)`);
 }
 
+/** Where cargo keeps downloaded crates and git checkouts; the per-run cargo home links to these so the cache is kept. */
+const realCargoHome = () => process.env.CARGO_HOME || join(homedir(), '.cargo');
+
 /**
- * Plain, stable output: no colour, no progress bar, no backtraces that change the panic text. With a compiler
- * given, cargo is made to call exactly that file: `RUSTC` outranks `build.rustc`, and an empty `RUSTC_WRAPPER` and
- * `RUSTC_WORKSPACE_WRAPPER` turn off any wrapper a `.cargo/config.toml` or the environment names. A target runner
- * from the environment is dropped, so cargo starts the test binary itself; one in a config file is refused before
- * cargo runs (see cargoRunnerConfig).
+ * Plain, stable output: no colour, no progress bar, no backtraces that change the panic text. Every `CARGO_*`
+ * variable, `RUSTFLAGS`, `RUSTDOCFLAGS` and every `RUSTC_*` variable from the environment is dropped, so none can
+ * name a target runner, a linker, compiler flags, a wrapper or a target directory. With a cargo home given, cargo
+ * reads its settings from there: a fresh directory with no config file. With a compiler given, cargo is made to call
+ * exactly that file, with empty `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`.
  */
-const cargoEnv = (rustc?: string) => {
-  const env: NodeJS.ProcessEnv = { ...process.env, CI: 'true', CARGO_TERM_COLOR: 'never', CARGO_TERM_PROGRESS_WHEN: 'never',
-    RUST_BACKTRACE: '0', RUST_TEST_THREADS: '1' };
-  for (const key of Object.keys(env)) if (/^CARGO_TARGET_.+_RUNNER$/i.test(key)) delete env[key];
-  if (rustc) {
-    for (const key of ['CARGO_BUILD_RUSTC', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER']) delete env[key];
-    Object.assign(env, { RUSTC: rustc, RUSTC_WRAPPER: '', RUSTC_WORKSPACE_WRAPPER: '' });
+const cargoEnv = (rustc?: string, home?: string) => {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/^(?:CARGO_|RUSTC_)/i.test(key) || /^(?:RUSTFLAGS|RUSTDOCFLAGS|RUSTC)$/i.test(key)) continue;
+    env[key] = value;
   }
+  Object.assign(env, { CI: 'true', CARGO_TERM_COLOR: 'never', CARGO_TERM_PROGRESS_WHEN: 'never', RUST_BACKTRACE: '0',
+    RUST_TEST_THREADS: '1' });
+  if (home) env.CARGO_HOME = home;
+  else if (process.env.CARGO_HOME) env.CARGO_HOME = process.env.CARGO_HOME;
+  if (rustc) Object.assign(env, { RUSTC: rustc, RUSTC_WRAPPER: '', RUSTC_WORKSPACE_WRAPPER: '' });
   return env;
 };
 
 /**
- * The cargo config files that name a target `runner`, which would start the test binary through another program
- * that can print any result. Cargo reads `.cargo/config.toml` (or `.cargo/config`) in the project root and each
- * directory above it, and in `CARGO_HOME`. A file that mentions a `runner` key anywhere is reported: refusing is
- * safer than reading TOML table scopes here.
+ * Cargo reads `.cargo/config.toml` (or `.cargo/config`) from the directory it starts in and every directory above
+ * it, then from `CARGO_HOME`, and a config can name a target runner, a linker or compiler flags that change what
+ * runs or what it prints. So cargo is started in a fresh empty directory, pointed at the project with
+ * `--manifest-path`, with a fresh cargo home whose `registry` and `git` link to the real cache: no project or user
+ * config is read at all. The config files that would still apply from above the fresh directory are returned, and
+ * the run is refused when there are any. Test binaries still start in the package root, as cargo always does.
  */
-export function cargoRunnerConfig(root: string): string[] {
-  const dirs: string[] = [];
-  for (let dir = root; ; dir = dirname(dir)) {
-    dirs.push(join(dir, '.cargo'));
-    if (dirname(dir) === dir) break;
-  }
-  dirs.push(process.env.CARGO_HOME || join(homedir(), '.cargo'));
-  const found: string[] = [];
-  for (const dir of [...new Set(dirs)]) {
-    for (const name of ['config.toml', 'config']) {
-      const file = join(dir, name);
-      if (!existsSync(file) || !statSync(file).isFile()) continue;
-      if (/(?:^|[\s.{,'"])runner['"]?\s*=/m.test(readFileSync(file, 'utf8'))) found.push(file);
+export function cargoSandbox(): { cwd: string; home: string; config: string[]; cleanup: () => void } {
+  const base = mkdtempSync(join(tmpdir(), 'orca-cargo-'));
+  const cwd = join(base, 'cwd');
+  const home = join(base, 'home');
+  mkdirSync(cwd);
+  mkdirSync(home);
+  for (const name of ['registry', 'git']) {
+    const real = join(realCargoHome(), name);
+    try {
+      mkdirSync(real, { recursive: true });
+      symlinkSync(real, join(home, name), 'dir');
+    } catch {
+      // A cache that cannot be shared only costs a download into the fresh home.
     }
   }
-  return found;
+  const config: string[] = [];
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    for (const name of ['config.toml', 'config']) {
+      const file = join(dir, '.cargo', name);
+      if (existsSync(file)) config.push(file);
+    }
+    if (dirname(dir) === dir) break;
+  }
+  return { cwd, home, config, cleanup: () => rmSync(base, { recursive: true, force: true }) };
 }
 
 /**
@@ -81,12 +97,14 @@ function rustcBinary(root: string, cargo: string): string {
 
 /**
  * The identity a Rust receipt binds: cargo's path and sha256, `cargo -vV`, and the compiler cargo is made to call:
- * its `rustc -vV`, path and sha256. Under rustup cargo is a proxy, and the toolchain it picks for this project
- * (rust-toolchain.toml included) shows in the version texts and the compiler file, not in the proxy's bytes.
+ * its `rustc -vV`, path and sha256. Cargo itself is the toolchain's own `<sysroot>/bin/cargo` when there is one (set
+ * ORCA_CARGO to choose another), so a rustup proxy does not pick a toolchain from the fresh directory cargo starts in.
  */
 function rustToolchain(root: string): { entry: string; sha256: string; version: string; rustc: string } {
-  const entry = cargoBinary();
-  const rustc = rustcBinary(root, entry);
+  const found = cargoBinary();
+  const rustc = rustcBinary(root, found);
+  const own = join(dirname(rustc), basename(found));
+  const entry = process.env.ORCA_CARGO === undefined && existsSync(own) ? realpathSync(own) : found;
   const run = (file: string, args: string[]) => execFileSync(file, args, { cwd: root, encoding: 'utf8', env: cargoEnv(rustc),
     stdio: ['ignore', 'pipe', 'ignore'], timeout: 60000 }).trim();
   const version = `${run(entry, ['-vV'])}\n${run(rustc, ['-vV'])}\nrustc-binary: ${rustc} ${hashBytes(readFileSync(rustc))}`;
@@ -273,9 +291,9 @@ function plan(targets: Target[]): { targets: string[]; filter: string[] } {
 /** One `cargo test --test <target>` run, with its stdout, or the reason it has none (overflow, timeout, spawn error). */
 export interface CargoRun { target: string; args: string[]; exit_code: number | null; stdout: string | null; error?: string }
 
-/** The arguments of the one cargo run for a target and its exact test paths. */
-export function cargoArgs(target: string, names: string[]): string[] {
-  return ['test', '--locked', '--no-fail-fast', '--test', target, '--', '--exact', ...names,
+/** The arguments of the one cargo run for a target and its exact test paths, in the project at `manifest`. */
+export function cargoArgs(target: string, names: string[], manifest: string): string[] {
+  return ['test', '--locked', '--manifest-path', manifest, '--no-fail-fast', '--test', target, '--', '--exact', ...names,
     '--test-threads=1', '--format', 'pretty', '--color', 'never'];
 }
 
@@ -323,8 +341,11 @@ export function rustEvidence(root: string, selection: TestSelection[], report: s
       throw new Error('the report was not made for this selection');
     }
     const byTarget = (name: string) => targets.filter(t => !t.reason && t.target === name).map(t => t.name);
-    if (JSON.stringify(data.runs.map(r => [r.target, r.args])) !==
-        JSON.stringify(expected.targets.map(name => [name, cargoArgs(name, [...new Set(byTarget(name))].sort())]))) {
+    // The manifest path is where the project was when it ran; it must name a Cargo.toml by an absolute path.
+    const manifest = (args: string[]) => (args[2] === '--manifest-path' && isAbsolute(args[3] ?? '') &&
+      basename(args[3]) === 'Cargo.toml' ? args[3] : '');
+    if (JSON.stringify(data.runs.map(r => [r.target, r.args])) !== JSON.stringify(expected.targets.map((name, at) =>
+        [name, cargoArgs(name, [...new Set(byTarget(name))].sort(), manifest(data.runs[at]?.args ?? []))]))) {
       throw new Error('the cargo runs do not match this selection');
     }
     if (combinedExitCode(data.runs.map(r => r.exit_code)) !== exitCode) throw new Error('the exit code does not match the runs');
@@ -375,15 +396,34 @@ export function rustEvidence(root: string, selection: TestSelection[], report: s
   return { assertions, reasons, outcome: reasons.length === 0 ? green ? 'green' : red ? 'red' : 'inconclusive' : 'inconclusive' };
 }
 
+/**
+ * What `cargo metadata` says about the project, checked before any test runs: one package, which is the whole
+ * workspace and lives at the root, and for each selected binary a test target of that name built from
+ * `tests/<name>.rs` itself. Without this a virtual workspace could run another member's test, or a `[[test]]` entry
+ * could build the selected binary from some other file.
+ */
+export function checkCargoMetadata(metadata: string, root: string, targets: string[]): void {
+  const data = JSON.parse(metadata) as { packages?: { manifest_path?: string; targets?: { name?: string; kind?: string[];
+    src_path?: string }[] }[]; workspace_members?: unknown[]; workspace_root?: string };
+  const real = (path: string | undefined) => { try { return path ? realpathSync(path) : ''; } catch { return ''; } };
+  const packages = data.packages ?? [];
+  if (packages.length !== 1 || (data.workspace_members ?? []).length !== 1 || real(data.workspace_root) !== real(root) ||
+      real(packages[0].manifest_path) !== real(join(root, 'Cargo.toml'))) {
+    throw new Error('tdd.framework cargo-test needs a single package at the project root, not a workspace');
+  }
+  for (const name of targets) {
+    const found = (packages[0].targets ?? []).filter(t => t.name === name && (t.kind ?? []).includes('test'));
+    if (found.length !== 1 || real(found[0].src_path) !== real(join(root, 'tests', `${name}.rs`))) {
+      throw new Error(`cargo-test target ${name} is not built from tests/${name}.rs (a [[test]] entry in Cargo.toml changes it)`);
+    }
+  }
+}
+
 /** Runs the selected integration tests through `cargo test --locked` (no shell) and builds a receipt like the others. */
 export function executeCargoTests(root: string, selection: TestSelection[]): ExecutionReceipt {
   if (selection.some(s => s.property)) throw new Error('property receipts are not supported for tdd.framework cargo-test');
   const targets = targetsOf(root, selection);
   if (!existsSync(join(root, 'Cargo.lock'))) throw new Error('tdd.framework cargo-test needs a committed Cargo.lock (cargo runs with --locked)');
-  const runnerConfig = cargoRunnerConfig(root);
-  if (runnerConfig.length) {
-    throw new Error(`tdd.framework cargo-test refuses a cargo target runner, which could report any result: ${runnerConfig.join(', ')}`);
-  }
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const { rustc, ...identity } = rustToolchain(root);
   const runner = { ...identity, node_version: process.version, framework: 'cargo-test' as const };
@@ -391,20 +431,33 @@ export function executeCargoTests(root: string, selection: TestSelection[]): Exe
   const source = sourceBinding(root);
   const { targets: binaries, filter } = plan(targets);
   const byTarget = (name: string) => [...new Set(targets.filter(t => !t.reason && t.target === name).map(t => t.name))].sort();
-  const started_at = new Date().toISOString();
+  const manifest = join(realpathSync(root), 'Cargo.toml');
+  const sandbox = cargoSandbox();
   const runs: CargoRun[] = [];
   let log = '';
-  // One cargo run per test binary, each with its output bounded while it is read, so a test that prints without
-  // end cannot exhaust memory; a run that passes the bound is reported inconclusive and is not parsed.
-  for (const name of filter.length ? binaries : []) {
-    const args = cargoArgs(name, byTarget(name));
-    const result = spawnSync(entry, args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 900000,
-      maxBuffer: OUTPUT_LIMIT, env: cargoEnv(rustc) });
-    const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
-    const error = code === 'ENOBUFS' ? `its output passed the ${OUTPUT_LIMIT / 1024 / 1024} MB limit`
-      : code === 'ETIMEDOUT' ? 'it ran past the time limit' : result.error?.message;
-    runs.push({ target: name, args, exit_code: error ? null : result.status, stdout: error ? null : result.stdout, ...(error ? { error } : {}) });
-    log += `${result.stderr ?? ''}${result.stdout ?? ''}`;
+  const started_at = new Date().toISOString();
+  try {
+    if (sandbox.config.length) {
+      throw new Error(`tdd.framework cargo-test cannot start cargo clear of these config files: ${sandbox.config.join(', ')}`);
+    }
+    const env = cargoEnv(rustc, sandbox.home);
+    checkCargoMetadata(execFileSync(entry, ['metadata', '--format-version', '1', '--no-deps', '--locked', '--manifest-path', manifest],
+      { cwd: sandbox.cwd, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000, maxBuffer: OUTPUT_LIMIT }),
+    root, binaries);
+    // One cargo run per test binary, each with its output bounded while it is read, so a test that prints without
+    // end cannot exhaust memory; a run that passes the bound is reported inconclusive and is not parsed.
+    for (const name of filter.length ? binaries : []) {
+      const args = cargoArgs(name, byTarget(name), manifest);
+      const result = spawnSync(entry, args, { cwd: sandbox.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 900000,
+        maxBuffer: OUTPUT_LIMIT, env });
+      const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+      const error = code === 'ENOBUFS' ? `its output passed the ${OUTPUT_LIMIT / 1024 / 1024} MB limit`
+        : code === 'ETIMEDOUT' ? 'it ran past the time limit' : result.error?.message;
+      runs.push({ target: name, args, exit_code: error ? null : result.status, stdout: error ? null : result.stdout, ...(error ? { error } : {}) });
+      log += `${result.stderr ?? ''}${result.stdout ?? ''}`;
+    }
+  } finally {
+    sandbox.cleanup();
   }
   const report = filter.length ? summarizeCargoTest(runs, filter)
     : JSON.stringify({ targets: [], filter: [], runs: [], results: {}, cases: [] });
@@ -421,7 +474,8 @@ export function executeCargoTests(root: string, selection: TestSelection[]): Exe
   // cargo's output carries panic messages and captured test output, so it stays out of the saved receipt.
   return withDiagnostics({ version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
     source, tests, runner, selection, command: { executable: entry,
-      args: runs.length === 1 ? runs[0].args : runs.length ? ['test', '--locked', '--no-fail-fast'] : [], exit_code: status,
+      args: runs.length === 1 ? runs[0].args : runs.length ? ['test', '--locked', '--manifest-path', manifest, '--no-fail-fast'] : [],
+      exit_code: status,
       stdout: '', stderr: '' }, report, report_sha256: hashBytes(report),
     assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() },
   { stdout: tail(log), stderr: '' });

@@ -216,23 +216,38 @@ tdd:
   framework: cargo-test
 ```
 
-Orca runs `cargo` from `PATH` (or `ORCA_CARGO`, an absolute path) directly,
-never through a shell, from a single package with `Cargo.toml` and a committed
-`Cargo.lock` at its root. It runs with `--locked`, so the lockfile is never
-rewritten, and `target/` must be ignored by Git. Orca asks the `rustc` beside
-cargo (or on `PATH`) for its sysroot from the project root, so a rustup proxy
-resolves `rust-toolchain.toml`, and runs cargo with `RUSTC` set to
+Orca runs cargo directly, never through a shell, on a single package with
+`Cargo.toml` and a committed `Cargo.lock` at its root. It runs with `--locked`,
+so the lockfile is never rewritten, and `target/` must be ignored by Git. Orca
+asks the `rustc` beside cargo on `PATH` for its sysroot from the project root, so
+a rustup proxy resolves `rust-toolchain.toml`, and then runs that toolchain's own
+`<sysroot>/bin/cargo` (or `ORCA_CARGO`, an absolute path) with `RUSTC` set to
 `<sysroot>/bin/rustc` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` set
-empty. Those outrank `build.rustc` and the wrappers a `.cargo/config.toml` or the
-environment names, so the compiler that builds the tests is the one bound. A
-target `runner` would start the test binary through another program that can
-print any result: one from a `CARGO_TARGET_<triple>_RUNNER` variable is dropped,
-and a `.cargo/config.toml` (or `.cargo/config`) in the project root, a directory
-above it or `CARGO_HOME` that sets a `runner` key is refused before cargo runs.
-The receipt binds cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and
-that compiler's path and sha256. Tested with Cargo and rustc 1.97 on the
-stable channel. Stable libtest has no machine-readable output, so Orca reads its plain `--format
-pretty` output. Workspaces with member packages are not supported in this slice.
+empty, so the compiler that builds the tests is the one bound.
+
+A cargo config can change what runs and what it prints: a target `runner`
+starts the test binary through another program, and a `linker` or `rustflags`
+can link a different binary. Orca reads no config at all rather than trying to
+parse one. Cargo finds config files from the directory it starts in upward and
+in `CARGO_HOME`, so Orca starts it in a fresh empty directory with
+`--manifest-path <root>/Cargo.toml` and a fresh `CARGO_HOME` whose `registry` and
+`git` link to the real cache; the project's `.cargo/config.toml`, any above it
+and the user's are never read, and a config file above the fresh directory
+refuses the run. Every `CARGO_*` and `RUSTC_*` variable, `RUSTFLAGS` and
+`RUSTDOCFLAGS` are dropped from the environment. A project that needs a config
+setting to build (a registry mirror, private registry credentials, a linker)
+cannot use this runner yet. Test binaries still start in the package root.
+
+Before any test runs, `cargo metadata --no-deps` must show one package that is
+the whole workspace and lives at the root, and each selected binary must be a
+test target built from `tests/<name>.rs` itself; a workspace with members or a
+`[[test]]` entry that builds the binary from another file is refused. A
+`harness = false` entry on the selected file itself means that file supplies its
+own `main`, which is test code and trusted like any other. The receipt binds
+cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and that
+compiler's path and sha256. Tested with Cargo and rustc 1.97 on the stable
+channel. Stable libtest has no machine-readable output, so Orca reads its plain
+`--format pretty` output.
 
 Only integration tests are supported for now: a mapped `test` must be a file
 directly under `tests/`, and its file name names the test binary
@@ -242,7 +257,7 @@ by their path inside the binary (`inner::deep` for a test in `mod inner`). An
 exact `assertion` is that path. Without one, the path must contain the scenario
 id with each character a Rust name cannot hold turned into `_`, compared without
 case (`CALC-001` matches `fn calc_001_adds()`). Exactly one function must match.
-Orca then runs `cargo test --locked --no-fail-fast --test <binary> -- --exact
+Orca then runs `cargo test --locked --manifest-path <root>/Cargo.toml --no-fail-fast --test <binary> -- --exact
 <paths> --test-threads=1 --format pretty` once for each selected binary, so each
 run's libtest output belongs to that binary. Each run's output is bounded while
 it is read (16 MB per stream); a run that passes the bound or the time limit is
