@@ -196,11 +196,13 @@ is GREEN only when its function body calls `t.Error…`, `t.Fatal…`, `t.Fail�
 or a testify `assert.`/`require.` helper; a check made only in a helper
 function is not seen. That scan is a precondition, not proof that a check ran,
 so each passing Go assertion in the receipt carries `evidence: method-pass`:
-the test function returned without a failure, and nothing more. The receipt
-keeps a summary of the `-json` events (each test's package, name, status and
-`file_test.go:N:` lines of at most 2,000 characters, and each package's result),
-not the event stream itself; the command output is kept as a bounded tail, as
-for the other runners. `--base` replay runs in the base checkout and needs no
+the test function returned without a failure, and nothing more. Such a pass
+is GREEN only under `tdd.accept_method_pass: true`, as for Maven. The receipt
+keeps a summary of the `-json` events (each test's package, name, status, the
+`file_test.go:N` location of each reported check without its message, and each
+package's result), not the event stream itself. The command's `stdout` and
+`stderr` are saved empty, because the events carry everything the tests print;
+`orca verify` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
 
