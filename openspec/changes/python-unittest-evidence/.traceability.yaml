@@ -1,0 +1,17 @@
+scenarios:
+  - scenario: python-runner-passing-assertion
+    test: tests/verify/python-unittest-regression.test.ts
+  - scenario: python-runner-assertion-failure
+    test: tests/verify/python-unittest-regression.test.ts
+  - scenario: python-runner-uncertain-result
+    test: tests/verify/python-unittest-regression.test.ts
+  - scenario: evidence-binding-changed-or-malformed-evidence
+    test: tests/verify/python-unittest-regression.test.ts
+  - scenario: evidence-binding-fresh-acceptance
+    test: tests/verify/python-unittest-regression.test.ts
+  - scenario: workflow-boundaries-unsupported-replay
+    test: tests/verify/python-unittest-regression.test.ts
+  - scenario: workflow-boundaries-unsupported-property
+    test: tests/verify/python-unittest-regression.test.ts
+  - scenario: existing-runners-existing-runner-preservation
+    test: tests/verify/python-unittest-regression.test.ts

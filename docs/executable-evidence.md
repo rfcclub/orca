@@ -1,10 +1,11 @@
 # Executable test evidence
 
-Orca invokes the project's local Vitest runner directly. A local Git repository
-with a HEAD commit and a local Vitest installation are prerequisites. GitHub and
-network access are not required. Two runners are supported, chosen by
+Orca invokes the configured test runner directly. A local Git repository with a
+HEAD commit is required. GitHub and network access are not required. Three
+runners are supported, chosen by
 `tdd.framework` in `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the
-default) and `bun`. Any other value is refused before a runner starts.
+default), `bun`, and `python-unittest`. Vitest also requires a local Vitest
+installation. Any other value is refused before a runner starts.
 
 ## Bun
 
@@ -38,6 +39,49 @@ the guarantee is parity with Vitest, not more.
 Not supported on Bun yet: property receipts and `--base` replay. Both are
 refused with a reason and never fall back to Vitest.
 
+## Python unittest
+
+```yaml
+tdd:
+  framework: python-unittest
+```
+
+Orca runs `python3` from `PATH`, or the absolute path in `ORCA_PYTHON`, without
+a shell and with Python isolated mode (`-I -B`). The interpreter path, bytes,
+and version are bound to the receipt. Test modules can import from the selected
+test directories and the project root. Selection uses an exact
+`ClassName.test_method` in `assertion`, or an `[id]` marker in a test method's
+docstring. The selected file may contain other tests, and the file's tests run
+in the same process.
+
+Orca counts supported standard `unittest.TestCase` assertion helpers inside the
+test method. A genuine helper failure, including one in a subtest, can establish
+RED; setup/teardown failures, runtime errors, skipped or ambiguous tests,
+overridden helpers, and a method without observed assertions are inconclusive.
+Successful subtests count when the selected method observes assertions; a
+skipped or unexpected-error subtest is inconclusive. A swallowed helper failure
+cannot establish GREEN. Context-manager forms of `assertRaises`,
+`assertRaisesRegex`, `assertWarns`, and `assertWarnsRegex` are inconclusive,
+including when the context is constructed without being entered. The callable
+forms can be recognized. Bare `assert`, property receipts, and `--base` replay
+are unsupported in this slice; replay and property requests are explicitly
+refused and never switch runners.
+
+The interpreter executable is pinned; installed libraries, Python's standard
+library, and data accessed outside the source binding are not independently
+hashed by this adapter. A receipt is not proof that external or ignored
+fixtures are unchanged. Keep required fixtures within independently verified
+inputs before treating a result as acceptance evidence.
+
+Python test code is trusted. It runs in the same process as the reporting
+instrumentation and can alter that instrumentation or its report. The receipt
+records the result Orca observed; it does not prove that the test or report is
+honest. The embedded runner script is not separately hashed in the receipt.
+Acceptance reruns the currently installed runner, but cannot establish which
+script produced an earlier receipt. At timeout Orca sends SIGKILL to the direct
+Python child, even if it ignores SIGTERM. This does not promise to terminate
+subprocess descendants or bound when they close inherited pipes.
+
 ## Assertion mapping
 
 The current spec defines the required SHALL/MUST scenario IDs. The conventional
@@ -51,7 +95,8 @@ scenarios:
     assertion: value suite computes a value
 ```
 
-Without `assertion`, exactly one executed test name must contain
+Without `assertion`, exactly one executed test name (or, for Python, method
+docstring) must contain
 `[value-correct]`. Skipped, absent, duplicated, reused or empty assertions do not
 establish GREEN. Unknown YAML IDs do not contribute coverage. YAML `status` is
 ignored by executable verify.
