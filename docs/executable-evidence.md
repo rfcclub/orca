@@ -2,10 +2,10 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Four runners are supported, chosen by `tdd.framework` in
+Orca itself. Five runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
-needs a local Vitest installation), `bun`, `junit-maven` and `go-test`. Any other value is
-refused before a runner starts.
+needs a local Vitest installation), `bun`, `junit-maven`, `go-test` and
+`cargo-test`. Any other value is refused before a runner starts.
 
 ## Bun
 
@@ -121,6 +121,52 @@ not the event stream itself; the command output is kept as a bounded tail, as
 for the other runners. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
+
+## Rust through Cargo
+
+```yaml
+tdd:
+  framework: cargo-test
+```
+
+Orca runs `cargo` from `PATH` (or `ORCA_CARGO`, an absolute path) directly,
+never through a shell, from a single package with `Cargo.toml` and a committed
+`Cargo.lock` at its root. It runs with `--locked`, so the lockfile is never
+rewritten, and `target/` must be ignored by Git. The receipt binds the
+launcher's path and sha256 and the `cargo -vV` and `rustc -vV` texts, both asked
+from the project root. Under rustup the launcher is a proxy, so the toolchain it
+picks for the project, `rust-toolchain.toml` included, is bound through those
+version texts. Tested with Cargo and rustc 1.97 on the stable channel. Stable
+libtest has no machine-readable output, so Orca reads its plain `--format
+pretty` output. Workspaces with member packages are not supported in this slice.
+
+Only integration tests are supported for now: a mapped `test` must be a file
+directly under `tests/`, and its file name names the test binary
+(`tests/calc.rs` is `--test calc`). Unit tests inside `src/` and doc tests are
+refused. Orca reads the file before anything runs and finds `#[test]` functions
+by their path inside the binary (`inner::deep` for a test in `mod inner`). An
+exact `assertion` is that path. Without one, the path must contain the scenario
+id with each character a Rust name cannot hold turned into `_`, compared without
+case (`CALC-001` matches `fn calc_001_adds()`). Exactly one function must match.
+Orca then runs `cargo test --locked --no-fail-fast --test <binary> -- --exact
+<paths> --test-threads=1 --format pretty`, with cargo's output and the test
+binary's output written to one stream, so each result belongs to the binary
+cargo names above it.
+
+RED comes only from the panic text of a standard assert macro:
+`assertion failed: …` from `assert!` without a message, or `assertion \`left ==
+right\` failed` (or `!=`) from `assert_eq!` and `assert_ne!`. Any other panic,
+including `unwrap`, `panic!` and an `assert!` with a custom message (whose text
+cannot be told apart from `panic!`), a failing `Result` return, a compile
+failure, an ignored test and a `#[should_panic]` test are inconclusive. A passing
+test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
+(or a `debug_` form); that scan is a precondition, so each passing Rust
+assertion carries `evidence: method-pass`. The receipt keeps a summary (each
+test's binary, path, status and a panic line of at most 2,000 characters, and
+each binary's totals), not the captured output; the command output is kept as a
+bounded tail. `--base` replay runs in the base checkout and needs no
+`node_modules`. Property receipts are refused. Test code is trusted: a test that
+writes past libtest's capture can print lines that look like results.
 
 ## Assertion mapping
 

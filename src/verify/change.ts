@@ -15,6 +15,7 @@ import { replayTests } from './replay.js';
 import { bunRunnerIdentity } from './bun.js';
 import { mavenRunnerIdentity, MAVEN_FRAMEWORK } from './maven.js';
 import { goRunnerIdentity, GO_FRAMEWORK } from './golang.js';
+import { rustRunnerIdentity, RUST_FRAMEWORK } from './rust.js';
 import { readApprovedSpecSource, type SpecSourceBinding } from './spec-source.js';
 
 const mappingSchema = z.object({
@@ -133,9 +134,10 @@ export function checkChangeEvidence(root: string, changeDir: string, name: strin
       const bun = bunRunnerIdentity();
       if (frameworkOf(root) !== 'bun' || bun.entry !== execution.runner.entry || bun.sha256 !== execution.runner.sha256 ||
           bun.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
-    } else if (execution.runner.framework === MAVEN_FRAMEWORK || execution.runner.framework === GO_FRAMEWORK) {
+    } else if (execution.runner.framework === MAVEN_FRAMEWORK || execution.runner.framework === GO_FRAMEWORK ||
+        execution.runner.framework === RUST_FRAMEWORK) {
       const framework = execution.runner.framework;
-      const identity = framework === MAVEN_FRAMEWORK ? mavenRunnerIdentity() : goRunnerIdentity();
+      const identity = framework === MAVEN_FRAMEWORK ? mavenRunnerIdentity() : framework === GO_FRAMEWORK ? goRunnerIdentity() : rustRunnerIdentity(root);
       if (frameworkOf(root) !== framework || identity.entry !== execution.runner.entry || identity.sha256 !== execution.runner.sha256 ||
           identity.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
     } else {
