@@ -182,6 +182,26 @@ describe('godot-gut hardening', () => {
     expect(godotEvidence(project({ [TEST]: gdTest(ADDS) }, false), [{ id: 'CALC-001', test: TEST }], `${marker}{`, 0).reasons.join()).not.toContain(marker);
   });
 
+  it('[GD-012] reads a saved report only with exactly one GUT results file and one of the fixed error texts', () => {
+    const marker = 'synthetic-private-value-71fa';
+    const root = project({ [TEST]: gdTest(ADDS) }, false);
+    const sel = [{ id: 'CALC-001', test: TEST }];
+    const summary = JSON.parse(summarizeGut(results({ 'res://test/test_calc.gd': { test_calc_001_adds: { status: 'pass', passing: [''] } } })));
+    expect(godotEvidence(root, sel, JSON.stringify(summary), 0).outcome).toBe('green');
+    for (const reports of [0, 2]) {
+      const evidence = godotEvidence(root, sel, JSON.stringify({ ...summary, reports }), 0);
+      expect(evidence.outcome).toBe('inconclusive');
+      expect(evidence.assertions).toEqual([]);
+    }
+    expect(godotEvidence(root, sel, JSON.stringify({ ...summary, reports: 0 }), 0).reasons)
+      .toEqual(['Missing or invalid GUT report: the report holds no GUT results']);
+    const forged = godotEvidence(root, sel, JSON.stringify({ ...summary, error: `${marker} quoted by a parser` }), 0);
+    expect(forged.outcome).toBe('inconclusive');
+    expect(JSON.stringify(forged)).not.toContain(marker);
+    const fixed = godotEvidence(root, sel, summarizeGut(null), 0);
+    expect(fixed.reasons).toEqual(['Missing or invalid GUT report: GUT wrote no results for this run']);
+  });
+
   it('[GD-011] refuses a project that holds a symbolic link, including a linked addon folder, before Godot starts', async () => {
     const outside = mkdtempSync(join(tmpdir(), 'orca-godot-outside-'));
     roots.push(outside);

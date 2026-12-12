@@ -324,7 +324,9 @@ run), a GUT error, a failed import or a timeout is inconclusive.
 The receipt keeps a summary of GUT's results: each test's script, name, status,
 assert count and a failure line that names only the kind (`AssertionError: GUT
 assert`, or `Error: unexpected engine-2` with the error types GUT listed), never
-the message, and GUT's run totals. When a saved receipt is checked, each case's
+the message, and GUT's run totals. When a receipt is checked again, that summary
+must come from exactly one GUT results file, and an error it records must be one
+of Orca's fixed texts. When a saved receipt is checked, each case's
 status, assert count and failure kinds must agree (a passing case needs an
 assert), and a report Orca cannot read is recorded with a fixed message, never
 the parser's, which could quote what it read. The command's `stdout` and `stderr` are saved

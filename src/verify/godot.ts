@@ -190,7 +190,15 @@ function failureKind(text: string): string {
  * report and the receipt's reasons are saved.
  */
 class ReportError extends Error {}
-const fixedMessage = (error: unknown, fallback: string) => error instanceof ReportError ? error.message : fallback;
+
+/**
+ * Every message the summary may save in its `error` field. A saved report is read back when a receipt is checked
+ * again, so only these fixed texts are accepted there and copied into the reasons.
+ */
+const SUMMARY_ERRORS = ['GUT wrote no results for this run', 'GUT results are not valid JSON',
+  'GUT results do not have the shape Orca reads', 'GUT reported a script outside res://', 'GUT results could not be read'] as const;
+const summaryError = (error: unknown) =>
+  error instanceof ReportError && (SUMMARY_ERRORS as readonly string[]).includes(error.message) ? error.message : 'GUT results could not be read';
 
 /** A warning reaches GUT's error tracker too, but GUT never fails a test for one. */
 const isWarning = (type: string) => /warn/i.test(type);
@@ -237,8 +245,8 @@ const caseSchema = z.object({
   failures: z.array(z.string().max(MESSAGE_LIMIT + 20)),
 }).strict();
 const reportSchema = z.object({
-  reports: z.number().int().nonnegative(),
-  error: z.string().max(2000).optional(),
+  reports: z.union([z.literal(0), z.literal(1)]),
+  error: z.enum(SUMMARY_ERRORS).optional(),
   totals: z.record(z.string(), z.number().int()),
   outside: z.array(z.string().max(MESSAGE_LIMIT + 20)),
   cases: z.array(caseSchema),
@@ -255,7 +263,7 @@ export function summarizeGut(json: string | null): string {
     const { cases, totals, outside } = casesOf(json);
     return JSON.stringify({ reports: 1, totals, outside, cases });
   } catch (error) {
-    return JSON.stringify({ reports: json === null ? 0 : 1, error: fixedMessage(error, 'GUT results could not be read'),
+    return JSON.stringify({ reports: json === null ? 0 : 1, error: summaryError(error),
       totals: {}, outside: [], cases: [] });
   }
 }
@@ -274,8 +282,10 @@ export function godotEvidence(root: string, selection: TestSelection[], report: 
     try { data = JSON.parse(report); } catch { throw new ReportError('the report is not valid JSON'); }
     const checked = reportSchema.safeParse(data);
     if (!checked.success) throw new ReportError('the report does not have the shape Orca writes');
-    const { error, cases, totals, outside } = checked.data;
+    const { reports, error, cases, totals, outside } = checked.data;
     if (error) throw new ReportError(error);
+    // One run writes one results file; a verdict needs exactly that one.
+    if (reports !== 1) throw new ReportError('the report holds no GUT results');
     // The live summary only writes consistent cases; a saved report is checked again, since evidence is rebuilt from it.
     const consistent = (c: GodotCase) =>
       c.status === 'passed' ? c.assertions > 0 && c.failures.length === 0
