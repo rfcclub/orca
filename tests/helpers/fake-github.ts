@@ -1,5 +1,5 @@
 import type { GitHubPort } from '../../src/issue/github.js';
-import type { Comment, Issue } from '../../src/issue/types.js';
+import type { Comment, Issue, LabelEvent } from '../../src/issue/types.js';
 
 export class FakeGitHub implements GitHubPort {
   readonly calls: string[] = [];
@@ -11,6 +11,22 @@ export class FakeGitHub implements GitHubPort {
   readonly labelsEnsured: string[] = [];
   readonly created: Array<{ number: number; title: string; body: string; labels: string[] }> = [];
   private failure: Error | null = null;
+  private labelEvents = new Map<number, LabelEvent[]>();
+  /** Who the port acts as; label writes are recorded under this login. */
+  actingAs = 'orca-agent';
+
+  /** Test helper: record a label added by someone else, as GitHub's events would show it. */
+  labelAs(number: number, label: string, actor: string): void {
+    const i = this.issue(number);
+    if (!i.labels.includes(label)) i.labels.push(label);
+    this.event(number, { action: 'labeled', label, actor });
+  }
+
+  private event(number: number, e: LabelEvent): void {
+    const list = this.labelEvents.get(number) ?? [];
+    list.push(e);
+    this.labelEvents.set(number, list);
+  }
 
   addIssue(issue: Issue): void {
     this.issues.set(issue.number, { ...issue, labels: [...issue.labels] });
@@ -62,11 +78,13 @@ export class FakeGitHub implements GitHubPort {
     this.enter(`addLabel:${number}:${label}`);
     const i = this.issue(number);
     if (!i.labels.includes(label)) i.labels.push(label);
+    this.event(number, { action: 'labeled', label, actor: this.actingAs });
   }
 
   async removeLabel(number: number, label: string): Promise<void> {
     this.enter(`removeLabel:${number}:${label}`);
     const i = this.issue(number);
+    if (i.labels.includes(label)) this.event(number, { action: 'unlabeled', label, actor: this.actingAs });
     i.labels = i.labels.filter(l => l !== label);
   }
 
@@ -109,5 +127,15 @@ export class FakeGitHub implements GitHubPort {
   async ensureLabel(name: string, _color: string, _description: string): Promise<void> {
     this.enter(`ensureLabel:${name}`);
     if (!this.labelsEnsured.includes(name)) this.labelsEnsured.push(name);
+  }
+
+  async listLabelEvents(number: number): Promise<LabelEvent[]> {
+    this.enter(`listLabelEvents:${number}`);
+    return (this.labelEvents.get(number) ?? []).map(e => ({ ...e }));
+  }
+
+  async currentLogin(): Promise<string> {
+    this.enter('currentLogin');
+    return this.actingAs;
   }
 }

@@ -24,3 +24,10 @@ export interface Actors {
   /** Logins that are agents but hold no reviewer role (authors only). */
   agents: string[];
 }
+
+/** One label change on an issue, as GitHub's issue events record it. */
+export interface LabelEvent {
+  action: 'labeled' | 'unlabeled';
+  label: string;
+  actor: string;
+}

@@ -1,4 +1,4 @@
-import type { Comment, Issue } from './types.js';
+import type { Comment, Issue, LabelEvent } from './types.js';
 
 /**
  * Every GitHub interaction orca makes goes through this interface so the
@@ -16,4 +16,8 @@ export interface GitHubPort {
   ensureLabel(name: string, color: string, description: string): Promise<void>;
   /** Content of a file on the default branch, or null when it does not exist. */
   readDefaultBranchFile(path: string): Promise<string | null>;
+  /** The issue's label additions and removals, oldest first, with who made each. */
+  listLabelEvents(number: number): Promise<LabelEvent[]>;
+  /** Login of the account the port acts as. */
+  currentLogin(): Promise<string>;
 }
