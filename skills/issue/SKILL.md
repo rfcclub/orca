@@ -17,15 +17,16 @@ A GitHub issue typed `bug` or `enhancement` is the draft intent; a human approve
 ## Create one issue from a change
 
 ```
-orca issue create --from-change <name> --shape <bug|enhancement> [--title "<t>"] [--dry-run] [--repo owner/name]
+orca issue create --from-change <name> --shape <bug|enhancement> [--title "<t>"] [--dry-run] [--public-cleaning=on|off] [--repo owner/name]
 ```
 
-- Reads `openspec/changes/<name>/intent.md`; the body is that text as written. Nothing is filled in.
-- Always run `--dry-run` first: it prints the title, labels and which required sections are missing, with no GitHub call.
+- Reads `openspec/changes/<name>/intent.md`; the body is that text as written, after public cleaning. Nothing is filled in.
+- Public cleaning is on by default (CLI `--public-cleaning=on|off`, config `issue.public_cleaning`). Before any GitHub call it replaces chat attributions and quotes with a neutral sentence that keeps the date and public links, removes message and chat ids, and turns home paths, private directories, private addresses and internal host names into placeholders. If anything private is still detected afterwards, creation fails with the line numbers and nothing is published. Turning it off is explicit and the dry run says so.
+- Always run `--dry-run` first: it prints the title, labels, which required sections are missing, the cleaning diff and the cleaned body, with no GitHub call.
 - A missing section is reported, not fixed: add it to intent.md yourself, from facts the author stated, or leave it. Never invent success criteria or non-goals.
 - Idempotent: the URL is written to `openspec/changes/<name>/.issue`; a second call reports it and creates nothing.
 - The issue carries only the shape label. Never add `orca:approved`; only a human reviewer approves.
-- The intent text becomes public if the repo is public. Check the repo's visibility and that the text has no secrets or private content first.
+- The intent text becomes public if the repo is public. Cleaning catches known patterns only; still check the repo's visibility and that the text has no secrets or private content.
 
 ## Carry an approved issue
 

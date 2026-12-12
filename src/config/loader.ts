@@ -17,11 +17,17 @@ const DraftingConfigSchema = z.object({
   provider: z.string().optional(),
 });
 
+const IssueConfigSchema = z.object({
+  /** Clean private material out of intents before `orca issue create` publishes them. */
+  public_cleaning: z.boolean().default(true),
+});
+
 const OrcaConfigSchema = z.object({
   schema: z.enum(['spec-driven']).default('spec-driven'),
   tdd: TddConfigSchema.optional(),
   intent: IntentConfigSchema.optional(),
   drafting: DraftingConfigSchema.optional(),
+  issue: IssueConfigSchema.optional(),
   context: z.string().default(''),
   rules: z.record(z.string(), z.array(z.string())).default({}),
 });

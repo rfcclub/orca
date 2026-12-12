@@ -128,6 +128,33 @@ describe('cmdIssue create and init', () => {
     expect(out.join('\n')).toContain('already has an issue');
   });
 
+  it('create cleans by default and --public-cleaning=off publishes as written', async () => {
+    const { mkdirSync, writeFileSync } = await import('fs');
+    const intent = `# Intent: c2\n\nLogs in /home/gary/x on 10.0.0.7\n\n${ENH_BODY}`;
+    for (const name of ['c2', 'c3']) {
+      mkdirSync(join(dir, name), { recursive: true });
+      writeFileSync(join(dir, name, 'intent.md'), intent);
+    }
+    await cmdIssue(['create', '--from-change', 'c2', '--shape', 'enhancement'], deps({ publicCleaning: true }));
+    expect(gh.created[0].body).toContain('Logs in <home>/x on <private-address>');
+    await cmdIssue(['create', '--from-change', 'c3', '--shape', 'enhancement', '--public-cleaning=off'], deps({ publicCleaning: true }));
+    expect(gh.created[1].body).toBe(intent);
+  });
+
+  it('create rejects an unknown --public-cleaning value', async () => {
+    await expect(cmdIssue(['create', '--from-change', 'c1', '--shape', 'bug', '--public-cleaning', 'maybe'], deps()))
+      .rejects.toThrow(/expected on or off/);
+  });
+
+  it('create falls back to config issue.public_cleaning when no flag is given', async () => {
+    const { mkdirSync, writeFileSync } = await import('fs');
+    const intent = `# Intent: c4\n\nLogs in /home/gary/x\n\n${ENH_BODY}`;
+    mkdirSync(join(dir, 'c4'), { recursive: true });
+    writeFileSync(join(dir, 'c4', 'intent.md'), intent);
+    await cmdIssue(['create', '--from-change', 'c4', '--shape', 'enhancement'], deps({ publicCleaning: false }));
+    expect(gh.created[0].body).toBe(intent);
+  });
+
   it('create without --from-change or --shape shows the usage', async () => {
     await expect(cmdIssue(['create'], deps())).rejects.toThrow(/--from-change/);
   });
