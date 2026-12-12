@@ -2,10 +2,10 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Six runners are supported, chosen by `tdd.framework` in
+Orca itself. Seven runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
 needs a local Vitest installation), `bun`, `python-unittest`, `junit-maven`,
-`go-test` and `cargo-test`. Any other value is refused before a runner starts.
+`go-test`, `cargo-test` and `dotnet-test`. Any other value is refused before a runner starts.
 
 ## Bun
 
@@ -276,6 +276,52 @@ is shown before libtest's own summary, so any non-blank line after the first
 test makes the run inconclusive. Test code is still trusted beyond that: a test
 that writes past libtest's capture and then exits the process can print lines
 that look like results.
+
+## .NET (dotnet test)
+
+```yaml
+tdd:
+  framework: dotnet-test
+```
+
+Orca runs `dotnet` from `PATH` (or `ORCA_DOTNET`, an absolute path) directly,
+never through a shell. It binds the muxer's real path and sha256 and the SDK
+that `dotnet --version` resolves at the project root, so a `global.json` pin
+counts. The .NET SDK 8 or later is required, because the build goes to a
+temporary `--artifacts-path`: a run leaves no `bin/` or `obj/` in the tree.
+It sets `DOTNET_CLI_TELEMETRY_OPTOUT`, turns off build-server reuse and asks
+for English runner messages. Tested with the .NET 8 SDK and xUnit 2, MSTest 3
+and NUnit 3.
+
+A mapped `test` must be a `.cs` file; the test project is the one `.csproj` in
+the nearest directory at or above it, and every selected file must belong to
+the same project. Orca reads the file for the classes it declares and runs
+`dotnet test <project> --filter FullyQualifiedName~<Class>.|FullyQualifiedName~<Class>+ --logger trx`,
+so other classes do not run. An exact `assertion` names the method (`CALC_001_adds`), or a
+nested class and its method (`Inner > Deep`). Without one, the method name must
+carry the scenario id with every character that a C# name cannot hold turned
+into `_` (`CALC-001` is `CALC_001`). Exactly one result must match, so a
+parameterized test (`[Theory]`, `[TestCase]`, `[DataRow]`) with more than one row
+is inconclusive; select a single test.
+
+RED comes only from an assertion failure. xUnit and NUnit report any other
+exception as `Full.TypeName : message`, and MSTest as `Test method … threw
+exception:`, so those are errors, not RED; MSTest's assertion failures read
+`Assert.X failed.`. A build failure (no TRX report), a skipped test, a timeout or
+an aborted run is inconclusive. No dotnet adapter counts assertions, so a
+passing test is GREEN only when the selected method's body calls `Assert.…`,
+`CollectionAssert.…`, `StringAssert.…` or a FluentAssertions `.Should()`, and
+even then it carries `evidence: method-pass` and needs
+`tdd.accept_method_pass: true`, as for Maven and Go.
+
+The receipt keeps a summary of the TRX report: each result's class, name,
+status, a failure line that names only the kind (`AssertionError: xUnit
+assertion`) or the exception type (`Error: System.InvalidOperationException`),
+never the message, and the run's counters. A TRX file holds failure messages,
+stack traces and captured output, so it is never saved, and the command's
+`stdout` and `stderr` are saved empty; `orca verify --runner-output` shows the
+end of the console when a run fails. `--base` replay runs in the base checkout
+and needs no `node_modules`. Property receipts are refused.
 
 ## Assertion mapping
 

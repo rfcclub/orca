@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
 import { corpusPath } from '../property/corpus-path.js';
 import { MAVEN_FRAMEWORK } from './maven.js';
+import { DOTNET_FRAMEWORK } from './dotnet.js';
 import { GO_FRAMEWORK } from './golang.js';
 import { RUST_FRAMEWORK } from './rust.js';
 
@@ -51,12 +52,13 @@ export function replayTests(root: string, base: string, selection: TestSelection
       const file = corpus ? corpusPath(root, path) : selectedFile(root, path);
       return { path, bytes: existsSync(file) ? readFileSync(file) : null };
     });
-  // Maven, Go and Cargo resolve dependencies from their own caches, so the base needs no node_modules link.
+  // Maven, Go, Cargo and dotnet resolve dependencies from their own caches, so the base needs no node_modules link.
   const framework = frameworkOf(root);
   const maven = framework === MAVEN_FRAMEWORK;
   const go = framework === GO_FRAMEWORK;
   const rust = framework === RUST_FRAMEWORK;
-  const node = !maven && !go && !rust;
+  const dotnet = framework === DOTNET_FRAMEWORK;
+  const node = !maven && !go && !rust && !dotnet;
   const harness = [...new Set(harnessPaths)].map(path => {
     const file = selectedFile(root, path);
     const canonical = relative(root, file);
@@ -66,7 +68,7 @@ export function replayTests(root: string, base: string, selection: TestSelection
         !/^tsconfig(?:\.[\w-]+)?\.json$/.test(canonical)) throw new Error(`Replay harness must be test-only: ${path}`);
     return { path: canonical, bytes: readFileSync(file) };
   });
-  const dependency_root = maven ? 'maven-local-repository' : go ? 'go-module-cache' : rust ? 'cargo-registry'
+  const dependency_root = maven ? 'maven-local-repository' : go ? 'go-module-cache' : rust ? 'cargo-registry' : dotnet ? 'nuget-package-cache'
     : realpathSync(join(root, 'node_modules'));
   const lockfiles = Object.fromEntries(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']
     .map(path => [path, existsSync(join(root, path)) ? hashBytes(readFileSync(join(root, path))) : null]));

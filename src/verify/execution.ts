@@ -11,6 +11,7 @@ import { executePythonTests, pythonEvidence } from './python.js';
 import { executeMavenTests, mavenEvidence, MAVEN_FRAMEWORK } from './maven.js';
 import { executeGoTests, goEvidence, GO_FRAMEWORK } from './golang.js';
 import { executeCargoTests, rustEvidence, RUST_FRAMEWORK } from './rust.js';
+import { dotnetEvidence, DOTNET_FRAMEWORK, executeDotnetTests } from './dotnet.js';
 import { LEGACY_WORKSPACE_DIR } from '../legacy.js';
 
 export interface TestSelection { id: string; test: string; assertion?: string; property?: PropertyContract }
@@ -20,7 +21,7 @@ export interface ExecutionReceipt {
   outcome: 'green' | 'red' | 'inconclusive';
   source: SourceBinding;
   tests: Record<string, string>;
-  runner: { entry: string; sha256: string; version: string; node_version: string; framework?: 'bun' | 'python-unittest' | 'junit-maven' | 'go-test' | 'cargo-test' };
+  runner: { entry: string; sha256: string; version: string; node_version: string; framework?: 'bun' | 'python-unittest' | 'junit-maven' | 'go-test' | 'cargo-test' | 'dotnet-test' };
   selection: TestSelection[];
   command: { executable: string; args: string[]; exit_code: number | null; stdout: string; stderr: string };
   report: string;
@@ -186,8 +187,10 @@ export function validateExecutionReceipt(root: string, receipt: ExecutionReceipt
     const maven = receipt.runner.framework === MAVEN_FRAMEWORK;
     const go = receipt.runner.framework === GO_FRAMEWORK;
     const rust = receipt.runner.framework === RUST_FRAMEWORK;
-    if ((bun || python || maven || go || rust) && receipt.selection.some(s => s.property)) return false;
-    const evidence = (bun ? bunEvidence : python ? pythonEvidence : maven ? mavenEvidence : go ? goEvidence : rust ? rustEvidence : reportEvidence)(root, receipt.selection, receipt.report, receipt.command.exit_code);
+    const dotnet = receipt.runner.framework === DOTNET_FRAMEWORK;
+    if ((bun || python || maven || go || rust || dotnet) && receipt.selection.some(s => s.property)) return false;
+    const evidence = (bun ? bunEvidence : python ? pythonEvidence : maven ? mavenEvidence : go ? goEvidence : rust ? rustEvidence
+      : dotnet ? dotnetEvidence : reportEvidence)(root, receipt.selection, receipt.report, receipt.command.exit_code);
     if (receipt.selection.some(s => s.property) &&
         (receipt.property_report_sha256 !== hashBytes(receipt.property_report ?? '') ||
          propertyEvidence(root, receipt.selection, receipt.property_report ?? '', receipt.property_invocation, receipt.outcome).length)) return false;
@@ -217,7 +220,8 @@ function runTests(root: string, selection: TestSelection[]): ExecutionReceipt {
   if (framework === MAVEN_FRAMEWORK) return executeMavenTests(root, selection);
   if (framework === GO_FRAMEWORK) return executeGoTests(root, selection);
   if (framework === RUST_FRAMEWORK) return executeCargoTests(root, selection);
-  if (framework !== 'vitest') throw new Error(`unsupported tdd.framework '${framework}': executable evidence runs vitest, bun, python-unittest, junit-maven, go-test or cargo-test`);
+  if (framework === DOTNET_FRAMEWORK) return executeDotnetTests(root, selection);
+  if (framework !== 'vitest') throw new Error(`unsupported tdd.framework '${framework}': executable evidence runs vitest, bun, python-unittest, junit-maven, go-test, cargo-test or dotnet-test`);
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const packagePath = createRequire(join(resolve(root), 'package.json')).resolve('vitest/package.json');
   const packageJson = JSON.parse(readFileSync(packagePath, 'utf8'));
