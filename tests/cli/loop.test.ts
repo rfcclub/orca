@@ -187,3 +187,31 @@ it('unsupported driver configuration returns a bounded handoff without starting 
     expect(JSON.parse(readFileSync(join(f.dir, 'plan.json'), 'utf8')).tasks.every((t: any) => t.status === 'pending')).toBe(true);
   } finally { f.clean(); }
 }, 60000);
+
+it('loop CLI finalizes the change when the last open task is an optional one skipped after the others were gated (#17)', async () => {
+  const f = await fixture();
+  try {
+    // T2's value already holds, so its traced scenario passes in verify although its task is skipped.
+    writeFileSync(join(f.root, 'b.js'), 'export const value=3;');
+    execFileSync('git', ['add', 'b.js'], { cwd: f.root });
+    execFileSync('git', ['-c', 'user.name=f', '-c', 'user.email=f@example.invalid', 'commit', '-qm', 'b ready'], { cwd: f.root });
+    const path = join(f.dir, 'plan.json'), plan = JSON.parse(readFileSync(path, 'utf8'));
+    plan.execution = 'dag'; plan.tasks[1].optional = true;
+    writeFileSync(path, JSON.stringify(plan, null, 2) + '\n');
+    const gate = await import(gateModule); expect((await gate.runGatePlan({ changeDir: f.dir })).verdict).toBe('PASS');
+    const args = ['loop', 'toy', '--config', f.configPath, '--max-tasks', '1'];
+    const first = f.run(args);
+    expect(first.status, first.stdout + first.stderr).toBe(2);
+    expect(first.stdout).toContain('Task budget exhausted');
+    const skip = f.run(['task', 'skip', 'toy', 'T2', '--reason', 'value already holds']);
+    expect(skip.status, skip.stdout + skip.stderr).toBe(0);
+    const second = f.run(args);
+    expect(second.status, second.stdout + second.stderr).toBe(0);
+    const state = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
+    expect(state.status).toBe('complete');
+    expect(state.finalized).toBe(true);
+    const events = readFileSync(join(f.dir, '.harness/loop-events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    expect(events.filter(e => e.kind === 'gate').map(e => e.detail.task)).toEqual(['T1', null]);
+    expect(JSON.parse(readFileSync(join(f.dir, '.orca-verify.json'), 'utf8')).execution_verified).toBe(true);
+  } finally { f.clean(); }
+}, 60000);

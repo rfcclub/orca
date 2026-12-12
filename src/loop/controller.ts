@@ -19,6 +19,8 @@ export interface LoopDeps {
   attempt: (id: string, remainingMs: number, maxTokens: number) => Promise<{ status: string; reason?: string }>;
   complete: (id: string) => Promise<void>;
   gate: (id: string) => Promise<string>;
+  /** Close Apply and run the change-level gate when the last open task was skipped after every other task's gate (#17). */
+  finalize?: () => Promise<string>;
   verify: () => Promise<boolean>;
 }
 export interface LoopState {
@@ -26,6 +28,8 @@ export interface LoopState {
   plan_verdict_sha256: string; config_sha256: string; branch: string;
   attempts: Record<string, number>; tokens_reserved: number;
   stages: Record<string, 'apply' | 'complete' | 'gate' | 'done'>;
+  /** True once a change-level gate ran with every task complete or skipped. */
+  finalized?: boolean;
   status: 'running' | 'complete' | 'stopped'; reason?: string; next_command?: string;
 }
 export interface LoopResult { status: 'complete' | 'stopped'; reason?: string; next_command?: string; state?: LoopState }
@@ -34,6 +38,7 @@ const stateSchema = z.object({
   plan_verdict_sha256: z.string(), config_sha256: z.string(), branch: z.string(),
   attempts: z.record(z.string(), z.number().int().nonnegative()), tokens_reserved: z.number().int().nonnegative(),
   stages: z.record(z.string(), z.enum(['apply', 'complete', 'gate', 'done'])),
+  finalized: z.boolean().optional(),
   status: z.enum(['running', 'complete', 'stopped']), reason: z.string().optional(), next_command: z.string().optional(),
 });
 
@@ -47,6 +52,26 @@ export function planContract(dir: string): string {
       assertion: t.assertion, files: t.files, consumes: t.consumes })),
     // Legacy plans hash exactly as before; graph plans also bind execution, edges and optional flags (#17).
     ...(graph === undefined ? {} : { graph }) }));
+}
+/**
+ * Problems with the skip records of a plan's skipped tasks (#17): each needs a reason and must be bound to
+ * the current approved plan contract and plan verdict. Shared by the loop and plan-json finish.
+ */
+export function skipRecordProblems(dir: string): string[] {
+  const plan = readPlanJson(dir);
+  const skipped = plan.tasks.filter(t => t.status === 'skipped');
+  if (!skipped.length) return [];
+  let contract: string, verdictHash: string;
+  try { contract = planContract(dir); verdictHash = planVerdict(dir).hash; }
+  catch (error) { return [`skipped task(s) need a passing plan verdict: ${(error as Error).message}`]; }
+  const problems: string[] = [];
+  for (const t of skipped) {
+    if (!t.skip?.reason?.trim()) problems.push(`${t.id} is marked skipped without a skip record; use orca task skip`);
+    else if (t.skip.plan_contract_sha256 !== contract || t.skip.plan_verdict_sha256 !== verdictHash) {
+      problems.push(`${t.id} has a skip record for a different approved plan; use orca task skip again`);
+    }
+  }
+  return problems;
 }
 export function planVerdictFile(dir: string): { hash: string; bound: string } { return planVerdict(dir); }
 function planVerdict(dir: string): { hash: string; bound: string } {
@@ -139,12 +164,12 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       if (!plan.tasks.length || new Set(plan.tasks.map(t => t.id)).size !== plan.tasks.length) throw new Error('Plan needs unique nonempty tasks');
       const graphErrors = validatePlanGraph(plan);
       if (graphErrors.length) throw new Error(`Invalid plan graph: ${graphErrors.join('; ')}`);
+      const skipProblems = skipRecordProblems(dir);
+      if (skipProblems.length) throw new Error(skipProblems.join('; '));
       const next = nextTask(plan, t => {
         if (state!.stages[t.id] === 'done') return 'done';
         if (t.status === 'skipped') {
-          if (state!.stages[t.id] || t.skip?.plan_contract_sha256 !== state!.plan_contract_sha256 || !t.skip.reason) {
-            throw new Error(`${t.id} is marked skipped without a skip record for this approved plan; use orca task skip`);
-          }
+          if (state!.stages[t.id]) throw new Error(`${t.id} is marked skipped after the loop started it; a started task cannot be skipped`);
           return 'skipped';
         }
         // Resume a task the loop already started before picking a new one; a task completed outside
@@ -155,6 +180,15 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       const task = next.kind === 'task' ? next.task : undefined;
       if (!task) {
         if (plan.tasks.some(t => t.status !== 'complete' && t.status !== 'skipped')) throw new Error('Completed loop state disagrees with plan');
+        if (!state.finalized) {
+          // Reached when the last open task was an optional one skipped after every other task's gate:
+          // no gate saw the whole plan terminal, so Apply is still open and no change-level gate exists.
+          if (!deps.finalize) throw new Error('Final change-level gate required, but this driver cannot run it');
+          const result = await deps.finalize();
+          check(); event('gate', { task: null, verdict: result });
+          if (!['PASS', 'PASS_WITH_WARNINGS'].includes(result)) return stop(`Code gate ${result}`);
+          state.finalized = true; save();
+        }
         if (!await deps.verify()) return stop('Final executable verification failed', `orca verify ${opts.name}`);
         check(); state.status = 'complete'; delete state.reason; delete state.next_command; save(); event('complete', {});
         return { status: 'complete', state };
@@ -188,6 +222,9 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
         const result = await deps.gate(task.id);
         check(); event('gate', { task: task.id, verdict: result });
         if (!['PASS', 'PASS_WITH_WARNINGS'].includes(result)) return stop(`Code gate ${result}`);
+        // The driver gates the whole change when the plan was terminal at this gate; the project lock keeps
+        // a skip from landing in between, so the same check here tells whether that gate was the final one.
+        if (readPlanJson(dir).tasks.every(t => t.status === 'complete' || t.status === 'skipped')) state.finalized = true;
         state.stages[task.id] = 'done'; save();
       }
       count++;
