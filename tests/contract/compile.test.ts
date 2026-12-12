@@ -325,3 +325,12 @@ it('reports a Lightweight criterion without a test once', () => {
   const { result } = p.compile();
   expect(result.diagnostics.filter(d => d.code === 'ORCA_CRITERION_MAPPING_MISSING'), JSON.stringify(result.diagnostics)).toHaveLength(1);
 });
+
+it('reports an unreadable mapping file as a diagnostic instead of throwing', () => {
+  const p = project();
+  p.write('orca/changes/demo/spec.md', standardSpec);
+  mkdirSync(join(p.change, '.traceability.yaml'));
+  const { result } = p.compile();
+  expect(result.contract_valid).toBe(false);
+  expect(result.diagnostics.filter(d => d.code === 'ORCA_MAPPING_FILE_INVALID')).toHaveLength(1);
+});

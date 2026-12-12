@@ -395,7 +395,8 @@ export function compileContract(root: string, changeDir: string, name: string, o
   // ---- mappings
   const trace = join(changeDir, '.traceability.yaml');
   const traceFile = rel(trace);
-  inputs[traceFile] = existsSync(trace) ? hashBytes(readFileSync(trace)) : null;
+  // Read once, inside the handled block below, so an unreadable mapping file becomes a diagnostic, not a crash.
+  inputs[traceFile] = null;
   const mapped = new Set<string>();
   // An entry already diagnosed is not reported again as unmapped by the sweeps after the loop.
   const diagnosed = new Set<string>();
@@ -403,8 +404,10 @@ export function compileContract(root: string, changeDir: string, name: string, o
   if (existsSync(trace)) {
     let entries: unknown[] | undefined;
     try {
+      const bytes = readFileSync(trace);
+      inputs[traceFile] = hashBytes(bytes);
       const data = z.object({ scenarios: z.array(z.unknown()).optional(), mappings: z.array(z.unknown()).optional() })
-        .parse(parseYaml(readFileSync(trace, 'utf8')));
+        .parse(parseYaml(bytes.toString('utf8')));
       entries = data.scenarios ?? data.mappings;
       if (!entries) throw new Error('Traceability needs a scenarios or mappings array');
     } catch (error) {
