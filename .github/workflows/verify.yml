@@ -16,6 +16,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
+      # GoogleTest for the cmake-gtest runner tests; CMake, a C++ compiler, Go, Cargo and Maven come with the image.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtest-dev
       # Godot and GUT for the godot-gut runner tests, from their official GitHub releases, pinned by sha256.
       - name: Install Godot 4.8 and GUT 9.6.1
         run: |
@@ -35,4 +37,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm exec vitest run --maxWorkers=2
+        env:
+          ORCA_REQUIRE_CMAKE_GTEST: '1'
       - run: node dist/cli/index.js verify

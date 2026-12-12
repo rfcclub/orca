@@ -8,6 +8,7 @@ import { MAVEN_FRAMEWORK } from './maven.js';
 import { DOTNET_FRAMEWORK } from './dotnet.js';
 import { GO_FRAMEWORK } from './golang.js';
 import { RUST_FRAMEWORK } from './rust.js';
+import { CPP_FRAMEWORK } from './cpp.js';
 import { GODOT_FRAMEWORK } from './godot.js';
 
 export interface ReplayReceipt {
@@ -53,15 +54,16 @@ export function replayTests(root: string, base: string, selection: TestSelection
       const file = corpus ? corpusPath(root, path) : selectedFile(root, path);
       return { path, bytes: existsSync(file) ? readFileSync(file) : null };
     });
-  // Maven, Go, Cargo and dotnet resolve dependencies from their own caches, and a Godot project carries its addons, so
-  // the base needs no node_modules link.
+  // Maven, Go, Cargo and dotnet resolve dependencies from their own caches, CMake from the system, and a Godot
+  // project carries its addons, so the base needs no node_modules link.
   const framework = frameworkOf(root);
   const maven = framework === MAVEN_FRAMEWORK;
   const go = framework === GO_FRAMEWORK;
   const rust = framework === RUST_FRAMEWORK;
   const dotnet = framework === DOTNET_FRAMEWORK;
+  const cpp = framework === CPP_FRAMEWORK;
   const godot = framework === GODOT_FRAMEWORK;
-  const node = !maven && !go && !rust && !dotnet && !godot;
+  const node = !maven && !go && !rust && !dotnet && !cpp && !godot;
   const harness = [...new Set(harnessPaths)].map(path => {
     const file = selectedFile(root, path);
     const canonical = relative(root, file);
@@ -73,6 +75,7 @@ export function replayTests(root: string, base: string, selection: TestSelection
     return { path: canonical, bytes: readFileSync(file) };
   });
   const dependency_root = maven ? 'maven-local-repository' : go ? 'go-module-cache' : rust ? 'cargo-registry' : dotnet ? 'nuget-package-cache'
+    : cpp ? 'cmake-system-packages'
     : godot ? 'godot-project-addons'
     : realpathSync(join(root, 'node_modules'));
   const lockfiles = Object.fromEntries(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']
