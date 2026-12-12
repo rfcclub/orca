@@ -85,10 +85,13 @@ switch (command) {
   case 'verify-receipt': {
     const expectation = args.includes('--expect') ? argumentValue(args, '--expect') : undefined;
     if (!args[0] || args[0].startsWith('--') || !expectation) {
-      console.error('Usage: orca verify-receipt <receipt.json> --expect <expectation.json> [--json]');
+      console.error('Usage: orca verify-receipt <receipt.json> --expect <expectation.json> [--replay-policy <policy.json>] [--json]');
       process.exit(1);
     }
-    process.exitCode = await cmdVerifyReceipt(args[0], expectation, { json: args.includes('--json') });
+    process.exitCode = await cmdVerifyReceipt(args[0], expectation, {
+      json: args.includes('--json'),
+      replayPolicy: args.includes('--replay-policy') ? argumentValue(args, '--replay-policy') : undefined,
+    });
     break;
   }
   case 'spec-digest': {
@@ -243,6 +246,7 @@ Workflow commands:
                           [--json] [--resolve-github]; runs no tests and writes nothing
   verify-receipt <file>   Read-only: check a Seal agent-execution receipt against a trusted
                           expectation (--expect <expectation.json>) [--json]; exit 0 only if VERIFIED
+                          --replay-policy <policy.json>: re-judge the recorded actions (audit only)
   record-red <name>       Record genuine assertion-failure RED with input bindings
   property-probe <name>   Record isolated mutation outcome (--property, --mutation)
                           --equivalence <review.json>: operator-signed equivalence review

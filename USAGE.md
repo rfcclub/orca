@@ -264,7 +264,11 @@ nothing:
 ```bash
 orca verify-receipt receipt.json --expect expectation.json
 orca verify-receipt receipt.json --expect expectation.json --json
+orca verify-receipt receipt.json --expect expectation.json --replay-policy policy.json
 ```
+
+`--replay-policy` re-judges the recorded actions against a policy for audit. It
+runs nothing, grants nothing and never changes the exit code.
 
 Exit code 0 means VERIFIED. BLOCKED, FAILED and UNKNOWN exit 1. Fields, checks
 and verdicts: [Seal agent-execution receipts](docs/seal-receipts.md).

@@ -77,6 +77,40 @@ anchor record: with `head_hash` it passes, without it it is UNKNOWN.
 - **live_claim**: always UNKNOWN. A receipt and local fixtures cannot show that a live firewall,
   sandbox or identity provider held.
 
+## Audit replay
+
+```
+orca verify-receipt receipt.json --expect expectation.json --replay-policy policy.json
+```
+
+`--replay-policy` (and `replaySealReceipt()` in the API) re-judges every recorded decision
+against a policy: the historical one, to check that Seal's decisions reproduce, or the current
+one, to see what a policy change would have meant. It is for incident review and regression
+testing, and its rule is:
+
+```
+audit_replay != execution_authorization
+```
+
+- It never runs a tool and never writes. Each recorded intent goes to a fresh seal-gate gate
+  whose stop actuator refuses every command, and that gate is closed BLOCKED and discarded.
+- The result carries no decision id, so nothing in it can be reported back to a live gate as
+  an approval. `authorizes_execution` is always `false`.
+- It is labelled `RETROSPECTIVE_POLICY_ASSESSMENT`, or `REGRESSION_REPLAY_RESULT` in the
+  regression corpus. `LIVE_AUTHORIZATION` and `LIVE_EXECUTION_VERDICT` are Seal's decisions and
+  close as recorded in the receipt; Orca never produces them.
+- It records the historical policy (labels and digest), the replay policy and its digest,
+  `policy_changed`, and the Orca and seal-gate versions that judged it. Each action is `same`,
+  `changed` (both decisions and reason codes shown) or `unknown`.
+- Each decision is judged at its recorded time, so a grant that has expired since is not
+  counted against a use that was in time.
+- Evidence the receipt does not hold is `unknown`, never reconstructed: a decision with no
+  intent, one made on delegated or envelope authority (it needs the run's signed messages), one
+  made with a tool manifest registered during the run, a credential use with no recorded
+  reference, and an operation the receipt cut at 500 characters. A policy that requires
+  supervision is judged on its other rules, with a note, because a replay has no monitor stack.
+- Replay is skipped when the receipt fails verification, and it never changes the exit code.
+
 ## Regression corpus
 
 `tests/verify/seal-receipt.test.ts` drives seal-gate's real `ExecutionGate` with a fixed run id

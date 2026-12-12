@@ -56,4 +56,28 @@ describe('orca verify-receipt', () => {
     const r = receipt();
     expect((await fromRoot(r, { intent_id: 'T-1', policy_version: '1', head_hash: r.head_hash })).verdict).toBe('VERIFIED');
   });
+
+  it('SR-204 --replay-policy adds an audit replay that never changes the exit code', async () => {
+    const r = receipt();
+    const [rp, ep] = files(r, { intent_id: 'T-1', policy_version: '1' });
+    const policy = join(roots[roots.length - 1], 'policy.json');
+    writeFileSync(policy, JSON.stringify({ policy_id: 'p', version: '2', task_id: 'T-1', allowed_effects: ['read_local', 'write_local'] }));
+    const out: string[] = [];
+    expect(await cmdVerifyReceipt(rp, ep, { replayPolicy: policy, log: s => out.push(s) })).toBe(1);
+    const text = out.join('\n');
+    expect(text).toContain('RETROSPECTIVE_POLICY_ASSESSMENT (authorizes execution: no)');
+    expect(text).toContain('replayed under p v2 (policy differs)');
+    expect(text).toContain('changed a2: was DENY (EFFECT_NOT_ALLOWED), now ALLOW');
+
+    const json: string[] = [];
+    await cmdVerifyReceipt(rp, ep, { replayPolicy: policy, json: true, log: s => json.push(s) });
+    expect(JSON.parse(json[0]).replay).toMatchObject({ authorizes_execution: false, totals: { same: 1, changed: 1 } });
+
+    const forged = structuredClone(r);
+    (forged.entries[1].body as { decision: string }).decision = 'DENY';
+    const [fp, fe] = files(forged, { intent_id: 'T-1', policy_version: '1' });
+    const skipped: string[] = [];
+    await cmdVerifyReceipt(fp, fe, { replayPolicy: policy, log: s => skipped.push(s) });
+    expect(skipped.join('\n')).toMatch(/replay skipped: the receipt failed verification/);
+  });
 });
