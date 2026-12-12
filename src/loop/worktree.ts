@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { safePath } from './process.js';
@@ -95,7 +95,13 @@ export function createTaskWorktree(root: string, change: string, taskId: string,
   let snapshot: string;
   try {
     const mainIndex = resolve(root, git(root, ['rev-parse', '--git-path', 'index']));
-    if (existsSync(mainIndex)) copyFileSync(mainIndex, index); else git(root, ['read-tree', 'HEAD'], { GIT_INDEX_FILE: index });
+    if (existsSync(mainIndex)) {
+      // Keep the index's own mtime: git re-reads an entry only while it is "racy" (not older than the index file),
+      // so a copy with a fresh mtime hides a same-size edit made in the same second as the last index write.
+      copyFileSync(mainIndex, index);
+      const { atime, mtime } = statSync(mainIndex);
+      utimesSync(index, atime, mtime);
+    } else git(root, ['read-tree', 'HEAD'], { GIT_INDEX_FILE: index });
     git(root, ['add', '-u', '--', '.'], { GIT_INDEX_FILE: index });
     const admitted = [...new Set(owner.admit)].filter(file => {
       const full = safePath(root, resolve(root, file));

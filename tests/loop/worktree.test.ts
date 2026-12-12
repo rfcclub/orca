@@ -42,6 +42,21 @@ describe('task worktrees', () => {
     } finally { r.clean(); }
   });
 
+  it('sees a same-size edit made in the same second as the commit, even when the snapshot starts a second later', async () => {
+    // Git skips re-reading a file whose stat matches its index entry unless the entry is "racy" (not older than
+    // the index file itself). A copied index with a fresh mtime made such an edit invisible to `git add -u`.
+    while (Date.now() % 1000 > 300) await new Promise(r => setTimeout(r, 20));
+    const r = repo();
+    try {
+      const { createTaskWorktree } = await import(worktreePath);
+      writeFileSync(join(r.root, 'src/a.js'), 'export const a = 1;');          // same size as the committed text
+      await new Promise(done => setTimeout(done, 1100));
+      const wt = createTaskWorktree(r.root, 'toy', 'T1', owner());
+      expect(readFileSync(join(wt.path, 'src/a.js'), 'utf8')).toBe('export const a = 1;');
+      wt.remove();
+    } finally { r.clean(); }
+  });
+
   it('refuses, and keeps, a pre-existing branch it did not make', async () => {
     const r = repo();
     try {
