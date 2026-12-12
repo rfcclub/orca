@@ -128,8 +128,23 @@ describe('task worktrees', () => {
       const gitDir = git(r.root, 'rev-parse', '--absolute-git-dir');
       const stray = join(gitDir, 'orca-worktrees/toy/T2');
       mkdirSync(stray, { recursive: true }); writeFileSync(join(stray, 'keep.txt'), 'not ours');
-      expect(() => createTaskWorktree(r.root, 'toy', 'T2', owner())).toThrow(/not a git worktree orca loop can account for/);
+      expect(() => createTaskWorktree(r.root, 'toy', 'T2', owner())).toThrow(/not a task worktree orca loop can account for/);
       expect(readFileSync(join(stray, 'keep.txt'), 'utf8')).toBe('not ours');
+    } finally { r.clean(); }
+  });
+
+  it('keeps an unrelated registered worktree at the reserved path, with its files and branch', async () => {
+    const r = repo();
+    try {
+      const { createTaskWorktree } = await import(worktreePath);
+      const gitDir = git(r.root, 'rev-parse', '--absolute-git-dir');
+      const reserved = join(gitDir, 'orca-worktrees/toy/T1');
+      mkdirSync(join(gitDir, 'orca-worktrees/toy'), { recursive: true });
+      git(r.root, 'worktree', 'add', '--quiet', '-b', 'someone-else', reserved, 'HEAD');
+      writeFileSync(join(reserved, 'wip.txt'), 'uncommitted work');
+      expect(() => createTaskWorktree(r.root, 'toy', 'T1', owner())).toThrow(/not a task worktree orca loop can account for/);
+      expect(readFileSync(join(reserved, 'wip.txt'), 'utf8')).toBe('uncommitted work');
+      expect(git(r.root, 'branch', '--list', 'someone-else')).toContain('someone-else');
     } finally { r.clean(); }
   });
 });

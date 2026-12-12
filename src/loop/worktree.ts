@@ -46,16 +46,23 @@ export function createTaskWorktree(root: string, change: string, taskId: string,
     ? git(root, ['rev-parse', '--verify', `refs/heads/${branch}`]) : undefined;
   const ours = !!record && record.branch === branch && record.change === change && record.task === taskId &&
     branchExists && tip() === record.snapshot;
-  const registered = () => git(root, ['worktree', 'list', '--porcelain']).split('\n')
-    .some(line => line === `worktree ${path}` || (existsSync(path) && line === `worktree ${realpathSync(path)}`));
+  // The registered worktree at our path, as `git worktree list --porcelain` describes it.
+  const entry = () => {
+    const paths = existsSync(path) ? [path, realpathSync(path)] : [path];
+    return git(root, ['worktree', 'list', '--porcelain']).split(/\n\n+/).map(block => block.split('\n'))
+      .find(lines => paths.some(candidate => lines[0] === `worktree ${candidate}`));
+  };
   const removeAt = (snapshot: string | undefined) => () => {
     const current = tip();
     if (current !== undefined && current !== snapshot) {
       throw new Error(`Branch ${branch} has commits orca loop did not make; it is kept, so review it, then delete it and rerun`);
     }
     if (existsSync(path)) {
-      // Only a worktree git still has registered here is ours to remove; anything else at the path is kept.
-      if (!registered()) throw new Error(`${path} is not a git worktree orca loop can account for; it is kept, so check it, then delete it and rerun`);
+      // Registration is not ownership: only our branch, checked out at the recorded snapshot, is ours to remove.
+      const lines = entry();
+      if (!lines || snapshot === undefined || !lines.includes(`HEAD ${snapshot}`) || !lines.includes(`branch refs/heads/${branch}`)) {
+        throw new Error(`${path} is not a task worktree orca loop can account for; it is kept, so check it, then delete it and rerun`);
+      }
       try { git(root, ['worktree', 'remove', '--force', path]); } catch (error) {
         throw new Error(`Could not remove task worktree ${path}; it is kept: ${(error as Error).message.split('\n')[0]}`);
       }
