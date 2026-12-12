@@ -170,6 +170,16 @@ fn calc_002_helper() { check(add(2, 3)); }`) }, null);
     const returnedErr = rustEvidence(root, sel, summary(captured([...panicLines, 'Error: "nope"']), 101), 101);
     expect(returnedErr.outcome).toBe('inconclusive');
     expect(returnedErr.reasons.join()).not.toMatch(/AssertionError/);
+    // Printing `failures:` does not end the section, so std's Err report that follows is still read.
+    const fakeEnd = rustEvidence(root, sel, summary(captured([...panicLines, 'failures:', 'Error: "nope"']), 101), 101);
+    expect(fakeEnd.outcome).toBe('inconclusive');
+    expect(fakeEnd.reasons.join()).not.toMatch(/AssertionError/);
+    // A header printed by test code, for this test again or for one that did not fail, is refused.
+    for (const name of ['calc_001_adds', 'calc_002_other']) {
+      const moved = rustEvidence(root, sel, summary(captured([...panicLines, `---- ${name} stdout ----`, 'Error: "nope"']), 101), 101);
+      expect(moved.outcome, name).toBe('inconclusive');
+      expect(moved.reasons.join(), name).toMatch(new RegExp(`output section for ${name} is not the one`));
+    }
     const elsewhere = rustEvidence(root, sel, summary(captured(["thread 'other' panicked at tests/calc.rs:5:5:", 'assertion `left == right` failed']), 101), 101);
     expect(elsewhere.outcome).toBe('inconclusive');
     expect(elsewhere.reasons.join()).toMatch(/a panic of other is printed in the output of calc_001_adds/);
