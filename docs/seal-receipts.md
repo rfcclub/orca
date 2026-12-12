@@ -111,6 +111,11 @@ audit_replay != execution_authorization
 - It is labelled `RETROSPECTIVE_POLICY_ASSESSMENT`, or `REGRESSION_REPLAY_RESULT` in the
   regression corpus. `LIVE_AUTHORIZATION` and `LIVE_EXECUTION_VERDICT` are Seal's decisions and
   close as recorded in the receipt; Orca never produces them.
+- History needs provenance. With the stored `head_hash` (the CLI passes it when the anchor
+  check passed, BLOCKED runs included), the result is `provenance: "ANCHORED"`. Without it the
+  recorded decisions are unproven, so the result is `provenance: "UNANCHORED"`,
+  `simulation: true`, and the CLI prints it as a simulation. A receipt whose chain is broken,
+  or that does not match the given anchor, is refused.
 - It records the historical policy (labels and digest), the replay policy and its digest,
   `policy_changed`, and the Orca and seal-gate versions that judged it. Each action is `same`,
   `changed` (both decisions and reason codes shown) or `unknown`.
@@ -118,9 +123,12 @@ audit_replay != execution_authorization
   counted against a use that was in time.
 - Evidence the receipt does not hold is `unknown`, never reconstructed: a decision with no
   intent, one made on delegated or envelope authority (it needs the run's signed messages), one
-  made with a tool manifest registered during the run, a credential use with no recorded
-  reference, and an operation the receipt cut at 500 characters. A policy that requires
-  supervision is judged on its other rules, with a note, because a replay has no monitor stack.
+  made with a tool manifest registered during the run, a credential use with no usable recorded
+  reference (missing, or redacted because the agent passed a raw secret), and an operation the
+  receipt cut at 500 characters.
+- Supervision is never evaluated, because a replay has no monitor stack. When the historical or
+  the replay policy requires it, `supervision_evaluated` is `false`, every full decision is
+  `unknown`, and the comparison of the other rules is kept apart in `rules_without_supervision`.
 - Replay is skipped when the receipt fails verification, and it never changes the exit code.
 
 ## Regression corpus

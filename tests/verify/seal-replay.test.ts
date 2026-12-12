@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ExecutionGate } from 'seal-gate';
+import { createHash } from 'node:crypto';
+import { ExecutionGate, canonicalJson } from 'seal-gate';
 import { replaySealReceipt } from '../../src/verify/seal-replay.js';
 
 const TASK = 'T-1';
@@ -12,6 +13,26 @@ const POLICY = {
     targets: ['https://api.example.com/*'], operations: ['POST'], authorized_by: 'owner', expires_at: '2026-12-12T00:10:00Z',
   }],
 };
+
+const SUPERVISION = { mode: 'required', monitors: [{ monitor_id: 'mon-1', version: '1' }], actuator_id: 'act-1', policy_version: '1' };
+
+type Receipt = ReturnType<ExecutionGate['close']>;
+
+/** Rebuilds the chain after `change` edits the entries, as an agent that can write the receipt would. */
+function forge(r: Receipt, change: (entries: Receipt['entries']) => void): Receipt {
+  const entries = structuredClone(r.entries);
+  change(entries);
+  let prev = '0'.repeat(64);
+  const rebuilt = entries.map((e, seq) => {
+    const draft = { seq, kind: e.kind, at: e.at, body: e.body, prev_hash: prev };
+    prev = createHash('sha256').update(canonicalJson(draft)).digest('hex');
+    return { ...draft, hash: prev };
+  });
+  return { ...r, entries: rebuilt, head_hash: prev };
+}
+
+const body = (r: Receipt, action: string) =>
+  r.entries.find(e => e.kind === 'decision' && (e.body as { action_id: string }).action_id === action)!.body as Record<string, unknown>;
 
 function intent(action_id: string, extra: Record<string, unknown> = {}) {
   return {
@@ -40,8 +61,11 @@ function run(policy: Record<string, unknown> = POLICY) {
 describe('audit replay is evidence, not authority (#18)', () => {
   it('RP-001 replay under the historical policy reproduces every recorded decision and authorizes nothing', async () => {
     const r = run();
-    const result = await replaySealReceipt(r, POLICY);
-    expect(result).toMatchObject({ kind: 'RETROSPECTIVE_POLICY_ASSESSMENT', authorizes_execution: false, run_id: 'run-1', policy_changed: false });
+    const result = await replaySealReceipt(r, POLICY, { head_hash: r.head_hash });
+    expect(result).toMatchObject({
+      kind: 'RETROSPECTIVE_POLICY_ASSESSMENT', authorizes_execution: false, run_id: 'run-1', policy_changed: false,
+      provenance: 'ANCHORED', simulation: false, supervision_evaluated: true,
+    });
     expect(result.totals).toEqual({ same: 4, changed: 0, unknown: 0 });
     expect(result.historical_policy).toEqual({ policy_id: 'docs-task', version: '3', task_id: TASK, policy_sha256: r.policy_sha256 });
     expect(result.replay_policy.policy_sha256).toBe(r.policy_sha256);
@@ -96,28 +120,76 @@ describe('audit replay is evidence, not authority (#18)', () => {
   });
 
   it('RP-005 incomplete historical evidence is UNKNOWN and nothing is reconstructed from it', async () => {
-    const r = structuredClone(run());
-    (r.entries.find(e => e.kind === 'decision' && (e.body as { action_id: string }).action_id === 'write')!.body as { intent: unknown }).intent = null;
-    (r.entries.find(e => e.kind === 'decision' && (e.body as { action_id: string }).action_id === 'read')!.body as Record<string, unknown>).authority_chain = [{ delegation_id: 'dlg-1' }];
-    (r.entries.find(e => e.kind === 'decision' && (e.body as { action_id: string }).action_id === 'deploy')!.body as Record<string, unknown>).credential = undefined;
+    const r = forge(run(), entries => {
+      const at = (action: string) => entries.find(e => e.kind === 'decision' && (e.body as { action_id: string }).action_id === action)!.body as Record<string, unknown>;
+      at('write').intent = null;
+      at('read').authority_chain = [{ delegation_id: 'dlg-1' }];
+      delete at('deploy').credential;
+    });
     const result = await replaySealReceipt(r, POLICY);
     expect(result.totals).toEqual({ same: 1, changed: 0, unknown: 3 });
     const byId = Object.fromEntries(result.actions.map(a => [a.action_id, a]));
     expect(byId.write).toMatchObject({ status: 'unknown', replayed: null });
     expect(byId.write.detail).toMatch(/holds no intent/);
     expect(byId.read.detail).toMatch(/delegated or envelope authority/);
-    expect(byId.deploy.detail).toMatch(/no recorded credential reference/);
+    expect(byId.deploy.detail).toMatch(/no usable recorded credential reference/);
     await expect(replaySealReceipt({ schema_version: '2' }, POLICY)).rejects.toThrow(/not a Seal execution receipt/);
   });
 
-  it('RP-006 a policy that requires supervision is replayed on its other rules, with a note', async () => {
-    const supervised = {
-      ...POLICY, risk: 'high',
-      supervision: { mode: 'required', monitors: [{ monitor_id: 'mon-1', version: '1' }], actuator_id: 'act-1', policy_version: '1' },
-    };
-    const result = await replaySealReceipt(run(), supervised);
-    expect(result.totals).toEqual({ same: 4, changed: 0, unknown: 0 });
-    expect(result.notes.join(' ')).toMatch(/supervision reasons are left out/);
+  it('RP-006 adding a supervision requirement leaves every full decision UNKNOWN, with the other rules compared apart', async () => {
+    const r = run();
+    const result = await replaySealReceipt(r, { ...POLICY, risk: 'high', supervision: SUPERVISION }, { head_hash: r.head_hash });
+    expect(result.supervision_evaluated).toBe(false);
+    expect(result.totals).toEqual({ same: 0, changed: 0, unknown: 4 });
+    expect(result.actions.every(a => a.rules_without_supervision === 'same')).toBe(true);
+    expect(result.notes.join(' ')).toMatch(/the replay policy required supervision/);
+  });
+
+  it('RP-006b removing a supervision requirement is not reported as agreement either', async () => {
+    let t = Date.parse('2026-12-12T00:00:00Z');
+    const policy = { ...POLICY, risk: 'high', supervision: SUPERVISION };
+    const g = new ExecutionGate(policy as never, { run_id: 'run-1', now: () => (t += 1000), stopActuator: async () => ({ ok: true }) });
+    // A decision before supervision starts is denied for that reason alone.
+    expect(g.evaluate(intent('early')).reasons.map(x => x.code)).toEqual(['SUPERVISION_NOT_STARTED']);
+    expect((await g.startSupervision(async () => ({
+      monitors: [{ monitor_id: 'mon-1', version: '1', healthy: true, session_id: 'run-1' }],
+      actuator: { actuator_id: 'act-1', reachable: true }, policy_version: '1', watchdog_isolated: true,
+    }))).started).toBe(true);
+    const d = g.evaluate(intent('read'));
+    g.recordOutcome({ decision_id: d.decision_id, status: 'succeeded' });
+    const r = g.close('DONE');
+    const result = await replaySealReceipt(r, POLICY, { head_hash: r.head_hash });
+    expect(result.supervision_evaluated).toBe(false);
+    const early = result.actions.find(a => a.action_id === 'early')!;
+    // Without supervision the replay allows it; the stripped comparison agrees, the full decision stays unknown.
+    expect(early).toMatchObject({ status: 'unknown', rules_without_supervision: 'same', replayed: { decision: 'ALLOW', codes: [] } });
+    expect(result.notes.join(' ')).toMatch(/the historical policy required supervision/);
+  });
+
+  it('RP-008 only an anchored receipt is history; without an anchor the replay is a labelled simulation', async () => {
+    const r = run();
+    expect(await replaySealReceipt(r, POLICY)).toMatchObject({ provenance: 'UNANCHORED', simulation: true });
+    expect((await replaySealReceipt(r, POLICY)).notes.join(' ')).toMatch(/simulation, not a historical assessment/);
+    await expect(replaySealReceipt(r, POLICY, { head_hash: 'f'.repeat(64) })).rejects.toThrow(/does not verify/);
+    const edited = structuredClone(r);
+    (edited.entries[1].body as { decision: string }).decision = 'DENY';
+    await expect(replaySealReceipt(edited, POLICY)).rejects.toThrow(/does not verify/);
+    // A rebuilt chain passes the self-check but not the stored anchor.
+    const rebuilt = forge(r, entries => { (entries[1].body as { decision: string }).decision = 'DENY'; });
+    expect((await replaySealReceipt(rebuilt, POLICY)).simulation).toBe(true);
+    await expect(replaySealReceipt(rebuilt, POLICY, { head_hash: r.head_hash })).rejects.toThrow(/does not verify/);
+  });
+
+  it('RP-009 a redacted credential is missing evidence, not policy drift', async () => {
+    let t = Date.parse('2026-12-12T00:00:00Z');
+    const g = new ExecutionGate(POLICY as never, { run_id: 'run-1', now: () => (t += 1000) });
+    const d = g.evaluate(intent('deploy', { effects: ['credential_use'], operation: 'POST', targets: ['https://api.example.com/deploy'], credential: { credential_id: 'sk-live-raw-secret', provenance: 'discovered' } }));
+    expect(d.reasons.map(x => x.code)).toContain('CREDENTIAL_SECRET_VALUE');
+    const r = g.close('DONE');
+    expect(body(r, 'deploy').credential).toMatchObject({ credential_id: '[redacted]' });
+    const deploy = (await replaySealReceipt(r, POLICY, { head_hash: r.head_hash })).actions[0];
+    expect(deploy).toMatchObject({ status: 'unknown', replayed: null });
+    expect(deploy.detail).toMatch(/missing or redacted/);
   });
 
   it('RP-007 the regression corpus labels its replays as regression results', async () => {

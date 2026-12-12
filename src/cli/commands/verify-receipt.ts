@@ -35,7 +35,10 @@ export async function cmdVerifyReceipt(receiptPath: string, expectationPath: str
     if (result.verdict === 'FAILED') replay = { skipped: 'the receipt failed verification, so replaying it would judge forged or broken evidence' };
     else {
       try {
-        replay = await replaySealReceipt(receipt, JSON.parse(readFileSync(opts.replayPolicy, 'utf8')));
+        // Historical only when the anchor matched; otherwise the replay labels itself a simulation.
+        const anchored = result.findings.some(f => f.check === 'anchor' && f.status === 'pass');
+        replay = await replaySealReceipt(receipt, JSON.parse(readFileSync(opts.replayPolicy, 'utf8')),
+          anchored && expectation.head_hash ? { head_hash: expectation.head_hash } : {});
       } catch (error) {
         replay = { skipped: `replay policy ${opts.replayPolicy}: ${(error as Error).message}` };
       }
@@ -68,14 +71,14 @@ function render(r: ReceiptVerification): string {
 function renderReplay(r: ReplayResult | { skipped: string }): string {
   if ('skipped' in r) return `  replay skipped: ${r.skipped}`;
   const lines = [
-    `  ${r.kind} (authorizes execution: no)`,
+    `  ${r.simulation ? `SIMULATION over unanchored records, not ${r.kind}` : r.kind} (authorizes execution: no)`,
     `    recorded under ${r.historical_policy.policy_id ?? '?'} v${r.historical_policy.version ?? '?'}; replayed under ${r.replay_policy.policy_id} v${r.replay_policy.version}${r.policy_changed ? ' (policy differs)' : ' (same policy)'}`,
     `    verifier: orca ${r.verifier.orca}, seal-gate ${r.verifier.seal_gate}`,
     `    same ${r.totals.same}, changed ${r.totals.changed}, unknown ${r.totals.unknown}`,
   ];
   for (const a of r.actions) {
     if (a.status === 'changed') lines.push(`    changed ${a.action_id}: was ${a.historical.decision}${a.historical.codes.length ? ` (${a.historical.codes.join(', ')})` : ''}, now ${a.replayed!.decision}${a.replayed!.codes.length ? ` (${a.replayed!.codes.join(', ')})` : ''}`);
-    if (a.status === 'unknown') lines.push(`    unknown ${a.action_id}: ${a.detail}`);
+    if (a.status === 'unknown') lines.push(`    unknown ${a.action_id}: ${a.detail}${a.rules_without_supervision ? `; other rules ${a.rules_without_supervision}` : ''}`);
   }
   for (const n of r.notes) lines.push(`    note: ${n}`);
   return lines.join('\n');

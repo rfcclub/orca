@@ -66,19 +66,25 @@ describe('orca verify-receipt', () => {
 
   it('SR-204 --replay-policy adds an audit replay that never changes the exit code', async () => {
     const r = receipt();
-    const [rp, ep] = files(r, { intent_id: 'T-1', policy_version: '1' });
+    const [rp, ep] = files(r, full(r));
     const policy = join(roots[roots.length - 1], 'policy.json');
     writeFileSync(policy, JSON.stringify({ policy_id: 'p', version: '2', task_id: 'T-1', allowed_effects: ['read_local', 'write_local'] }));
     const out: string[] = [];
-    expect(await cmdVerifyReceipt(rp, ep, { replayPolicy: policy, log: s => out.push(s) })).toBe(1);
+    expect(await cmdVerifyReceipt(rp, ep, { replayPolicy: policy, log: s => out.push(s) })).toBe(0);
     const text = out.join('\n');
-    expect(text).toContain('RETROSPECTIVE_POLICY_ASSESSMENT (authorizes execution: no)');
+    expect(text).toContain('  RETROSPECTIVE_POLICY_ASSESSMENT (authorizes execution: no)');
     expect(text).toContain('replayed under p v2 (policy differs)');
     expect(text).toContain('changed a2: was DENY (EFFECT_NOT_ALLOWED), now ALLOW');
 
     const json: string[] = [];
     await cmdVerifyReceipt(rp, ep, { replayPolicy: policy, json: true, log: s => json.push(s) });
-    expect(JSON.parse(json[0]).replay).toMatchObject({ authorizes_execution: false, totals: { same: 1, changed: 1 } });
+    expect(JSON.parse(json[0]).replay).toMatchObject({ authorizes_execution: false, provenance: 'ANCHORED', totals: { same: 1, changed: 1 } });
+
+    // Without the stored head hash the same replay is labelled a simulation.
+    const [up, ue] = files(r, { intent_id: 'T-1', policy_version: '1' });
+    const sim: string[] = [];
+    expect(await cmdVerifyReceipt(up, ue, { replayPolicy: policy, log: s => sim.push(s) })).toBe(1);
+    expect(sim.join('\n')).toContain('SIMULATION over unanchored records, not RETROSPECTIVE_POLICY_ASSESSMENT');
 
     const forged = structuredClone(r);
     (forged.entries[1].body as { decision: string }).decision = 'DENY';
