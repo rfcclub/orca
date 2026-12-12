@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
 import { corpusPath } from '../property/corpus-path.js';
+import { MAVEN_FRAMEWORK } from './maven.js';
 
 export interface ReplayReceipt {
   version: 1;
@@ -48,15 +49,17 @@ export function replayTests(root: string, base: string, selection: TestSelection
       const file = corpus ? corpusPath(root, path) : selectedFile(root, path);
       return { path, bytes: existsSync(file) ? readFileSync(file) : null };
     });
+  // A Maven project resolves dependencies from the local repository, so the base needs no node_modules link.
+  const maven = frameworkOf(root) === MAVEN_FRAMEWORK;
   const harness = [...new Set(harnessPaths)].map(path => {
     const file = selectedFile(root, path);
     const canonical = relative(root, file);
-    if (!/^(tests|test|__tests__)\//.test(canonical) &&
+    if (!/^(tests|test|__tests__)\//.test(canonical) && !(maven && /^src\/test\//.test(canonical)) &&
         !/^(vitest|vite)\.config\.[cm]?[jt]s$/.test(canonical) &&
         !/^tsconfig(?:\.[\w-]+)?\.json$/.test(canonical)) throw new Error(`Replay harness must be test-only: ${path}`);
     return { path: canonical, bytes: readFileSync(file) };
   });
-  const dependency_root = realpathSync(join(root, 'node_modules'));
+  const dependency_root = maven ? 'maven-local-repository' : realpathSync(join(root, 'node_modules'));
   const lockfiles = Object.fromEntries(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']
     .map(path => [path, existsSync(join(root, path)) ? hashBytes(readFileSync(join(root, path))) : null]));
   const head = executeTests(root, selection);
@@ -83,8 +86,10 @@ export function replayTests(root: string, base: string, selection: TestSelection
         if (existsSync(file)) rmSync(file);
       }
     }
-    rmSync(join(checkout, 'node_modules'), { recursive: true, force: true });
-    symlinkSync(dependency_root, join(checkout, 'node_modules'), 'dir');
+    if (!maven) {
+      rmSync(join(checkout, 'node_modules'), { recursive: true, force: true });
+      symlinkSync(dependency_root, join(checkout, 'node_modules'), 'dir');
+    }
     const baseline = executeTests(checkout, baseSelection);
     const reasons: string[] = [];
     if (frameworkOf(checkout) !== frameworkOf(root)) reasons.push('Base/head test framework differs');

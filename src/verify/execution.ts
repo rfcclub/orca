@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { propertyEvidence, type PropertyContract } from '../property/evidence.js';
 import { bunEvidence, executeBunTests } from './bun.js';
 import { executePythonTests, pythonEvidence } from './python.js';
+import { executeMavenTests, mavenEvidence, MAVEN_FRAMEWORK } from './maven.js';
 import { LEGACY_WORKSPACE_DIR } from '../legacy.js';
 
 export interface TestSelection { id: string; test: string; assertion?: string; property?: PropertyContract }
@@ -17,7 +18,7 @@ export interface ExecutionReceipt {
   outcome: 'green' | 'red' | 'inconclusive';
   source: SourceBinding;
   tests: Record<string, string>;
-  runner: { entry: string; sha256: string; version: string; node_version: string; framework?: 'bun' | 'python-unittest' };
+  runner: { entry: string; sha256: string; version: string; node_version: string; framework?: 'bun' | 'python-unittest' | 'junit-maven' };
   selection: TestSelection[];
   command: { executable: string; args: string[]; exit_code: number | null; stdout: string; stderr: string };
   report: string;
@@ -137,8 +138,9 @@ export function validateExecutionReceipt(root: string, receipt: ExecutionReceipt
     if (receipt.version !== 1 || receipt.report_sha256 !== hashBytes(receipt.report) || receipt.reasons.length) return false;
     const bun = receipt.runner.framework === 'bun';
     const python = receipt.runner.framework === 'python-unittest';
-    if ((bun || python) && receipt.selection.some(s => s.property)) return false;
-    const evidence = (bun ? bunEvidence : python ? pythonEvidence : reportEvidence)(root, receipt.selection, receipt.report, receipt.command.exit_code);
+    const maven = receipt.runner.framework === MAVEN_FRAMEWORK;
+    if ((bun || python || maven) && receipt.selection.some(s => s.property)) return false;
+    const evidence = (bun ? bunEvidence : python ? pythonEvidence : maven ? mavenEvidence : reportEvidence)(root, receipt.selection, receipt.report, receipt.command.exit_code);
     if (receipt.selection.some(s => s.property) &&
         (receipt.property_report_sha256 !== hashBytes(receipt.property_report ?? '') ||
          propertyEvidence(root, receipt.selection, receipt.property_report ?? '', receipt.property_invocation, receipt.outcome).length)) return false;
@@ -155,7 +157,8 @@ export function executeTests(root: string, selection: TestSelection[]): Executio
   const framework = frameworkOf(root);
   if (framework === 'bun') return executeBunTests(root, selection);
   if (framework === 'python-unittest') return executePythonTests(root, selection);
-  if (framework !== 'vitest') throw new Error(`unsupported tdd.framework '${framework}': executable evidence runs vitest, bun or python-unittest`);
+  if (framework === MAVEN_FRAMEWORK) return executeMavenTests(root, selection);
+  if (framework !== 'vitest') throw new Error(`unsupported tdd.framework '${framework}': executable evidence runs vitest, bun, python-unittest or junit-maven`);
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const packagePath = createRequire(join(resolve(root), 'package.json')).resolve('vitest/package.json');
   const packageJson = JSON.parse(readFileSync(packagePath, 'utf8'));
