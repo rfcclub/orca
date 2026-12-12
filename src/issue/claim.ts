@@ -24,11 +24,13 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const ownersOf = (labels: string[]) => labels.filter(l => l.startsWith(OWNER_PREFIX)).map(l => l.slice(OWNER_PREFIX.length));
 
 export type ClaimResult =
-  | { claimed: true }
+  | { claimed: true; status: IssueStatus | null }
   | { claimed: false; reason: 'not-approved' | 'approval-not-trusted' | 'taken' | 'retry'; owner?: string; detail: string };
 
+/** Who added the label as it is now: the latest event for it must be `labeled`, or nobody is known. */
 function lastLabeler(events: LabelEvent[], label: string): string | undefined {
-  return [...events].reverse().find(e => e.action === 'labeled' && e.label === label)?.actor;
+  const last = [...events].reverse().find(e => e.label === label);
+  return last?.action === 'labeled' ? last.actor : undefined;
 }
 
 /**
@@ -54,7 +56,7 @@ export function currentOwnerLabel(events: LabelEvent[], present: string[]): stri
  */
 function approvalTrusted(events: LabelEvent[], actors: Actors, author: string, agent: string, botLogin: string): string | null {
   const actor = lastLabeler(events, APPROVED_LABEL);
-  if (!actor) return 'no record of who added orca:approved';
+  if (!actor) return 'the label events do not show who added the current orca:approved (they can lag); retry later';
   if (same(actor, agent)) return `orca:approved was added by @${actor}, the agent that is claiming`;
   if (same(actor, botLogin)) return null;
   const decision = decideApproval({ approver: actor, authors: [author, agent], actors });
@@ -108,7 +110,9 @@ export async function claimIssue(input: { port: GitHubPort; number: number; agen
   const after = await port.getIssue(number);
   const present = after.labels.filter(l => l.startsWith(OWNER_PREFIX));
   if (present.length > 1 || !present.includes(mine)) {
-    const winner = present.includes(mine) ? currentOwnerLabel(await port.listLabelEvents(number), present) : undefined;
+    // our label already gone means the winner took it back for us; with one owner left, that is the winner
+    const winner = present.includes(mine) ? currentOwnerLabel(await port.listLabelEvents(number), present)
+      : present.length === 1 ? present[0] : undefined;
     if (winner !== mine) {
       if (present.includes(mine)) await port.removeLabel(number, mine);
       if (!winner) {
@@ -117,10 +121,15 @@ export async function claimIssue(input: { port: GitHubPort; number: number; agen
       const owner = winner.slice(OWNER_PREFIX.length);
       return { claimed: false, reason: 'taken', owner, detail: `#${number} was claimed by ${owner} first` };
     }
+    // the winner leaves exactly one owner: a rival that lost but stopped before taking its label back
+    for (const other of present) if (other !== mine) await port.removeLabel(number, other);
   }
-  if (!owned) await replaceStatus(port, number, after.labels, 'in-development');
-  else if (!after.labels.some(l => STATUS_LABELS.includes(l))) await replaceStatus(port, number, after.labels, 'in-development');
-  return { claimed: true };
+  const existing = STATUSES.find(st => after.labels.includes(statusLabel(st)));
+  if (!owned || !existing) {
+    await replaceStatus(port, number, after.labels, 'in-development');
+    return { claimed: true, status: 'in-development' };
+  }
+  return { claimed: true, status: existing };
 }
 
 /**
@@ -129,7 +138,7 @@ export async function claimIssue(input: { port: GitHubPort; number: number; agen
  * moves an issue out of needs-human, because that is the point where the human answers.
  */
 export async function setIssueStatus(input: {
-  port: GitHubPort; number: number; actor: string; status: IssueStatus; question?: string;
+  port: GitHubPort; number: number; actor: string; status: IssueStatus; question?: string; botLogin?: string;
 }): Promise<void> {
   const { port, number, actor, status } = input;
   if (!STATUSES.includes(status)) throw new Error(`invalid status "${status}" (expected ${STATUSES.join(', ')})`);
@@ -140,6 +149,12 @@ export async function setIssueStatus(input: {
   const actors = await loadActors(port);
   const isHumanReviewer = actors.reviewers.some(r => same(r.login, actor)) && kindOf(actor, actors) === 'human';
   const isOwner = owners.some(o => same(o, actor));
+  if (isOwner && !isHumanReviewer) {
+    // an owner label alone proves nothing: it may have been added by hand to an unapproved issue
+    if (!issue.labels.includes(APPROVED_LABEL)) throw new Error(`#${number} has no ${APPROVED_LABEL}; its status cannot change`);
+    const why = approvalTrusted(await port.listLabelEvents(number), actors, issue.author, actor, input.botLogin ?? DEFAULT_BOT_LOGIN);
+    if (why) throw new Error(`#${number}: ${why}`);
+  }
   if (issue.labels.includes(statusLabel('needs-human')) && status !== 'needs-human' && !isHumanReviewer) {
     throw new Error(`#${number} waits for a human; only a human reviewer can move it back to ${status}`);
   }

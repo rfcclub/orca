@@ -63,7 +63,8 @@ export async function cmdIssue(args: string[], deps: IssueDeps = {}): Promise<vo
     if (sub === 'claim') {
       const r = await claimIssue({ port, number, agent: actor });
       if (!r.claimed) throw new Error(r.detail);
-      log(`#${number} is claimed by ${actor} (status:in-development)`);
+      log(`#${number} is claimed by ${actor} (status:${r.status ?? 'none'})`);
+      if (r.status === 'needs-human') log(`#${number} waits for a human reviewer's answer; do not resume work until a reviewer moves it back`);
     } else if (sub === 'status') {
       const status = args[2] as IssueStatus;
       if (!STATUSES.includes(status)) throw new Error(`invalid status "${args[2] ?? '(missing)'}" (expected ${STATUSES.join(', ')})\n${USAGE}`);
