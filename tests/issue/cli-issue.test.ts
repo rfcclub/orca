@@ -89,6 +89,34 @@ describe('cmdIssue', () => {
   });
 });
 
+describe('cmdIssue claim, status and release', () => {
+  beforeEach(() => {
+    gh.setDefaultBranchFile('openspec/actors.yaml', 'reviewers:\n  - login: alice\n    kind: human\nagents:\n  - agent-a\n');
+    gh.addIssue({ number: 9, author: 'agent-a', labels: ['enhancement'], body: 'x' });
+  });
+
+  it('claims as the current login, then moves through statuses', async () => {
+    gh.labelAs(9, APPROVED_LABEL, 'github-actions[bot]');
+    gh.actingAs = 'agent-b';
+    await cmdIssue(['claim', '9'], deps());
+    expect(out.at(-1)).toBe('#9 is claimed by agent-b (status:in-development)');
+    await cmdIssue(['status', '9', 'needs-human', '--question', 'Which API version?'], deps());
+    expect((await gh.getIssue(9)).labels).toContain('status:needs-human');
+    gh.actingAs = 'alice';
+    await cmdIssue(['status', '9', 'in-development'], deps());
+    await cmdIssue(['release', '9'], deps());
+    expect(out.at(-1)).toBe('#9 released (removed owner:agent-b, status:in-development)');
+  });
+
+  it('fails a claim on an unapproved issue with the reason', async () => {
+    await expect(cmdIssue(['claim', '9'], deps())).rejects.toThrow(/only an approved issue/);
+  });
+
+  it('rejects an unknown status', async () => {
+    await expect(cmdIssue(['status', '9', 'shipped'], deps())).rejects.toThrow(/invalid status/);
+  });
+});
+
 describe('cmdIssue create and init', () => {
   it('create makes one issue from a change and a repeat is refused quietly', async () => {
     const { mkdirSync, writeFileSync } = await import('fs');

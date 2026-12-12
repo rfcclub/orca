@@ -6,6 +6,7 @@ import { draftMissing, localProvider, type DraftConfig } from '../../issue/draft
 import { createIssueFromChange } from '../../issue/create.js';
 import { createChangeFromIssue } from '../../issue/folder.js';
 import { initRepo } from '../../issue/init.js';
+import { claimIssue, releaseClaim, setIssueStatus, STATUSES, type IssueStatus } from '../../issue/claim.js';
 import { defaultGhExec, GhCliPort } from '../../issue/gh-cli.js';
 import type { GitHubPort } from '../../issue/github.js';
 import { loadConfig } from '../../config/loader.js';
@@ -25,6 +26,9 @@ export interface IssueDeps {
 const USAGE = [
   'Usage: orca issue <classify|draft|open> <number> [--repo owner/name] [--name <change>] [--post]',
   '       orca issue create --from-change <name> --shape <bug|enhancement> [--title <t>] [--dry-run] [--public-cleaning=on|off] [--repo owner/name]',
+  '       orca issue claim <number> [--repo owner/name]',
+  '       orca issue status <number> <in-development|pr-open|needs-human|done> [--question "<q>"] [--repo owner/name]',
+  '       orca issue release <number> [--repo owner/name]',
   '       orca issue init --reviewer <login> [--reviewer <login>] [--agent <login>] [--force] [--repo owner/name]',
 ].join('\n');
 
@@ -44,13 +48,34 @@ async function detectRepo(): Promise<string> {
 export async function cmdIssue(args: string[], deps: IssueDeps = {}): Promise<void> {
   const [sub, rawNumber] = args;
   if (sub === 'create' || sub === 'init') return cmdIssueSetup(sub, args, deps);
-  if (!['classify', 'draft', 'open'].includes(sub ?? '')) throw new Error(USAGE);
+  if (!['classify', 'draft', 'open', 'claim', 'status', 'release'].includes(sub ?? '')) throw new Error(USAGE);
   const number = Number(rawNumber);
   if (!Number.isInteger(number) || number <= 0) throw new Error(`invalid issue number: ${rawNumber ?? '(missing)'}\n${USAGE}`);
 
   const log = deps.log ?? console.log;
   const repo = deps.repo ?? flag(args, '--repo') ?? await detectRepo();
   const port = deps.port ?? new GhCliPort(repo);
+
+  if (sub === 'claim' || sub === 'status' || sub === 'release') {
+    // the actor is always the account the gh login acts as: a name typed on the command line would let
+    // an agent pass as a human reviewer
+    const actor = await port.currentLogin();
+    if (sub === 'claim') {
+      const r = await claimIssue({ port, number, agent: actor });
+      if (!r.claimed) throw new Error(r.detail);
+      log(`#${number} is claimed by ${actor} (status:${r.status ?? 'none'})`);
+      if (r.status === 'needs-human') log(`#${number} waits for a human reviewer's answer; do not resume work until a reviewer moves it back`);
+    } else if (sub === 'status') {
+      const status = args[2] as IssueStatus;
+      if (!STATUSES.includes(status)) throw new Error(`invalid status "${args[2] ?? '(missing)'}" (expected ${STATUSES.join(', ')})\n${USAGE}`);
+      await setIssueStatus({ port, number, actor, status, question: flag(args, '--question') });
+      log(`#${number} is now status:${status}`);
+    } else {
+      const removed = await releaseClaim({ port, number, actor });
+      log(removed.length ? `#${number} released (removed ${removed.join(', ')})` : `#${number} had no claim`);
+    }
+    return;
+  }
   const issue = await port.getIssue(number);
 
   if (sub === 'classify') {

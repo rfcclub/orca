@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { APPROVED_LABEL } from './approve-flow.js';
+import { STATUS_LABELS } from './claim.js';
 import type { GitHubPort } from './github.js';
 
 /** Same content as this repo's own `.github/workflows/orca-issue.yml` (a test keeps them equal). */
@@ -97,7 +98,7 @@ export async function initRepo(input: InitInput): Promise<{ labels: string[]; wr
   const log = input.log ?? (() => {});
   if (input.reviewers.length === 0) throw new Error('at least one human reviewer is required (--reviewer <login>)');
 
-  const labels = [...PHASES.map(p => `orca:${p}`), APPROVED_LABEL];
+  const labels = [...PHASES.map(p => `orca:${p}`), APPROVED_LABEL, ...STATUS_LABELS];
   for (const l of labels) await port.ensureLabel(l, 'ededed', 'managed by orca');
 
   const written: string[] = [];

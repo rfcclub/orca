@@ -39,7 +39,7 @@ function isButton(c: { body: string; author: string }, botLogin?: string): boole
   return c.body.includes(APPROVE_MARKER) && (!botLogin || c.author === botLogin);
 }
 
-async function loadActors(port: GitHubPort): Promise<Actors> {
+export async function loadActors(port: GitHubPort): Promise<Actors> {
   const text = await port.readDefaultBranchFile(ACTORS_PATH);
   return text === null ? { reviewers: [], agents: [] } : parseActors(text);
 }
