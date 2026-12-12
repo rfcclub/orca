@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { safePath } from './process.js';
@@ -95,7 +95,19 @@ export function createTaskWorktree(root: string, change: string, taskId: string,
   let snapshot: string;
   try {
     const mainIndex = resolve(root, git(root, ['rev-parse', '--git-path', 'index']));
-    if (existsSync(mainIndex)) copyFileSync(mainIndex, index); else git(root, ['read-tree', 'HEAD'], { GIT_INDEX_FILE: index });
+    if (existsSync(mainIndex)) {
+      // Keep the index's own mtime: git re-reads an entry only while it is "racy" (not older than the index file),
+      // so a copy with a fresh mtime hides a same-size edit made in the same second as the last index write.
+      // Bytes and times come from one open file, so a git command that replaces the index meanwhile cannot pair
+      // the old bytes with the newer file's later mtime. (Times kept to the millisecond only make the copy older,
+      // which can only cause extra re-reads.)
+      const fd = openSync(mainIndex, 'r');
+      try {
+        const { atime, mtime } = fstatSync(fd);
+        writeFileSync(index, readFileSync(fd));
+        utimesSync(index, atime, mtime);
+      } finally { closeSync(fd); }
+    } else git(root, ['read-tree', 'HEAD'], { GIT_INDEX_FILE: index });
     git(root, ['add', '-u', '--', '.'], { GIT_INDEX_FILE: index });
     const admitted = [...new Set(owner.admit)].filter(file => {
       const full = safePath(root, resolve(root, file));
