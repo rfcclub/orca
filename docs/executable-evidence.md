@@ -224,8 +224,12 @@ cargo (or on `PATH`) for its sysroot from the project root, so a rustup proxy
 resolves `rust-toolchain.toml`, and runs cargo with `RUSTC` set to
 `<sysroot>/bin/rustc` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` set
 empty. Those outrank `build.rustc` and the wrappers a `.cargo/config.toml` or the
-environment names, so the compiler that builds the tests is the one bound. The
-receipt binds cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and
+environment names, so the compiler that builds the tests is the one bound. A
+target `runner` would start the test binary through another program that can
+print any result: one from a `CARGO_TARGET_<triple>_RUNNER` variable is dropped,
+and a `.cargo/config.toml` (or `.cargo/config`) in the project root, a directory
+above it or `CARGO_HOME` that sets a `runner` key is refused before cargo runs.
+The receipt binds cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and
 that compiler's path and sha256. Tested with Cargo and rustc 1.97 on the
 stable channel. Stable libtest has no machine-readable output, so Orca reads its plain `--format
 pretty` output. Workspaces with member packages are not supported in this slice.
@@ -252,7 +256,9 @@ right\` failed` (or `!=`) from `assert_eq!` and `assert_ne!`, raised at a line
 of an assert macro call in the selected test's own body in the selected file.
 A panic raised in a helper, in library code or on another line is
 inconclusive. So are any other panic, including `unwrap`, `panic!` and an
-`assert!` with a custom message (whose text cannot be told apart from `panic!`),
+`assert!` with a custom message (whose text cannot be told apart from `panic!`;
+an `assert_eq!` or `assert_ne!` with a custom message still starts with the
+macro's own words and counts),
 a failing `Result` return, a compile failure, an ignored test and a
 `#[should_panic]` test (that attribute before or after `#[test]`). A passing
 test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
@@ -264,8 +270,12 @@ macro's own words, never a custom message or the asserted expression, and each
 binary's totals), not the captured output. The command's `stdout` and `stderr`
 are saved empty; `orca verify --runner-output` shows the end of cargo's output
 when a run fails. `--base` replay runs in the base checkout and needs no
-`node_modules`. Property receipts are refused. Test code is trusted: a test that
-writes past libtest's capture can print lines that look like results.
+`node_modules`. Property receipts are refused. A failing test's captured output
+is shown before libtest's own summary, so any non-blank line after the first
+`test result:` line, a second panic of the same test or a second report of a
+test makes the run inconclusive. Test code is still trusted beyond that: a test
+that writes past libtest's capture and then exits the process can print lines
+that look like results.
 
 ## Assertion mapping
 
