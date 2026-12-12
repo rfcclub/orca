@@ -1,7 +1,7 @@
 # Property execution evidence
 
 Property shares the existing spec parser, block IDs, traceability mappings and
-executable verification from #14. The first adapter uses fast-check 4.10.2 under
+executable verification from #6. The first adapter uses fast-check 4.10.2 under
 local Vitest. GitHub is optional. Install Vitest in the project and make the
 Orca package available to its test imports.
 
@@ -20,6 +20,12 @@ The strategy MUST NOT use data after bar t when deciding at bar t.
 - **COVERAGE** halt >= 5%
 - **COVERAGE** zero-volume >= 5%
 ```
+
+Write one Scenario per behaviour and put the variants of that behaviour in one
+Property. A requirement that decides merging, permissions or policy states one
+Property per invariant; only declared Properties are verified, so an invariant
+left in prose is not checked. `examples/merge-decision` shows the pattern: one
+Scenario, one Property, and a flawed variant that the Property catches.
 
 IDs are the slug of requirement title plus block title:
 `no-lookahead-future-independence`. Scenario and Property IDs must be unique.
@@ -75,7 +81,7 @@ The verifier supplies a fresh invocation ID and receipt directory. Missing,
 duplicate, malformed, stale or incompatible helper receipts fail verification
 even when the enclosing assertion passed. The current spec controls RUNS,
 discard and category thresholds. The receipt binds adapter/framework hashes,
-generator files, corpus bytes and #14 runner/test/source/reporter evidence.
+generator files, corpus bytes and #6 runner/test/source/reporter evidence.
 Archive and outcome acceptance rerun this contract. `--coverage-only` is
 bookkeeping and cannot establish Property execution.
 

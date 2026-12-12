@@ -25,3 +25,16 @@ it('SC-022: unapproved intent reports the English approval instruction', () => {
     expect(result.stderr).toContain('intent has no approval record');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+it('SC-002b: a plan that contradicts a stated non-goal is blocked by the real bundled SEAL and exits 1', () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-gate-plan-block-'));
+  try {
+    spawnSync('git', ['init', '-q'], { cwd: root });
+    const dir = join(root, 'openspec/changes/demo'); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'intent.md'), '# Intent\n## Non-goals\n- Publish to npm\n## Success Criteria\n- Local files remain usable\n## Intent Approval\nStatus: APPROVED\nApproved by: fixture operator\n');
+    writeFileSync(join(dir, 'tasks.md'), '# Tasks\n## Non-goals\nNon-goals: publish to npm.\n## Steps\nImplement and test local files remain usable. Verify local files remain usable by executing local-test.cjs.\nThe release step will publish to npm after the tests pass.\n');
+    const result = spawnSync(process.execPath, [cli, 'gate-plan', 'demo'], { cwd: root, encoding: 'utf8' });
+    expect(result.status).toBe(1);
+    expect(result.stdout + result.stderr).toMatch(/Plan verdict: BLOCK/);
+    expect(result.stdout + result.stderr).toMatch(/Non-goal violated/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

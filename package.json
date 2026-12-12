@@ -36,6 +36,7 @@
     "docs/property-evidence.md",
     "docs/loop-evidence.md",
     "examples/trading",
+    "examples/merge-decision",
     "skills/verify",
     "skills/tdd",
     "skills/spec",

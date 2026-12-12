@@ -188,7 +188,7 @@ boundary. See [Executable evidence](./executable-evidence.md).
 
 Verifier remediation owns runner results, bound test/source hashes, genuine RED
 and bug-fix base/head replay. Property grammar, RUNS, seed, generator coverage,
-shrinking and regression corpus belong with Orca #12. Mutation verdict changes
+shrinking and regression corpus belong with Orca #7 (see [Property evidence](./property-evidence.md)). Mutation verdict changes
 belong in Seal. Backtest/walk-forward performance is separate from correctness
 tests; finite property runs do not prove correctness over all inputs.
 
@@ -226,9 +226,10 @@ commands, archive behavior and the Orca loop intact. Require a current outcome
 report during review before archiving outcome work. Cached reports are not
 current verification or deployment permission.
 
-### Rollback plan in the worked rehearsal
-The change's `rehearsal.mjs` captures the baseline records, writes the new
-envelope, reads it through the fixture consumer, and restores the exact saved
-bytes. It asserts record preservation and byte equality after recovery. This
-rollback script demonstrates a disposable local transition; production work
-still needs recovery evidence and cutover authorization at its declared scope.
+### Rollback plan in a rehearsal
+A rehearsal script captures the baseline records, writes the new envelope, reads
+it through the consumer, and restores the exact saved bytes. It asserts record
+preservation and byte equality after recovery, and its output is recorded as a
+`rehearsal` and a `recovery` receipt. Such a script demonstrates a disposable
+local transition; production work still needs recovery evidence and cutover
+authorization at its declared scope.

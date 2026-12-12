@@ -81,6 +81,8 @@ artifacts:
       - Each scenario: `#### Scenario: <name>` with WHEN/THEN format
       - **CRITICAL**: Scenarios MUST use exactly 4 hashtags (`####`). Using 3 hashtags or bullets will fail silently.
       - Every requirement MUST have at least one Scenario or Property.
+      - One Scenario per behaviour; express variants of the same behaviour as one Property, not as more Scenarios.
+      - A requirement that decides merging, permissions or policy states one Property per invariant; only declared Properties are verified.
       - Property uses `#### Property: <name>`, FOR ALL/AND, THEN and positive integer RUNS.
       - Property DISCARDS and COVERAGE thresholds are declared per property; executable verify requires actual seeded fast-check helper receipts.
       - Scenario/Property IDs share the requirement-title + block-title slug convention.
