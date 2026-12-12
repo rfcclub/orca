@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "property": "merge-decision-never-unsafe-merge",
+  "cases": [
+    {
+      "input": {
+        "type": "object",
+        "entries": [
+          [
+            "headSha",
+            "c3"
+          ],
+          [
+            "baseSha",
+            "a1"
+          ],
+          [
+            "changedFiles",
+            {
+              "type": "array",
+              "values": [
+                "src/index.ts"
+              ]
+            }
+          ],
+          [
+            "unresolvedThreads",
+            {
+              "type": "number",
+              "value": "0"
+            }
+          ],
+          [
+            "approvals",
+            {
+              "type": "array",
+              "values": [
+                {
+                  "type": "object",
+                  "entries": [
+                    [
+                      "headSha",
+                      "c3"
+                    ],
+                    [
+                      "baseSha",
+                      "c3"
+                    ]
+                  ]
+                }
+              ]
+            }
+          ]
+        ]
+      },
+      "seed": 20261212,
+      "path": "11:1:2:1:4",
+      "framework": "4.10.2"
+    }
+  ]
+}

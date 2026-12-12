@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { parseSpec } from '../src/spec/parser.js';
 import { formatSpec } from '../src/spec/format.js';
 import { validateSpec } from '../src/spec/validator.js';
@@ -78,4 +79,11 @@ it('legacy plain clauses and AND semantics remain compatible', () => {
   expect(r.scenarios[0].when).toEqual(['C', 'D']);
   expect(r.scenarios[0].then.map(t => t.text)).toEqual(['E', 'F']);
   expect(r.properties ?? []).toEqual([]);
+});
+
+it('the spec template explains Properties without declaring a placeholder Property', () => {
+  const template = readFileSync(new URL('../schemas/spec-driven/templates/spec.md', import.meta.url), 'utf8');
+  expect(template).toMatch(/One Scenario per behaviour/);
+  const tree = parseSpec(template);
+  expect(tree.requirements.flatMap(r => r.properties ?? [])).toEqual([]);
 });
