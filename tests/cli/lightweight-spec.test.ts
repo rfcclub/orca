@@ -78,6 +78,10 @@ it('records real RED and verifies replay against the accepted local spec without
 it.skipIf(process.platform === 'win32')('uses the selected issue section, rechecks it and rejects drift or missing access', () => {
   const p = project('github');
   p.issue('# Context\n\n## Acceptance Criteria\n' + line + '\n## Other\nUnrelated prose.\n');
+  const inventory = p.run('check-contract', 'value-fix', '--json', '--resolve-github');
+  expect(inventory.status, inventory.combined).toBe(0);
+  expect(JSON.parse(inventory.stdout).obligations[0].source).toEqual({ file: 'github:owner/repo#12', line: 4 });
+  expect(p.run('check-contract', 'value-fix', '--json').status).toBe(1);
   p.fix();
   const verified = p.run('verify', 'value-fix', '--base', p.base);
   expect(verified.status, verified.combined).toBe(0);

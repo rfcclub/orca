@@ -24,6 +24,11 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
+      # The test suite runs Bun receipts, as in verify.yml; without Bun the bun tests fail and no release happens.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test

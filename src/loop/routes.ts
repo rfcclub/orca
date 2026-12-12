@@ -34,8 +34,9 @@ export type Reviewer = z.infer<typeof reviewersSchema>[number];
 
 const SEVERITY: Readonly<Record<string, number>> = { PASS: 0, PASS_WITH_WARNINGS: 1, REVISE: 2, REQUEST_REVIEWERS: 3, BLOCK: 4 };
 /** The most severe verdict; anything unknown counts as BLOCK, so a broken reviewer never lets a change through. */
+const known = (verdict: string) => Object.hasOwn(SEVERITY, verdict);
 export function mostSevere(verdicts: string[]): string {
-  return verdicts.map(v => (normalizeGateVerdict(v) in SEVERITY ? normalizeGateVerdict(v) : 'BLOCK'))
+  return verdicts.map(v => (known(normalizeGateVerdict(v)) ? normalizeGateVerdict(v) : 'BLOCK'))
     .reduce((worst, v) => (SEVERITY[v] > SEVERITY[worst] ? v : worst), 'PASS');
 }
 
@@ -48,7 +49,7 @@ export function readReviewerVerdict(receipt: { exit_code: number | null; timed_o
   try {
     const parsed = z.object({ verdict: z.string(), summary: z.string().optional() }).passthrough().parse(JSON.parse(receipt.stdout));
     const verdict = normalizeGateVerdict(parsed.verdict);
-    if (!(verdict in SEVERITY)) return { verdict: 'BLOCK', summary: `unknown verdict ${parsed.verdict.slice(0, 40)}` };
+    if (!known(verdict)) return { verdict: 'BLOCK', summary: `unknown verdict ${parsed.verdict.slice(0, 40)}` };
     return { verdict, summary: (parsed.summary ?? '').slice(0, 300) };
   } catch { return { verdict: 'BLOCK', summary: 'printed no {"verdict": ...} JSON' }; }
 }
