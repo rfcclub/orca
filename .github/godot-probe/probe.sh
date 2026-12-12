@@ -38,10 +38,10 @@ run() {
   echo "---- xml"
   cat "$work/r.xml" 2>/dev/null || echo "(no xml)"
 }
-run res://test/test_probe.gd
-run res://test/test_ok.gd
-run res://test/test_broken.gd
-run res://test/test_ok.gd,res://test/test_probe.gd
+run res://test/test_mixed.gd
+run res://test/test_setup_error.gd
+echo "== junit exporter"; cat proj/addons/gut/junit_xml_export.gd
+echo "== failing text"; grep -n "failing\|Unexpected Errors" -r proj/addons/gut/*.gd | head -60
 echo "== gut_cmdln help"
-timeout 120 "$G" --headless --path proj -s res://addons/gut/gut_cmdln.gd -gh 2>&1 | head -150
+timeout 120 "$G" --headless --path proj -s res://addons/gut/gut_cmdln.gd -gh 2>&1 | sed -n 1,400p
 exit 1
