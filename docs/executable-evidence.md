@@ -593,6 +593,10 @@ the local test runner and runtime are trusted. They do not authenticate a
 compromised runtime or establish that a test's asserted requirement is correct.
 Property execution metadata and mutation policy are separate approved work.
 
+Seal agent-execution receipts use the same binding split: trusted code holds the anchor
+(head hash, source revision, policy digest) and the receipt must match it. See
+[Seal agent-execution receipts](seal-receipts.md).
+
 ## Repository migration and pending drafts
 
 Legacy traceability can select an existing test using its exact Vitest `fullName` in `assertion`. The verifier still executes the file and requires exactly one unique executed assertion per required ID; YAML passing status is not proof.

@@ -254,6 +254,21 @@ Exit code 0 means no error-severity diagnostic. `execution` is always
 `orca verify` reads the same compiled contract, so both apply one set of
 rules. Fields and diagnostic codes: [Contract inventory](docs/contract-inventory.md).
 
+### orca verify-receipt <receipt.json>
+
+Checks a Seal agent-execution receipt against a trusted expectation file: the
+approved intent, policy version and stored head hash, and optionally the agent
+and the attempts an independent observer saw. It writes nothing and authorizes
+nothing:
+
+```bash
+orca verify-receipt receipt.json --expect expectation.json
+orca verify-receipt receipt.json --expect expectation.json --json
+```
+
+Exit code 0 means VERIFIED. BLOCKED, FAILED and UNKNOWN exit 1. Fields, checks
+and verdicts: [Seal agent-execution receipts](docs/seal-receipts.md).
+
 ### orca archive <name>
 
 Archives a verified change:

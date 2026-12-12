@@ -30,6 +30,7 @@ import { cmdLoop, cmdLoopWatch } from './commands/loop.js';
 import { readFileSync } from 'node:fs';
 import { getChangeDir } from './utils.js';
 import { cmdCheckContract } from './commands/check-contract.js';
+import { cmdVerifyReceipt } from './commands/verify-receipt.js';
 import { resolveSpecSource } from '../verify/spec-source.js';
 
 const command = process.argv[2];
@@ -81,6 +82,15 @@ switch (command) {
     }
     process.exitCode = cmdCheckContract(args[0], { json: args.includes('--json'), resolveGithub: args.includes('--resolve-github') });
     break;
+  case 'verify-receipt': {
+    const expectation = args.includes('--expect') ? argumentValue(args, '--expect') : undefined;
+    if (!args[0] || args[0].startsWith('--') || !expectation) {
+      console.error('Usage: orca verify-receipt <receipt.json> --expect <expectation.json> [--json]');
+      process.exit(1);
+    }
+    process.exitCode = await cmdVerifyReceipt(args[0], expectation, { json: args.includes('--json') });
+    break;
+  }
   case 'spec-digest': {
     if (args.length !== 2 || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(args[0])) {
       console.error('Usage: orca spec-digest <name> <local:spec.md | github:owner/repo#number>');
@@ -231,6 +241,8 @@ Workflow commands:
                           --runner-output: on failure, print the end of the runner's console (never saved)
   check-contract <name>   Read-only: list the change's obligations and every spec/mapping problem
                           [--json] [--resolve-github]; runs no tests and writes nothing
+  verify-receipt <file>   Read-only: check a Seal agent-execution receipt against a trusted
+                          expectation (--expect <expectation.json>) [--json]; exit 0 only if VERIFIED
   record-red <name>       Record genuine assertion-failure RED with input bindings
   property-probe <name>   Record isolated mutation outcome (--property, --mutation)
                           --equivalence <review.json>: operator-signed equivalence review
