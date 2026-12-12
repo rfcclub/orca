@@ -251,6 +251,47 @@ describe('Python unittest executable evidence', () => {
     expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('green');
   }, 30000);
 
+  it('[evidence-binding-changed-or-malformed-evidence] is inconclusive when the interpreter does not use the isolated bytecode cache', () => {
+    const root = project(testCase('        self.assertEqual(1, 1)'));
+    const bin = mkdtempSync(join(tmpdir(), 'orca-python-wrapper-'));
+    roots.push(bin);
+    const real = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
+    // Starts the real interpreter but drops "-X pycache_prefix=...", as an interpreter that ignored it would.
+    const wrapper = join(bin, 'python3');
+    writeFileSync(wrapper, [
+      '#!/bin/sh',
+      'for a; do shift; if [ "$skip" = 1 ]; then skip=0; continue; fi',
+      '  if [ "$a" = "-X" ]; then skip=1; continue; fi; set -- "$@" "$a"; done',
+      `exec ${real} "$@"`,
+    ].join('\n') + '\n', { mode: 0o755 });
+    const previous = process.env.ORCA_PYTHON;
+    try {
+      process.env.ORCA_PYTHON = wrapper;
+      const receipt = executeTests(root, selection);
+      expect(receipt.outcome).toBe('inconclusive');
+      expect(receipt.reasons.join()).toMatch(/unsupported interpreter: Python 3\.8\+ with the isolated pycache_prefix/);
+    } finally {
+      if (previous === undefined) delete process.env.ORCA_PYTHON;
+      else process.env.ORCA_PYTHON = previous;
+    }
+  }, 30000);
+
+  it('[evidence-binding-fresh-acceptance] refuses an interpreter older than Python 3.8 before running tests', () => {
+    const root = project(testCase('        self.assertEqual(1, 1)'));
+    const bin = mkdtempSync(join(tmpdir(), 'orca-python-old-'));
+    roots.push(bin);
+    const old = join(bin, 'python3');
+    writeFileSync(old, '#!/bin/sh\necho "Python 3.7.17"\necho "prefix=/opt/python3.7"\n', { mode: 0o755 });
+    const previous = process.env.ORCA_PYTHON;
+    try {
+      process.env.ORCA_PYTHON = old;
+      expect(() => executeTests(root, selection)).toThrow(/requires Python 3\.8 or newer/);
+    } finally {
+      if (previous === undefined) delete process.env.ORCA_PYTHON;
+      else process.env.ORCA_PYTHON = previous;
+    }
+  });
+
   it('[python-runner-assertion-failure] does not count a bare assert after a swallowed helper failure as RED', () => {
     const root = project(testCase([
       '        try:',

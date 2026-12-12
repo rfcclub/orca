@@ -33,7 +33,9 @@ export function pythonRunnerIdentity(): { entry: string; sha256: string; version
   const entry = pythonBinary();
   const out = execFileSync(entry, ['-I', '-c', 'import sys; print("Python " + sys.version.split()[0]); print("prefix=" + sys.prefix)'],
     { encoding: 'utf8', timeout: 10000 }).trim();
-  if (!/^Python 3\./.test(out)) throw new Error('python-unittest requires Python 3');
+  const minor = /^Python 3\.(\d+)\./.exec(out);
+  // pycache_prefix, which keeps the project's own bytecode caches out of the run, arrived in Python 3.8.
+  if (!minor || Number(minor[1]) < 8) throw new Error('python-unittest requires Python 3.8 or newer');
   return { entry, sha256: hashBytes(readFileSync(realpathSync(entry))), version: out };
 }
 
@@ -47,7 +49,15 @@ import os
 import sys
 import unittest
 
-root, output, paths = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+root, output, paths, cache = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
+
+# Checked before any project module is imported: without the empty cache prefix the run could load
+# stale bytecode instead of the hashed source, so the result would not be evidence for that source.
+if sys.version_info < (3, 8) or os.path.realpath(getattr(sys, 'pycache_prefix', None) or '') != os.path.realpath(cache):
+    with open(output, 'w', encoding='utf-8') as file:
+        json.dump({'version': 1, 'success': False, 'cases': [],
+                   'errors': ['unsupported interpreter: Python 3.8+ with the isolated pycache_prefix is required']}, file)
+    sys.exit(1)
 sys.path[0:0] = list(dict.fromkeys([os.path.dirname(os.path.join(root, path)) for path in paths] + [root]))
 helper_names = (
     'assertEqual', 'assertNotEqual', 'assertTrue', 'assertFalse', 'assertIs', 'assertIsNot',
@@ -284,7 +294,8 @@ export function executePythonTests(root: string, selection: TestSelection[]): Ex
   const files = [...new Set(selection.map(s => relative(base, selectedFile(root, s.test))))];
   // -B only stops writes; an empty pycache_prefix stops Python reading the project's own bytecode caches,
   // so the source that was hashed is the source that runs.
-  const args = ['-I', '-B', '-X', `pycache_prefix=${join(temp, 'pycache')}`, script, base, output, JSON.stringify(files)];
+  const cache = join(temp, 'pycache');
+  const args = ['-I', '-B', '-X', `pycache_prefix=${cache}`, script, base, output, JSON.stringify(files), cache];
   const started_at = new Date().toISOString();
   try {
     const run = spawnSync(runner.entry, args, { cwd: root, encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 });

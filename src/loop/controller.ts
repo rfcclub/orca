@@ -249,8 +249,7 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       if (count >= budget.maxTasks) return stop('Task budget exhausted');
       // A task already past its model attempts finishes first, alone; otherwise every ready task that has
       // not reached GREEN yet may share one batch. File scopes of ready tasks never overlap (slice 1).
-      const finishing = plan.tasks.find(t => state!.stages[t.id] === 'complete' || state!.stages[t.id] === 'gate' ||
-        (t.status === 'complete' && !state!.stages[t.id] && outcome(t) !== 'done'));
+      const finishing = plan.tasks.find(t => state!.stages[t.id] === 'complete' || state!.stages[t.id] === 'gate');
       const batch = parallel > 1 && !finishing
         ? readyTasks(plan, outcome).filter(t => t.status !== 'complete').slice(0, Math.min(parallel, budget.maxTasks - count))
         : [];
@@ -265,10 +264,12 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
         for (const t of batch) { const halt = await finishTask(t); if (halt) return halt; }
         continue;
       }
-      await startTask(task);
-      const halted = await applyTask(task, plan);
+      // A task past GREEN was started after its predecessors, so it is ready; finish it before retrying a peer.
+      const current = finishing ?? task;
+      await startTask(current);
+      const halted = await applyTask(current, plan);
       if (halted) return stop(halted.reason!, halted.next_command);
-      const halt = await finishTask(task);
+      const halt = await finishTask(current);
       if (halt) return halt;
     }
   } catch (error) {

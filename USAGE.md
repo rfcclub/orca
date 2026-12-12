@@ -313,6 +313,9 @@ independent reviewers are asked to check it: commit, push and open or update
 the pull request; the push requests review. It exits non-zero and never counts
 as SHIP or permission to merge. The old names `ESCALATE_TO_HUMAN` and
 `ESCALATE_TO_REVIEWER` are read as `REQUEST_REVIEWERS`, in stored files too.
+For a Lightweight change the review request counts only while its verdict is
+bound to the approved spec, the current revision and diff, and the executable
+evidence is valid; otherwise the change holds.
 
 ### orca learn <name>
 

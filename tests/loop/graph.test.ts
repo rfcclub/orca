@@ -255,15 +255,16 @@ describe('orca loop --parallel on a graph plan (#17 slice 2)', () => {
     const f = fixture(graph);
     try {
       const api = await import(controllerPath);
-      const attempt = async (id: string) => { f.calls.push('attempt:' + id); return { status: id === 'B' ? 'invalid' : 'complete', reason: 'bad driver output' }; };
+      // A comes first in plan order and fails; B reaches GREEN. Resume must finish B before retrying A.
+      const attempt = async (id: string) => { f.calls.push('attempt:' + id); return { status: id === 'A' ? 'invalid' : 'complete', reason: 'bad driver output' }; };
       const stopped = await api.runLoop({ ...f.options, parallel: 2 }, { ...f.deps, attempt });
       expect(stopped.status).toBe('stopped');
       expect(stopped.reason).toBe('bad driver output');
       const state = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
-      expect(state.stages).toMatchObject({ IFACE: 'done', A: 'complete', B: 'apply' });
+      expect(state.stages).toMatchObject({ IFACE: 'done', A: 'apply', B: 'complete' });
       f.calls.length = 0;
       expect((await api.runLoop({ ...f.options, parallel: 2 }, f.deps)).status).toBe('complete');
-      expect(f.calls.slice(0, 3)).toEqual(['complete:A', 'gate:A', 'attempt:B']);
+      expect(f.calls.slice(0, 3)).toEqual(['complete:B', 'gate:B', 'attempt:A']);
     } finally { f.clean(); }
   });
 
