@@ -47,6 +47,8 @@ export function requireTaskRed(root: string, task: PlanTask): void {
 }
 export interface AttemptInput {
   root: string; changeDir: string; taskId: string; config: LoopConfig; remainingMs: number; maxTokens: number;
+  /** Where the task's RED was recorded, when the attempt runs in a task worktree (#17 slice 2). Defaults to root. */
+  redRoot?: string;
   parentOwner?: { pid: number; started: string };
 }
 export async function runPilotfishAttempt(input: AttemptInput): Promise<{ status: string; reason?: string; execution?: ExecutionReceipt }> {
@@ -66,7 +68,7 @@ export async function runPilotfishAttempt(input: AttemptInput): Promise<{ status
   const currentBranch = () => execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd: input.root, encoding: 'utf8' }).trim();
   const branch = currentBranch();
   if (['main', 'master', 'trunk'].includes(branch)) throw new Error('Pilotfish attempt requires a work branch');
-  requireTaskRed(input.root, task);
+  requireTaskRed(input.redRoot ?? input.root, task);
   guardModelFiles(input.root, task, { files: {} });
   const selection = [{ id: task.id, test: task.test, ...(task.assertion ? { assertion: task.assertion } : {}) }];
   const started = Date.now();

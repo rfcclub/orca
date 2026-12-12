@@ -7,6 +7,7 @@ import { getProjectRoot, getChangeDir, listChanges } from '../utils.js';
 import { runLoop, type LoopBudgets } from '../../loop/controller.js';
 import { runBounded, safePath, processIdentity } from '../../loop/process.js';
 import { validateLoopConfig, requireTaskRed } from '../../loop/worker.js';
+import { createTaskWorktree, copyTaskFiles } from '../../loop/worktree.js';
 import { readPlanJson } from '../../harness/plan-json.js';
 import { hashBytes } from '../../verify/execution.js';
 import { recordPhaseComplete } from '../../harness/phase-json.js';
@@ -26,7 +27,7 @@ const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
 export async function cmdLoop(name: string, args: string[]): Promise<void> {
   const root = getProjectRoot(), dir = getChangeDir(name);
   let configPath = resolve(root, 'loop.config.json');
-  let configBytes: Buffer, config: ReturnType<typeof validateLoopConfig>, budgets: LoopBudgets;
+  let configBytes: Buffer, config: ReturnType<typeof validateLoopConfig>, budgets: LoopBudgets, parallel: number;
   try {
     configPath = resolve(root, flag(args, '--config') ?? 'loop.config.json');
     configBytes = readFileSync(configPath);
@@ -34,6 +35,7 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     budgets = { maxTasks: integer(args, '--max-tasks', 4), maxAttempts: integer(args, '--max-attempts', 3),
       wallMs: integer(args, '--wall-ms', 120000), tokenBudget: integer(args, '--token-budget', 12000),
       maxTokensPerAttempt: integer(args, '--max-tokens', 2000) };
+    parallel = integer(args, '--parallel', 1);
   } catch (error) {
     console.log(JSON.stringify({ status: 'stopped', reason: `Fix loop configuration: ${(error as Error).message}`,
       next_command: ['orca', 'loop', quote(name), '--config', quote(configPath)].join(' ') }, null, 2));
@@ -79,8 +81,8 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
   const resumeCommand = ['orca', 'loop', quote(name), '--config', quote(configPath),
     '--max-tasks', String(budgets.maxTasks), '--max-attempts', String(budgets.maxAttempts),
     '--wall-ms', String(budgets.wallMs), '--token-budget', String(budgets.tokenBudget),
-    '--max-tokens', String(budgets.maxTokensPerAttempt)].join(' ');
-  const result = await runLoop({ root, changeDir: dir, name, budgets, configHash: hashBytes(configBytes), resumeCommand }, {
+    '--max-tokens', String(budgets.maxTokensPerAttempt), ...(parallel > 1 ? ['--parallel', String(parallel)] : [])].join(' ');
+  const result = await runLoop({ root, changeDir: dir, name, budgets, configHash: hashBytes(configBytes), resumeCommand, parallel }, {
     admission: () => {
       if (hashBytes(readFileSync(configPath)) !== hashBytes(configBytes)) throw new Error('Driver configuration changed during loop');
     },
@@ -89,9 +91,18 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
       if (task.status === 'in_progress') requireTaskRed(root, task);
       else await orca(['plan-json', 'start', name, id], 'red');
     },
-    attempt: async (id, remainingMs, maxTokens) => runWorker(worker,
-      { root, changeDir: dir, taskId: id, config, remainingMs, maxTokens,
-        parentOwner: { pid: process.pid, started: processIdentity(process.pid) } }, 'attempt'),
+    attempt: async (id, remainingMs, maxTokens) => {
+      const parentOwner = { pid: process.pid, started: processIdentity(process.pid) };
+      if (parallel === 1) return runWorker(worker, { root, changeDir: dir, taskId: id, config, remainingMs, maxTokens, parentOwner }, 'attempt');
+      // Parallel attempts each write only in their own worktree; RED, GREEN and gates stay in this one.
+      const task = readPlanJson(dir).tasks.find(t => t.id === id)!;
+      const worktree = createTaskWorktree(root, id);
+      const result = await runWorker(worker, { root: worktree.path, redRoot: root, changeDir: dir, taskId: id, config,
+        remainingMs, maxTokens, parentOwner }, `attempt-${id}`);
+      // A retry reuses the worktree; it goes away once GREEN files are back in the main worktree.
+      if (result.status === 'complete') { copyTaskFiles(worktree.path, root, task.files); worktree.remove(); }
+      return result;
+    },
     complete: async id => {
       const task = readPlanJson(dir).tasks.find(t => t.id === id)!;
       await invoke('git', ['add', '--', ...task.files, task.test], 'stage');
