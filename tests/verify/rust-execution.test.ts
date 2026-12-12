@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { declaredTests, rustEvidence, summarizeCargoTest } from '../../src/verify/rust.js';
+import { cargoArgs, declaredTests, rustEvidence, summarizeCargoTest } from '../../src/verify/rust.js';
 
 const hasCargo = (() => { try { execFileSync('cargo', ['--version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 const roots: string[] = [];
@@ -45,6 +45,9 @@ afterEach(() => {
 
 const stream = (lines: string[]) => lines.join('\n') + '\n';
 const FILTER = ['calc_001_adds'];
+/** The saved summary of one cargo run of tests/calc.rs with this stdout and exit code. */
+const summary = (stdout: string, code: number | null, filter = FILTER) =>
+  summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', filter), exit_code: code, stdout }], filter);
 
 describe('RUST-001 reading test files and output', () => {
   it('finds #[test] functions with their module path, ignoring comments, strings and helpers', () => {
@@ -58,8 +61,20 @@ mod inner {
     fn deep() { assert_eq!(1, 2); }
 }
 #[test]
-fn r() -> Result<(), String> { Ok(()) }`);
-    expect([...tests.keys()]).toEqual(['a', 'inner::deep', 'r']);
+fn r() -> Result<(), String> { Ok(()) }
+#[should_panic]
+#[test]
+fn reversed() {
+    assert_eq!(
+        1,
+        2
+    );
+}`);
+    expect([...tests.keys()]).toEqual(['a', 'inner::deep', 'r', 'reversed']);
+    expect(tests.get('reversed')![0].attrs).toMatch(/should_panic/);
+    expect(tests.get('reversed')![0].checkLines).toEqual([15, 16, 17, 18]);
+    expect(tests.get('inner::deep')![0].checkLines).toEqual([8]);
+    expect(tests.get('a')![0].checkLines).toEqual([]);
     expect(tests.get('a')![0].body).not.toMatch(/assert/);
     expect(tests.get('inner::deep')![0].attrs).toMatch(/should_panic/);
     expect(tests.get('r')![0].returns).toBe(true);
@@ -68,13 +83,13 @@ fn r() -> Result<(), String> { Ok(()) }`);
   it('refuses a report made for another selection and keeps captured output out of the summary', () => {
     const root = project({ [TEST]: testFile(ADDS) }, null);
     const sel = [{ id: 'CALC-001', test: TEST }];
-    expect(rustEvidence(root, sel, summarizeCargoTest('', ['calc'], ['other']), 0).reasons.join()).toMatch(/not made for this selection/);
+    expect(rustEvidence(root, sel, summary('', 0, ['other']), 0).reasons.join()).toMatch(/not made for this selection/);
     const secret = 'synthetic-private-value-5e1a';
-    const output = stream(['     Running tests/calc.rs (target/debug/deps/calc-0123)', '', 'running 1 test',
+    const output = stream(['', 'running 1 test',
       'test calc_001_adds ... FAILED', '', 'failures:', '', '---- calc_001_adds stdout ----', `token=${secret}`, '',
       "thread 'calc_001_adds' (42) panicked at tests/calc.rs:5:5:", 'assertion `left == right` failed', '  left: -1', ' right: 5', '',
       'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s']);
-    const saved = summarizeCargoTest(output, ['calc'], FILTER);
+    const saved = summary(output, 101);
     expect(saved).not.toContain(secret);
     const r = rustEvidence(root, sel, saved, 101);
     expect(r.outcome, r.reasons.join()).toBe('red');
@@ -84,16 +99,47 @@ fn r() -> Result<(), String> { Ok(()) }`);
   it('keeps a non-assert panic, inconsistent totals and a second report of a test out of RED', () => {
     const root = project({ [TEST]: testFile(ADDS) }, null);
     const sel = [{ id: 'CALC-001', test: TEST }];
-    const head = ['     Running tests/calc.rs (target/debug/deps/calc-0123)', 'running 1 test'];
+    const head = ['running 1 test'];
     const unwrap = stream([...head, 'test calc_001_adds ... FAILED', "thread 'calc_001_adds' panicked at tests/calc.rs:3:7:",
       'called `Option::unwrap()` on a `None` value', 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out']);
-    const panic = rustEvidence(root, sel, summarizeCargoTest(unwrap, ['calc'], FILTER), 101);
+    const panic = rustEvidence(root, sel, summary(unwrap, 101), 101);
     expect(panic.outcome).toBe('inconclusive');
     expect(panic.assertions[0].status).toBe('error');
     const totals = stream([...head, 'test calc_001_adds ... ok', 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out']);
-    expect(rustEvidence(root, sel, summarizeCargoTest(totals, ['calc'], FILTER), 0).reasons.join()).toMatch(/totals are inconsistent/);
+    expect(rustEvidence(root, sel, summary(totals, 0), 0).reasons.join()).toMatch(/totals are inconsistent/);
     const twice = stream([...head, 'test calc_001_adds ... ok', 'test calc_001_adds ... ok']);
-    expect(rustEvidence(root, sel, summarizeCargoTest(twice, ['calc'], FILTER), 0).reasons.join()).toMatch(/reported twice/);
+    expect(rustEvidence(root, sel, summary(twice, 0), 0).reasons.join()).toMatch(/reported twice/);
+    const again = stream([...head, 'test calc_001_adds ... ok', 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
+      ...head, 'test other ... ok']);
+    expect(rustEvidence(root, sel, summary(again, 0), 0).reasons.join()).toMatch(/more than one test binary/);
+  });
+
+  it('counts RED only for an assert panic on an assert line of the selected test, and binds the runs and exit code', () => {
+    const root = project({ [TEST]: testFile(`${ADDS}
+fn check(v: i32) { assert_eq!(v, 5); }
+#[test]
+fn calc_002_helper() { check(add(2, 3)); }`) }, null);
+    const failing = (at: string, name = 'calc_001_adds') => stream(['running 1 test', `test ${name} ... FAILED`,
+      `thread '${name}' panicked at ${at}:`, 'assertion `left == right` failed',
+      'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out']);
+    const sel = [{ id: 'CALC-001', test: TEST }];
+    expect(rustEvidence(root, sel, summary(failing('tests/calc.rs:5:5'), 101), 101).outcome).toBe('red');
+    for (const at of ['tests/calc.rs:4:1', 'src/lib.rs:1:5', 'tests/other.rs:5:5']) {
+      const r = rustEvidence(root, sel, summary(failing(at), 101), 101);
+      expect(r.outcome, at).toBe('inconclusive');
+      expect(r.reasons.join(), at).toMatch(/CALC-001: the assert panic is not on an assert macro line of calc_001_adds/);
+    }
+    const helper = rustEvidence(root, [{ id: 'CALC-002', test: TEST }],
+      summary(failing('tests/calc.rs:7:20', 'calc_002_helper'), 101, ['calc_002_helper']), 101);
+    expect(helper.outcome).toBe('inconclusive');
+    expect(helper.reasons.join()).toMatch(/not on an assert macro line of calc_002_helper/);
+    expect(rustEvidence(root, sel, summary(failing('tests/calc.rs:5:5'), 101), 0).reasons.join()).toMatch(/exit code does not match/);
+    const wrongArgs = summarizeCargoTest([{ target: 'calc', args: ['test', '--test', 'calc'], exit_code: 0, stdout: '' }], FILTER);
+    expect(rustEvidence(root, sel, wrongArgs, 0).reasons.join()).toMatch(/cargo runs do not match/);
+    const overflow = summarizeCargoTest([{ target: 'calc', args: cargoArgs('calc', FILTER), exit_code: null, stdout: null,
+      error: 'its output passed the 16 MB limit' }], FILTER);
+    expect(rustEvidence(root, sel, overflow, null)).toMatchObject({ outcome: 'inconclusive' });
+    expect(rustEvidence(root, sel, overflow, null).reasons.join()).toMatch(/cargo test for target calc: its output passed the 16 MB limit/);
   });
 });
 
@@ -103,7 +149,7 @@ describe.skipIf(!hasCargo)('cargo-test runner', () => {
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
     expect(receipt.runner.framework).toBe('cargo-test');
-    expect(receipt.runner.version).toMatch(/^cargo 1\.\d+[\s\S]*rustc 1\.\d+/);
+    expect(receipt.runner.version).toMatch(/^cargo 1\.\d+[\s\S]*rustc 1\.\d+[\s\S]*\nrustc-binary: \/\S+ [0-9a-f]{64}$/);
     expect(receipt.command.args).toEqual(['test', '--locked', '--no-fail-fast', '--test', 'calc', '--', '--exact', 'calc_001_adds',
       '--test-threads=1', '--format', 'pretty', '--color', 'never']);
     expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'calc_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
@@ -153,18 +199,23 @@ fn calc_002_later() { assert_eq!(add(1, 1), 2); }
 #[test]
 #[should_panic]
 fn calc_005_panics() { assert_eq!(add(1, 1), 3); }
+#[should_panic]
+#[test]
+fn calc_006_reversed() { assert_eq!(add(1, 1), 3); }
 mod inner {
     use calc::add;
     #[test]
     fn deep() { assert_eq!(add(2, 3), 5); }
 }`) });
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }, { id: 'CALC-002', test: TEST },
-      { id: 'CALC-003', test: TEST }, { id: 'CALC-005', test: TEST }, { id: 'nested', test: TEST, assertion: 'inner::deep' }]);
+      { id: 'CALC-003', test: TEST }, { id: 'CALC-005', test: TEST }, { id: 'CALC-006', test: TEST },
+      { id: 'nested', test: TEST, assertion: 'inner::deep' }]);
     expect(receipt.outcome).toBe('inconclusive');
     const reasons = receipt.reasons.join('\n');
     expect(reasons).toMatch(/CALC-001 passed but calc_001_adds calls no assert!/);
     expect(reasons).toMatch(/for CALC-003; found 0/);
     expect(reasons).toMatch(/CALC-005: #\[should_panic\] tests are not supported/);
+    expect(reasons).toMatch(/CALC-006: #\[should_panic\] tests are not supported/);
     expect(receipt.assertions.find(a => a.id === 'CALC-002')?.status).toBe('ignored');
     expect(receipt.assertions.find(a => a.id === 'nested')).toMatchObject({ name: 'inner::deep', status: 'passed' });
   }, 300000);
@@ -214,5 +265,32 @@ Adding MUST be correct.
     expect(receipt.execution.runner.framework).toBe('cargo-test');
     const checked = checkChangeEvidence(root, change, 'calc-change');
     expect(checked, JSON.stringify(checked.reasons)).toEqual({ valid: true, reasons: [] });
+  }, 300000);
+
+  it('[RUST-009] calls the toolchain compiler itself, past a wrapper or rustc that .cargo/config.toml names', async () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'orca-rust-wrap-')), 'wrapper.log');
+    roots.push(dirname(log));
+    const wrapper = join(dirname(log), 'wrap.sh');
+    writeFileSync(wrapper, `#!/bin/sh\necho used >> ${log}\nexec "$@"\n`, { mode: 0o755 });
+    const root = project({ [TEST]: testFile(ADDS), '.cargo/config.toml':
+      `[build]\nrustc = "/nonexistent/rustc"\nrustc-wrapper = "${wrapper}"\nrustc-workspace-wrapper = "${wrapper}"\n` });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
+    expect(existsSync(log)).toBe(false);
+  }, 300000);
+
+  it('[RUST-010] runs each test binary on its own and stops a run whose output passes the bound', async () => {
+    const root = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS),
+      'tests/more.rs': testFile('#[test]\nfn calc_002_noisy() {\n    for _ in 0..300000 { println!("{}", "x".repeat(64)); }\n    assert_eq!(add(2, 3), 5);\n}') });
+    const both = await run(root, [{ id: 'CALC-001', test: TEST }, { id: 'CALC-002', test: 'tests/more.rs' }]);
+    expect(both.outcome).toBe('inconclusive');
+    expect(both.reasons.join()).toMatch(/cargo test for target more: its output passed the 16 MB limit/);
+    expect(both.command.args).toEqual(['test', '--locked', '--no-fail-fast']);
+    const runs = JSON.parse(both.report).runs;
+    expect(runs.map((r: { target: string }) => r.target)).toEqual(['calc', 'more']);
+    expect(runs[0]).toMatchObject({ args: cargoArgs('calc', ['calc_001_adds']), exit_code: 101 });
+    expect(runs[1]).toMatchObject({ exit_code: null });
+    const red = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(red.outcome, JSON.stringify(red.reasons)).toBe('red');
   }, 300000);
 });

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -249,5 +249,32 @@ Adding MUST be correct.
     expect(receipt.execution.runner.framework).toBe('go-test');
     const checked = checkChangeEvidence(root, change, 'calc-change');
     expect(checked, JSON.stringify(checked.reasons)).toEqual({ valid: true, reasons: [] });
+  }, 300000);
+  it('[GO-012] orca verify keeps runner output out of its console and receipt unless --runner-output is given', async () => {
+    const cli = fileURLToPath(new URL('../../dist/cli/index.js', import.meta.url));
+    const marker = 'synthetic-private-value-3e9d';
+    const root = project({ 'calc/calc.go': calc('return a - b'),
+      [TEST]: testFile(`func TestAdd_adds(t *testing.T) {\n\tt.Log("log ${marker}")\n\tif Add(2, 3) != 5 { t.Fatalf("message ${marker}") }\n}`),
+      'openspec/changes/calc-change/spec.md': `# Calc Specification
+## Requirements
+### Requirement: Add
+Adding MUST be correct.
+#### Scenario: Adds
+- **WHEN** two numbers are added
+- **THEN** the sum is returned
+`,
+      'openspec/changes/calc-change/.traceability.yaml': `scenarios:\n  - scenario: add-adds\n    test: ${TEST}\n    assertion: TestAdd_adds\n`,
+    });
+    const change = join(root, 'openspec/changes/calc-change');
+    const quiet = spawnSync(process.execPath, [cli, 'verify', 'calc-change'], { cwd: root, encoding: 'utf8' });
+    expect(quiet.status).toBe(1);
+    expect(quiet.stdout, quiet.stdout).toMatch(/Runner output: not shown/);
+    expect(quiet.stdout + quiet.stderr).not.toContain(marker);
+    const saved = join(change, '.orca-verify.json');
+    if (existsSync(saved)) expect(readFileSync(saved, 'utf8')).not.toContain(marker);
+    const loud = spawnSync(process.execPath, [cli, 'verify', 'calc-change', '--runner-output'], { cwd: root, encoding: 'utf8' });
+    expect(loud.status).toBe(1);
+    expect(loud.stderr).toContain(marker);
+    if (existsSync(saved)) expect(readFileSync(saved, 'utf8')).not.toContain(marker);
   }, 300000);
 });

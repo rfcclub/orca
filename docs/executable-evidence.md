@@ -146,7 +146,9 @@ tdd:
 
 Without that line a run whose passes rest on method-pass evidence is
 inconclusive, and a receipt made under the opt-in stops validating once the line
-is removed. Runners that see each check run (vitest, bun, python-unittest) are
+is removed. The line must appear once, with a plain `true`: a repeated key, a
+quoted value or a trailing comment keeps the strict gate on, and the config
+loader refuses a repeated key. Runners that see each check run (vitest, bun, python-unittest) are
 not affected.
 
 The receipt keeps a summary of the Surefire reports, not the reports: each
@@ -155,8 +157,9 @@ exception type (`AssertionError: org.opentest4j.AssertionFailedError`, never the
 message), and the suite totals. Surefire XML can hold system properties,
 environment values and captured test output, and a failure message or Maven's
 console can quote any value a test touched, so none of these is saved: the
-receipt's command `stdout` and `stderr` are empty. `orca verify` prints the end
-of Maven's console when a run fails, without saving it. `--base` replay
+receipt's command `stdout` and `stderr` are empty. When a run fails,
+`orca verify --runner-output` prints the end of Maven's console without saving
+it; by default it is not printed either, since CI keeps console logs. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.
@@ -203,7 +206,7 @@ keeps a summary of the `-json` events (each test's package, name, status, the
 `file_test.go:N` location of each reported check without its message, and each
 package's result), not the event stream itself. The command's `stdout` and
 `stderr` are saved empty, because the events carry everything the tests print;
-`orca verify` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
+`orca verify --runner-output` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
 
@@ -217,12 +220,15 @@ tdd:
 Orca runs `cargo` from `PATH` (or `ORCA_CARGO`, an absolute path) directly,
 never through a shell, from a single package with `Cargo.toml` and a committed
 `Cargo.lock` at its root. It runs with `--locked`, so the lockfile is never
-rewritten, and `target/` must be ignored by Git. The receipt binds the
-launcher's path and sha256 and the `cargo -vV` and `rustc -vV` texts, both asked
-from the project root. Under rustup the launcher is a proxy, so the toolchain it
-picks for the project, `rust-toolchain.toml` included, is bound through those
-version texts. Tested with Cargo and rustc 1.97 on the stable channel. Stable
-libtest has no machine-readable output, so Orca reads its plain `--format
+rewritten, and `target/` must be ignored by Git. Orca asks the `rustc` beside
+cargo (or on `PATH`) for its sysroot from the project root, so a rustup proxy
+resolves `rust-toolchain.toml`, and runs cargo with `RUSTC` set to
+`<sysroot>/bin/rustc` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` set
+empty. Those outrank `build.rustc` and the wrappers a `.cargo/config.toml` or the
+environment names, so the compiler that builds the tests is the one bound. The
+receipt binds cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and
+that compiler's path and sha256. Tested with Cargo and rustc 1.97 on the
+stable channel. Stable libtest has no machine-readable output, so Orca reads its plain `--format
 pretty` output. Workspaces with member packages are not supported in this slice.
 
 Only integration tests are supported for now: a mapped `test` must be a file
@@ -234,16 +240,22 @@ exact `assertion` is that path. Without one, the path must contain the scenario
 id with each character a Rust name cannot hold turned into `_`, compared without
 case (`CALC-001` matches `fn calc_001_adds()`). Exactly one function must match.
 Orca then runs `cargo test --locked --no-fail-fast --test <binary> -- --exact
-<paths> --test-threads=1 --format pretty`, with cargo's output and the test
-binary's output written to one stream, so each result belongs to the binary
-cargo names above it.
+<paths> --test-threads=1 --format pretty` once for each selected binary, so each
+run's libtest output belongs to that binary. Each run's output is bounded while
+it is read (16 MB per stream); a run that passes the bound or the time limit is
+stopped and reported inconclusive without its output being parsed. The report
+keeps each run's binary, arguments and exit code, and the receipt's exit code is
+0 when every run passed, else 101 when a test failed, else the other code.
 
 RED comes only from the panic text of a standard assert macro:
 `assertion failed: …` from `assert!` without a message, or `assertion \`left ==
-right\` failed` (or `!=`) from `assert_eq!` and `assert_ne!`. Any other panic,
-including `unwrap`, `panic!` and an `assert!` with a custom message (whose text
-cannot be told apart from `panic!`), a failing `Result` return, a compile
-failure, an ignored test and a `#[should_panic]` test are inconclusive. A passing
+right\` failed` (or `!=`) from `assert_eq!` and `assert_ne!`, raised at a line
+of an assert macro call in the selected test's own body in the selected file.
+A panic raised in a helper, in library code or on another line is
+inconclusive. So are any other panic, including `unwrap`, `panic!` and an
+`assert!` with a custom message (whose text cannot be told apart from `panic!`),
+a failing `Result` return, a compile failure, an ignored test and a
+`#[should_panic]` test (that attribute before or after `#[test]`). A passing
 test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
 (or a `debug_` form); that scan is a precondition, so each passing Rust
 assertion carries `evidence: method-pass` and is GREEN only under
@@ -251,8 +263,8 @@ assertion carries `evidence: method-pass` and is GREEN only under
 test's binary, path, status, and for a failure the panic location and the
 macro's own words, never a custom message or the asserted expression, and each
 binary's totals), not the captured output. The command's `stdout` and `stderr`
-are saved empty; `orca verify` shows the end of cargo's output when a run
-fails. `--base` replay runs in the base checkout and needs no
+are saved empty; `orca verify --runner-output` shows the end of cargo's output
+when a run fails. `--base` replay runs in the base checkout and needs no
 `node_modules`. Property receipts are refused. Test code is trusted: a test that
 writes past libtest's capture can print lines that look like results.
 
