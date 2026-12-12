@@ -17,6 +17,7 @@ import { GATE_VERDICTS, LEGACY_ESCALATIONS, normalizeGateVerdict, REQUEST_REVIEW
 import { executeTests, sourceBinding, validateExecutionReceipt, type ExecutionReceipt } from '../verify/execution.js'
 import { readTestContract } from '../verify/change.js'
 import { replayTests } from '../verify/replay.js'
+import { probeRunner } from './probe-runner.js'
 
 export interface GateCodeResult {
   verdict: GateVerdict
@@ -177,20 +178,51 @@ function enforceMonotonicTw203(
 }
 
 /**
- * Seal's evidence.regression, produced by running this change's mapped tests now: once
- * against HEAD (the base the reviewed diff is taken from, with the current test files
- * overlaid) and once against the current tree. It counts only when HEAD fails with an
- * assertion error and the current tree passes. Receipt files are not read, so neither an
- * earlier RED nor an edited one can stand in. Bun projects, a committed fix (HEAD already
- * passes) or any error give undefined.
+ * What Seal is told about one failed base assertion: the failure's class and where in the test file it
+ * failed, e.g. `AssertionError at tests/discount.test.js:12`. The message itself is left out, because an
+ * assertion message quotes the actual and expected values, which can be any data the test touched; the
+ * stack is left out because it names temporary replay paths. A failure whose first line names no error
+ * class is reported as `Failure`, which Seal does not take as assertion evidence.
  */
-export function regressionEvidence(root: string, changeDir: string): { red: AssertionRecord[]; green: AssertionRecord[] } | undefined {
+export function failureSummary(failure: string, testPath: string): string {
+  const [first, ...stack] = failure.split('\n')
+  const kind = /^\s*(?:error:\s*)?((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*(?:Error|Exception|Failure))\b/.exec(first)?.[1] ?? 'Failure'
+  const file = testPath.split(/[\\/]/).pop()!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const line = stack.map(l => new RegExp(`(?:^|[\\\\/\\s(])${file}:(\\d+)(?::\\d+)?\\)?\\s*$`).exec(l)?.[1]).find(Boolean)
+  return line ? `${kind} at ${testPath}:${line}` : `${kind} in ${testPath}`
+}
+
+const isAssertionSummary = (summary: string) => /^(?:[\w$]+\.)*(?:\w*Assert\w*|ComparisonFailure) (?:at|in) /.test(summary)
+
+/** Seal's evidence.red_green (TW203): one RED run and one GREEN run of the same named test. */
+export interface RedGreenRecord {
+  red: { test: string; exit_code: number; output: string }
+  green: { test: string; exit_code: number; output: string }
+}
+
+/**
+ * The live base/head replay of this change's mapped tests: once against HEAD (the base the
+ * reviewed diff is taken from, with the current test files overlaid) and once against the current
+ * tree. It counts only when HEAD fails with an assertion error and the current tree passes.
+ * Receipt files are not read, so neither an earlier RED nor an edited one can stand in. Bun
+ * projects, a committed fix (HEAD already passes) or any error give undefined.
+ *
+ * `regression` is the per-assertion record Orca keeps in its own history. `red_green` is the
+ * record Seal's TW203 reads: the first assertion that failed at HEAD and passes now, with the
+ * exit code of each run and the assertion failure text of the RED run.
+ */
+function liveRegressionReplay(root: string, changeDir: string):
+  { regression: { red: AssertionRecord[]; green: AssertionRecord[] }; red_green: RedGreenRecord } | undefined {
   try {
     const { selection } = readTestContract(root, changeDir, basename(changeDir))
     if (!selection.length) return undefined
     const replay = replayTests(root, 'HEAD', selection)
     if (!replay.passed || replay.base.outcome !== 'red' || replay.head.outcome !== 'green') return undefined
     if (replay.base.assertions.length === 0 || replay.base.assertions.length !== replay.head.assertions.length) return undefined
+    const baseExit = replay.base.command.exit_code
+    const headExit = replay.head.command.exit_code
+    // A RED run exits nonzero and a GREEN run exits 0; anything else is not a replay Seal can trust.
+    if (!Number.isInteger(baseExit) || baseExit === 0 || headExit !== 0) return undefined
 
     const keyOf = (a: { id: string; test: string; name: string }) => `${a.id}\0${a.test}\0${a.name}`
     const headByKey = new Map<string, (typeof replay.head.assertions)[number]>()
@@ -200,7 +232,7 @@ export function regressionEvidence(root: string, changeDir: string): { red: Asse
       headByKey.set(key, h)
     }
 
-    let hasMatchedRedToGreen = false
+    let redGreen: RedGreenRecord | undefined
     const red: AssertionRecord[] = []
     const green: AssertionRecord[] = []
     for (const b of replay.base.assertions) {
@@ -214,17 +246,62 @@ export function regressionEvidence(root: string, changeDir: string): { red: Asse
       // A failed base assertion without a failures list is not an assertion RED: refuse the replay
       // explicitly rather than through a TypeError swallowed by the catch below.
       if (b.status === 'failed' && !Array.isArray(b.failures)) return undefined
-      if (b.status === 'failed' && b.failures.length > 0) hasMatchedRedToGreen = true
+      const summaries = b.status === 'failed' ? b.failures.map(f => failureSummary(f, b.test)) : []
+      // Only an assertion class is RED evidence. A test path can itself contain words Seal reads as
+      // assertion text (tests/expected.test.js), so a crash is never summarized into a record at all.
+      if (summaries.length > 0 && summaries.every(isAssertionSummary) && !redGreen) {
+        const test = `${b.test} > ${b.name}`
+        const output = summaries.join('\n')
+        redGreen = {
+          red: { test, exit_code: baseExit as number, output },
+          green: { test, exit_code: 0, output: '' },
+        }
+      }
       red.push({ test: b.test, name: b.name, status: b.status, test_sha256: baseHash })
       green.push({ test: h.test, name: h.name, status: h.status, test_sha256: headHash })
     }
-    if (!hasMatchedRedToGreen) return undefined
-    return { red, green }
+    if (!redGreen) return undefined
+    return { regression: { red, green }, red_green: redGreen }
   } catch {
     return undefined
   }
 }
 
+/** Orca's per-assertion record of the live replay (see liveRegressionReplay). */
+export function regressionEvidence(root: string, changeDir: string): { red: AssertionRecord[]; green: AssertionRecord[] } | undefined {
+  return liveRegressionReplay(root, changeDir)?.regression
+}
+
+/** Seal's evidence.red_green from the live replay (see liveRegressionReplay). */
+export function redGreenEvidence(root: string, changeDir: string): RedGreenRecord | undefined {
+  return liveRegressionReplay(root, changeDir)?.red_green
+}
+
+/**
+ * Whether the installed Seal reads evidence.red_green and accepts this record. A Seal without the
+ * contract would ignore the record and keep TW203 on its own heuristics, so the gate says so
+ * instead of counting the replay as delivered. The answer never relaxes a verdict: B-prime still
+ * requires the live replay, and a refused record leaves Seal's TW203 in place.
+ */
+export async function sealRedGreenSupport(
+  record: RedGreenRecord,
+  load: () => Promise<unknown> = () => import('seal-gate/dist/detectors/regression-evidence.js'),
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  let mod: unknown
+  try {
+    mod = await load()
+  } catch {
+    return { ok: false, reason: 'the installed Seal has no evidence.red_green contract (its regression-evidence detector is missing)' }
+  }
+  const assess = (mod as { assessRegressionEvidence?: unknown } | null)?.assessRegressionEvidence
+  if (typeof assess !== 'function') {
+    return { ok: false, reason: 'the installed Seal has no evidence.red_green contract (assessRegressionEvidence is not exported)' }
+  }
+  const assessment = (assess as (log: string, rg: unknown) => unknown)('', record) as { satisfied?: unknown; missing?: unknown }
+  if (assessment?.satisfied === true) return { ok: true }
+  const missing = Array.isArray(assessment?.missing) ? assessment.missing.filter(m => typeof m === 'string').join('; ') : ''
+  return { ok: false, reason: `the installed Seal refuses the live replay record${missing ? `: ${missing}` : ''}` }
+}
 
 export async function runGateCode(opts: {
   changeDir: string
@@ -411,6 +488,8 @@ export async function runGateCode(opts: {
   let trustMemory: { toJSON(): unknown } | null = null
   let llmHint: string | undefined
   let regression: { red: AssertionRecord[]; green: AssertionRecord[] } | undefined
+  let redGreen: RedGreenRecord | undefined
+  let redGreenNote: string | undefined
   let sealResult: SealReviewPayload
   let originalSealVerdict: GateVerdict | undefined
   let resultWithProbe: Awaited<ReturnType<typeof probePlanTasks<SealReviewPayload>>>
@@ -455,8 +534,14 @@ export async function runGateCode(opts: {
       }
     }
 
-    regression = regressionEvidence(opts.projectRoot ?? process.cwd(), opts.changeDir)
+    const replay = liveRegressionReplay(opts.projectRoot ?? process.cwd(), opts.changeDir)
+    regression = replay?.regression
     hasRegressionEvidence = Boolean(regression)
+    if (replay) {
+      const support = await sealRedGreenSupport(replay.red_green)
+      if (support.ok) redGreen = replay.red_green
+      else redGreenNote = `Live replay not delivered to Seal TW203: ${support.reason}`
+    }
 
     // Mandatory Property policy cannot be bypassed by a custom ordinary-review hook.
     if (!opts.sealReviewFn && typeof Seal?.review !== 'function') {
@@ -477,6 +562,7 @@ export async function runGateCode(opts: {
         build_log: '',
         references,
         ...(regression ? { regression } : {}),
+        ...(redGreen ? { red_green: redGreen } : {}),
       },
       context: { agent_id: 'orca-agent', agent_role: 'developer',
         ...(propertyBridge ? { property_contracts: propertyBridge.contracts } : {}) },
@@ -488,7 +574,9 @@ export async function runGateCode(opts: {
     }
 
     const enforced = enforceMonotonicTw203(validated.value, diffOutput, testEvidence.testLog, Boolean(regression))
-    sealResult = enforced.result
+    sealResult = redGreenNote
+      ? { ...enforced.result, advisory_notes: [...(enforced.result.advisory_notes ?? []), redGreenNote] }
+      : enforced.result
     originalSealVerdict = enforced.originalSealVerdict
 
     // Preserve Standard's review history even when later checks abort the gate.
@@ -582,7 +670,7 @@ export async function runGateCode(opts: {
     const verdictDir = join(opts.changeDir, '.harness', 'gate-verdicts')
     mkdirSync(verdictDir, { recursive: true })
     writeFileSync(join(verdictDir, `${nextVerdictTimestamp(verdictDir)}.json`), JSON.stringify({ ...resultWithProbe.result, ...verdictEntry,
-      reviewed_files, regression_evidence: Boolean(regression), applies_to: appliesTo,
+      reviewed_files, regression_evidence: Boolean(regression), red_green_evidence: Boolean(redGreen), applies_to: appliesTo,
       ...(reviewRequest ? { review_request: reviewRequest } : {}),
       ...(originalSealVerdict ? { original_seal_verdict: originalSealVerdict } : {}),
       ...(lightweight ? {
@@ -635,6 +723,10 @@ type ProbeOpt = {
   run_command: [string, string[]]
   workdir: string
   cap?: number
+  /** How a failing run proves an assertion failed; see probeRunner. */
+  assertion_evidence?: 'bun' | 'output-text'
+  failure_pattern?: RegExp
+  timeout_ms?: number
 }
 
 export type CheckTestPinsBehaviorFn = (opts: ProbeOpt) => Promise<ProbeOutcome>
@@ -720,14 +812,20 @@ export async function probePlanTasks<T extends { advisory_notes?: string[]; trus
       advisory.push(`mutation-probe: ${task.id} — test file not found: ${task.test}`)
       continue
     }
+    // The probe runs the project's own configured test runner, not one fixed tool.
+    const runner = probeRunner(projectRoot, testFile)
+    if ('skip' in runner) {
+      advisory.push(`mutation-probe: ${task.id} — not probed: ${runner.skip}`)
+      continue
+    }
     probeOpts.push({
       taskId: task.id,
       opt: {
         criterion: task.acceptance,
         test_file: testFile,
-        run_command: ['bun', ['test', testFile]],
         workdir: projectRoot,
         cap: 1, // pinned/unpinned is binary — one survivor is already proof, stop probing
+        ...runner,
       },
     })
   }

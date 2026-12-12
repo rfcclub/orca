@@ -230,6 +230,16 @@ intent → plan → branch → apply → gate-code → verify → finish → arc
   produces a PASS/BLOCK verdict, a trust score, and (if `plan.json`
   tasks have tests) a mutation-probe pass confirming each test actually
   pins its behavior, not just asserts something true-by-construction.
+  The probe runs each test with the project's own runner (`tdd.framework`):
+  vitest, bun, python-unittest, go-test or junit-maven. A framework the probe
+  cannot run yet (cargo-test, cmake-gtest and others) gets an advisory note
+  that says the task was not probed, never a run under another tool.
+  A mutation run counts as a kill only on the runner's own assertion
+  failure: for go-test, only the tests the file declares run, and only a
+  failure line at one of their check calls counts (a `t.Log` line or
+  another test's failure does not); python-unittest runs with `-B` and an
+  empty `pycache_prefix` (Python 3.8+), so a cached `.pyc` never stands in
+  for a mutation.
 
 ## Step-by-Step Walkthrough (manual)
 
