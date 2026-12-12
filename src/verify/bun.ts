@@ -8,15 +8,20 @@ import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type Tes
 
 type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
 
-/** The bun binary on PATH (or ORCA_BUN, which must be absolute), resolved to its real file. */
-export function bunBinary(): string {
+/**
+ * The bun binary on PATH (or ORCA_BUN, which must be absolute), resolved to its real file.
+ * On Windows only bun.exe is a candidate: the extensionless `bun` next to it is an npm/PowerShell
+ * shim that cannot be started without a shell.
+ */
+export function bunBinary(platform: NodeJS.Platform = process.platform): string {
   const given = process.env.ORCA_BUN;
   if (given !== undefined && !isAbsolute(given)) throw new Error('ORCA_BUN must be an absolute path');
-  const candidates = given ? [given] : (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, 'bun'));
+  const name = platform === 'win32' ? 'bun.exe' : 'bun';
+  const candidates = given ? [given] : (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, name));
   for (const candidate of candidates) {
     if (existsSync(candidate) && statSync(candidate).isFile()) return realpathSync(candidate);
   }
-  throw new Error('bun binary not found on PATH (set ORCA_BUN)');
+  throw new Error(`${name} binary not found on PATH (set ORCA_BUN)`);
 }
 
 // Wraps every matcher of expect(x) and expect(x).not so that a failing expectation carries the run's nonce.

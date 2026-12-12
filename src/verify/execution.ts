@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { propertyEvidence, type PropertyContract } from '../property/evidence.js';
 import { bunEvidence, executeBunTests } from './bun.js';
+import { LEGACY_WORKSPACE_DIR } from '../legacy.js';
 
 export interface TestSelection { id: string; test: string; assertion?: string; property?: PropertyContract }
 export interface SourceBinding { head: string; diff_sha256: string; tree_sha256: string }
@@ -112,8 +113,9 @@ function reportEvidence(root: string, selection: TestSelection[], report: string
  * The project's tdd.framework from openspec/config.yaml or orca/config.yaml; vitest when neither sets one.
  * Only that key is read, so placeholders or values elsewhere in the file cannot change how tests execute.
  */
+/** tdd.framework from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
 export function frameworkOf(root: string): string {
-  for (const dir of ['openspec', 'orca']) {
+  for (const dir of ['openspec', LEGACY_WORKSPACE_DIR, 'orca']) {
     const path = join(root, dir, 'config.yaml');
     if (!existsSync(path)) continue;
     let section = '';
