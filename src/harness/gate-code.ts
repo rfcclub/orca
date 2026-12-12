@@ -513,25 +513,30 @@ export async function runGateCode(opts: {
 
   // Replay and review run tests and tools; a tracked file they wrote would leave this verdict
   // bound to a diff that no longer exists, so stop instead of recording it.
-  // An aborted run publishes no verdict of its own; a prior one is superseded by a stated BLOCK.
+  // Final revalidation. An aborted run publishes no verdict of its own; a prior one is superseded by a
+  // stated BLOCK. A read that throws here (diff collection, the approved spec source, the revision)
+  // aborts the same way and keeps its own error as the reported cause.
   const recorded = hadPriorVerdict ? 'the prior verdict is superseded by BLOCK' : 'no verdict recorded'
-  if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput) {
-    failWithoutVerdict(
-      new Error(`Reviewed diff changed during gate-code (a test or tool modified tracked files); ${recorded} -- rerun the gate`),
-      'Reviewed diff changed during gate-code (a test or tool modified tracked files)', ABORTED_RUN_ISSUE)
-  }
-
-  if (lightweight) {
-    const fresh = readLightweight()
-    if (fresh?.source !== lightweight.source || fresh.sha256 !== lightweight.sha256) {
-      failWithoutVerdict(new Error(`Approved Lightweight spec binding changed during gate-code; ${recorded}`),
-        'Approved Lightweight spec binding changed during gate-code', ABORTED_RUN_ISSUE)
+  let abort: { err: unknown; reason: string } | undefined
+  try {
+    if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput) {
+      const reason = 'Reviewed diff changed during gate-code (a test or tool modified tracked files)'
+      abort = { err: new Error(`${reason}; ${recorded} -- rerun the gate`), reason }
+    } else if (lightweight) {
+      const fresh = readLightweight()
+      if (fresh?.source !== lightweight.source || fresh.sha256 !== lightweight.sha256) {
+        const reason = 'Approved Lightweight spec binding changed during gate-code'
+        abort = { err: new Error(`${reason}; ${recorded}`), reason }
+      } else if (reviewedCodeHead(opts.changeDir) !== reviewedHead) {
+        const reason = 'Reviewed revision changed during gate-code'
+        abort = { err: new Error(`${reason}; ${recorded}`), reason }
+      }
     }
-    if (reviewedCodeHead(opts.changeDir) !== reviewedHead) {
-      failWithoutVerdict(new Error(`Reviewed revision changed during gate-code; ${recorded}`),
-        'Reviewed revision changed during gate-code', ABORTED_RUN_ISSUE)
-    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    abort = { err, reason: `Final revalidation failed during gate-code: ${message}` }
   }
+  if (abort) failWithoutVerdict(abort.err, abort.reason, ABORTED_RUN_ISSUE)
 
   // Build verdict entry for phase.json using the final effective verdict
   const verdictEntry: VerdictEntry = {

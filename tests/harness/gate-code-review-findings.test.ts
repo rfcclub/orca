@@ -162,7 +162,45 @@ describe('#39 unwritable .harness', () => {
   })
 })
 
+describe('#39 unwritable pending-marker directory', () => {
+  it.skipIf(isRoot)('blocks a recorded PASS when the marker directory refuses writes while .harness stays writable', async () => {
+    const { root, change } = project()
+    seedPass(change)
+    mkdirSync(recheckPendingPath(change))
+    chmodSync(recheckPendingPath(change), 0o555)
+    await expect(runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true, sealReviewFn: PASS })).rejects.toThrow()
+    expect(markers(change)).toEqual([])
+    const latest = readLatestVerdicts(change).code
+    expect(latest?.verdict).toBe('BLOCK')
+    expect(latest?.harness_unwritable).toBe(true)
+    expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/pending-marker directory/)
+    chmodSync(recheckPendingPath(change), 0o755)
+    expect(readLatestVerdicts(change).code?.verdict).toBe('PASS')
+  })
+})
+
 describe('#41 aborted rerun with a prior verdict', () => {
+  it('routes a final revalidation read that throws through the same abort, keeping its error', async () => {
+    const { root, change } = project()
+    const verdictDir = seedPass(change)
+    const limit = Buffer.byteLength(reviewedCodeDiff(change)) + 64
+    // The review grows the tracked diff past the byte ceiling, so the final diff collection throws.
+    const error = await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true, diffMaxBytes: limit,
+      sealReviewFn: async () => { writeFileSync(join(root, 'source.js'), 'export const v = 2;\n' + '// pad\n'.repeat(200)); return PASS() } })
+      .then(() => null, (e: Error & { code?: string }) => e)
+    expect((error as { code?: string } | null)?.code).toBe('diff_collection_failed')
+    expect(markers(change)).toEqual([])
+    const receipt = latestReceipt(verdictDir)
+    expect(receipt.blocking_issues[0].rule_id).toBe('GATE_RUN_ABORTED')
+    expect(receipt.blocking_issues[0].evidence).toMatch(/Final revalidation failed/)
+    expect(readLatestVerdicts(change).code?.verdict).toBe('BLOCK')
+
+    writeFileSync(join(root, 'source.js'), 'export const v = 2;\n')
+    const rerun = await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true, diffMaxBytes: limit, sealReviewFn: PASS })
+    expect(rerun.verdict).toBe('PASS')
+    expect(readLatestVerdicts(change).code?.verdict).toBe('PASS')
+  })
+
   it('supersedes the prior verdict with a stated BLOCK, clears its own marker, and a later run in the same process publishes', async () => {
     const { root, change } = project()
     const verdictDir = seedPass(change)

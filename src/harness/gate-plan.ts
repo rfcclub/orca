@@ -192,19 +192,23 @@ export function hasPendingRecheck(changeDir: string): boolean {
 }
 
 /**
- * True when the change's `.harness` directory exists but cannot be written. gate-code invalidates a
- * prior verdict by writing its pending marker there before any review; when it cannot, a rerun dies
+ * True when the change's `.harness` directory or the pending-marker directory inside it exists but
+ * cannot be written. gate-code invalidates a prior verdict by writing its pending marker there before
+ * any review; when it cannot, a rerun dies
  * before it can supersede anything, so no recorded verdict may be treated as current (fail closed).
  */
 export function harnessUnwritable(changeDir: string): boolean {
-  const harness = join(changeDir, '.harness')
-  if (!existsSync(harness)) return false
-  try {
-    accessSync(harness, constants.W_OK | constants.X_OK)
-    return false
-  } catch {
-    return true
+  // The marker's own directory is checked too: it can exist (empty) and refuse writes while
+  // `.harness` itself stays writable, and then no marker can be created there either.
+  for (const dir of [join(changeDir, '.harness'), recheckPendingPath(changeDir)]) {
+    if (!existsSync(dir)) continue
+    try {
+      accessSync(dir, constants.W_OK | constants.X_OK)
+    } catch {
+      return true
+    }
   }
+  return false
 }
 
 /** Numeric-prefix ordering so timestamp filenames sort chronologically across digit-width boundaries. */
