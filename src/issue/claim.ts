@@ -25,10 +25,26 @@ const ownersOf = (labels: string[]) => labels.filter(l => l.startsWith(OWNER_PRE
 
 export type ClaimResult =
   | { claimed: true }
-  | { claimed: false; reason: 'not-approved' | 'approval-not-trusted' | 'taken'; owner?: string; detail: string };
+  | { claimed: false; reason: 'not-approved' | 'approval-not-trusted' | 'taken' | 'retry'; owner?: string; detail: string };
 
 function lastLabeler(events: LabelEvent[], label: string): string | undefined {
   return [...events].reverse().find(e => e.action === 'labeled' && e.label === label)?.actor;
+}
+
+/**
+ * Among the owner labels on the issue now, the one whose current claim began first. A label's current
+ * claim is its latest `labeled` event; an older one belongs to an earlier claim that was released.
+ * When the events do not yet show a current claim for every present label (they can lag the labels),
+ * no owner can be established and the result is undefined, so the caller fails closed.
+ */
+export function currentOwnerLabel(events: LabelEvent[], present: string[]): string | undefined {
+  const start = new Map<string, number>();
+  for (const label of present) {
+    const last = events.map((e, i) => ({ e, i })).filter(({ e }) => e.label === label).at(-1);
+    if (!last || last.e.action !== 'labeled') return undefined;
+    start.set(label, last.i);
+  }
+  return [...start].sort((a, b) => a[1] - b[1])[0]?.[0];
 }
 
 /**
@@ -45,18 +61,28 @@ function approvalTrusted(events: LabelEvent[], actors: Actors, author: string, a
   return decision.ok ? null : `orca:approved was added by @${actor}, who cannot approve this issue (${decision.reason})`;
 }
 
+const LABEL_COLOR = 'ededed';
+
 /** Puts exactly one status label on the issue; the others are removed. */
 async function replaceStatus(port: GitHubPort, number: number, labels: string[], status: IssueStatus): Promise<void> {
   const target = statusLabel(status);
   for (const l of labels) if (STATUS_LABELS.includes(l) && l !== target) await port.removeLabel(number, l);
-  if (!labels.includes(target)) await port.addLabel(number, target);
+  if (!labels.includes(target)) {
+    // a repository set up before status labels existed does not have them yet
+    await port.ensureLabel(target, LABEL_COLOR, 'managed by orca');
+    await port.addLabel(number, target);
+  }
 }
 
 /**
  * Claims an approved, unowned issue for `agent`. GitHub has no conditional label write, so the claim
  * is add-then-check: after adding its owner label the agent reads the label events, and among owner
- * labels still on the issue the one added first wins. Every racing agent reads the same order, so
- * exactly one keeps its label; the others remove theirs and are told the issue is taken.
+ * labels still on the issue the one whose current claim began first wins. Every racing agent reads
+ * the same order, so exactly one keeps its label; the others remove theirs and are told the issue is
+ * taken. When the order cannot be read yet, the agent removes its label and is told to retry.
+ *
+ * Claiming again an issue the agent already owns is allowed (a claim that stopped half way can be
+ * finished), but goes through the same approval check and owner arbitration as a first claim.
  */
 export async function claimIssue(input: { port: GitHubPort; number: number; agent: string; botLogin?: string }): Promise<ClaimResult> {
   const { port, number, agent } = input;
@@ -65,27 +91,35 @@ export async function claimIssue(input: { port: GitHubPort; number: number; agen
     return { claimed: false, reason: 'not-approved', detail: `#${number} has no ${APPROVED_LABEL}; only an approved issue can be claimed` };
   }
   const current = ownersOf(issue.labels);
-  if (current.length) {
-    if (current.some(o => same(o, agent))) return { claimed: true };
+  const owned = current.some(o => same(o, agent));
+  if (current.length && !owned) {
     return { claimed: false, reason: 'taken', owner: current[0], detail: `#${number} is already claimed by ${current[0]}` };
   }
   const why = approvalTrusted(await port.listLabelEvents(number), await loadActors(port), issue.author, agent, input.botLogin ?? DEFAULT_BOT_LOGIN);
   if (why) return { claimed: false, reason: 'approval-not-trusted', detail: `#${number}: ${why}` };
 
-  const mine = `${OWNER_PREFIX}${agent}`;
-  await port.addLabel(number, mine);
+  const mine = issue.labels.find(l => l.startsWith(OWNER_PREFIX) && same(l.slice(OWNER_PREFIX.length), agent)) ?? `${OWNER_PREFIX}${agent}`;
+  if (!owned) {
+    // a per-agent label does not exist until its first claim
+    await port.ensureLabel(mine, LABEL_COLOR, `claimed by ${agent} (managed by orca)`);
+    await port.addLabel(number, mine);
+  }
 
   const after = await port.getIssue(number);
-  const present = new Set(after.labels.filter(l => l.startsWith(OWNER_PREFIX)));
-  const firstAdded = (await port.listLabelEvents(number))
-    .filter(e => e.action === 'labeled' && present.has(e.label))
-    .map(e => e.label)[0] ?? mine;
-  if (firstAdded !== mine) {
-    await port.removeLabel(number, mine);
-    const owner = firstAdded.slice(OWNER_PREFIX.length);
-    return { claimed: false, reason: 'taken', owner, detail: `#${number} was claimed by ${owner} first` };
+  const present = after.labels.filter(l => l.startsWith(OWNER_PREFIX));
+  if (present.length > 1 || !present.includes(mine)) {
+    const winner = present.includes(mine) ? currentOwnerLabel(await port.listLabelEvents(number), present) : undefined;
+    if (winner !== mine) {
+      if (present.includes(mine)) await port.removeLabel(number, mine);
+      if (!winner) {
+        return { claimed: false, reason: 'retry', detail: `#${number}: another claim is in progress and its order is not visible yet; retry the claim` };
+      }
+      const owner = winner.slice(OWNER_PREFIX.length);
+      return { claimed: false, reason: 'taken', owner, detail: `#${number} was claimed by ${owner} first` };
+    }
   }
-  await replaceStatus(port, number, after.labels, 'in-development');
+  if (!owned) await replaceStatus(port, number, after.labels, 'in-development');
+  else if (!after.labels.some(l => STATUS_LABELS.includes(l))) await replaceStatus(port, number, after.labels, 'in-development');
   return { claimed: true };
 }
 

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { FakeGitHub } from '../helpers/fake-github.js';
 import { APPROVED_LABEL, ACTORS_PATH } from '../../src/issue/approve-flow.js';
-import { claimIssue, releaseClaim, setIssueStatus, DEFAULT_BOT_LOGIN } from '../../src/issue/claim.js';
+import { claimIssue, currentOwnerLabel, releaseClaim, setIssueStatus, DEFAULT_BOT_LOGIN } from '../../src/issue/claim.js';
 import type { GitHubPort } from '../../src/issue/github.js';
 
 const ACTORS = 'reviewers:\n  - login: alice\n    kind: human\n  - login: reviewer-bot\n    kind: agent\nagents:\n  - agent-a\n  - agent-b\n';
@@ -27,6 +27,7 @@ const labels = async (n = 7) => (await gh.getIssue(n)).labels;
 
 beforeEach(() => {
   gh = new FakeGitHub();
+  gh.requireProvisioned = true;
   gh.setDefaultBranchFile(ACTORS_PATH, ACTORS);
 });
 
@@ -84,10 +85,74 @@ describe('claimIssue', () => {
     expect(await claimIssue({ port: as('agent-b'), number: 7, agent: 'agent-b' })).toEqual({ claimed: true });
   });
 
+  it('creates the per-agent owner label before adding it to the issue', async () => {
+    approvedIssue();
+    expect(await claimIssue({ port: as('agent-b'), number: 7, agent: 'agent-b' })).toEqual({ claimed: true });
+    const ensure = gh.calls.indexOf('ensureLabel:owner:agent-b');
+    expect(ensure).toBeGreaterThan(-1);
+    expect(ensure).toBeLessThan(gh.calls.indexOf('addLabel:7:owner:agent-b'));
+    expect(gh.labelsEnsured).toContain('status:in-development');
+  });
+
+  it('runs the approval check before accepting an owner label the agent added by hand', async () => {
+    approvedIssue(7, 'agent-b');
+    gh.labelAs(7, 'owner:agent-b', 'agent-b');
+    expect(await claimIssue({ port: as('agent-b'), number: 7, agent: 'agent-b' })).toMatchObject({ reason: 'approval-not-trusted' });
+    expect(await labels()).not.toContain('status:in-development');
+  });
+
+  it('finishes a claim that stopped before its status was set', async () => {
+    approvedIssue();
+    gh.labelAs(7, 'owner:agent-b', 'agent-b');
+    expect(await claimIssue({ port: as('agent-b'), number: 7, agent: 'agent-b' })).toEqual({ claimed: true });
+    expect(await labels()).toContain('status:in-development');
+  });
+
+  it('lets a rival current claim beat an owner label whose earlier claim was released', async () => {
+    approvedIssue();
+    await claimIssue({ port: as('agent-a'), number: 7, agent: 'agent-a' });
+    await releaseClaim({ port: as('alice'), number: 7, actor: 'alice' });
+    // agent-b adds its label and is about to check; agent-a re-adds its old label meanwhile
+    gh.labelAs(7, 'owner:agent-b', 'agent-b');
+    const a = await claimIssue({ port: as('agent-a'), number: 7, agent: 'agent-a' });
+    expect(a).toMatchObject({ claimed: false, reason: 'taken' });
+  });
+
+  it('removes its label and asks for a retry when the events lag the labels', async () => {
+    approvedIssue();
+    const port = as('agent-b');
+    const real = port.getIssue.bind(port);
+    let first = true;
+    // agent-b reads the issue just before agent-a's label lands, so it passes the first check
+    (port as { getIssue: typeof real }).getIssue = async (n: number) => {
+      const issue = await real(n);
+      if (first) { first = false; issue.labels = issue.labels.filter(l => l !== 'owner:agent-a'); }
+      return issue;
+    };
+    gh.labelAs(7, 'owner:agent-a', 'agent-a');
+    gh.eventLag = 1; // the newest label event (agent-b's own) is not visible yet
+    const r = await claimIssue({ port, number: 7, agent: 'agent-b' });
+    expect(r).toMatchObject({ claimed: false, reason: 'retry' });
+    expect(await labels()).not.toContain('owner:agent-b');
+    expect(await labels()).toContain('owner:agent-a');
+  });
+
   it('keeps working for an approved issue that predates status labels', async () => {
     approvedIssue();
     gh.labelAs(7, 'orca:spec', 'alice');
     expect(await claimIssue({ port: as('agent-a'), number: 7, agent: 'agent-a' })).toEqual({ claimed: true });
+  });
+});
+
+describe('currentOwnerLabel', () => {
+  const ev = (action: 'labeled' | 'unlabeled', label: string) => ({ action, label, actor: 'x' });
+  it('orders labels by the start of their current claim', () => {
+    const events = [ev('labeled', 'owner:a'), ev('unlabeled', 'owner:a'), ev('labeled', 'owner:b'), ev('labeled', 'owner:a')];
+    expect(currentOwnerLabel(events, ['owner:a', 'owner:b'])).toBe('owner:b');
+  });
+  it('returns nothing when a present label has no current labeled event', () => {
+    expect(currentOwnerLabel([ev('labeled', 'owner:a')], ['owner:a', 'owner:b'])).toBeUndefined();
+    expect(currentOwnerLabel([ev('labeled', 'owner:a'), ev('unlabeled', 'owner:a')], ['owner:a'])).toBeUndefined();
   });
 });
 

@@ -36,7 +36,7 @@ orca issue status <number> <in-development|pr-open|needs-human|done> [--question
 orca issue release <number>
 ```
 
-- `claim` gives an approved issue one owner: it adds `owner:<your gh login>` and `status:in-development`. An issue without `orca:approved`, or whose `orca:approved` was not added by the approval workflow or a reviewer who may approve it, is refused. When two agents claim at once, the owner label added first wins and the other agent's label is taken back; it is told the issue is taken.
+- `claim` gives an approved issue one owner: it adds `owner:<your gh login>` and `status:in-development`. An issue without `orca:approved`, or whose `orca:approved` was not added by the approval workflow or a reviewer who may approve it, is refused. When two agents claim at once, the claim whose owner label was added first (since any earlier release) wins and the other agent's label is taken back; it is told the issue is taken. If GitHub's label events do not show the order yet, the agent removes its label and is told to retry. Claiming an issue you already own finishes a claim that stopped half way, after the same approval check.
 - The issue has one `status:*` label at a time. Move it to `pr-open` when the PR is up and `done` when it merged.
 - When a question would change the approved outcome or its risk, run `status <n> needs-human --question "..."` and stop. The question is posted on the issue and your owner label stays. Only a human reviewer moves it back to `in-development`. Do not ask the human anything else.
 - `release` is for a human reviewer whose agent disappeared: it removes the owner and status labels so another agent can claim.

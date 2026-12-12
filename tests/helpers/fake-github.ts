@@ -14,9 +14,15 @@ export class FakeGitHub implements GitHubPort {
   private labelEvents = new Map<number, LabelEvent[]>();
   /** Who the port acts as; label writes are recorded under this login. */
   actingAs = 'orca-agent';
+  /** When set, addLabel refuses a label the repository does not have, as a strict repository would. */
+  requireProvisioned = false;
+  private repoLabels = new Set<string>();
+  /** Test helper: hide the newest label events, as GitHub's events can lag the labels. */
+  eventLag = 0;
 
   /** Test helper: record a label added by someone else, as GitHub's events would show it. */
   labelAs(number: number, label: string, actor: string): void {
+    this.repoLabels.add(label);
     const i = this.issue(number);
     if (!i.labels.includes(label)) i.labels.push(label);
     this.event(number, { action: 'labeled', label, actor });
@@ -29,6 +35,7 @@ export class FakeGitHub implements GitHubPort {
   }
 
   addIssue(issue: Issue): void {
+    issue.labels.forEach(l => this.repoLabels.add(l));
     this.issues.set(issue.number, { ...issue, labels: [...issue.labels] });
   }
 
@@ -76,6 +83,7 @@ export class FakeGitHub implements GitHubPort {
 
   async addLabel(number: number, label: string): Promise<void> {
     this.enter(`addLabel:${number}:${label}`);
+    if (this.requireProvisioned && !this.repoLabels.has(label)) throw new Error(`label "${label}" does not exist in the repository`);
     const i = this.issue(number);
     if (!i.labels.includes(label)) i.labels.push(label);
     this.event(number, { action: 'labeled', label, actor: this.actingAs });
@@ -127,11 +135,13 @@ export class FakeGitHub implements GitHubPort {
   async ensureLabel(name: string, _color: string, _description: string): Promise<void> {
     this.enter(`ensureLabel:${name}`);
     if (!this.labelsEnsured.includes(name)) this.labelsEnsured.push(name);
+    this.repoLabels.add(name);
   }
 
   async listLabelEvents(number: number): Promise<LabelEvent[]> {
     this.enter(`listLabelEvents:${number}`);
-    return (this.labelEvents.get(number) ?? []).map(e => ({ ...e }));
+    const all = this.labelEvents.get(number) ?? [];
+    return all.slice(0, Math.max(0, all.length - this.eventLag)).map(e => ({ ...e }));
   }
 
   async currentLogin(): Promise<string> {
