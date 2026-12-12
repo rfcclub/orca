@@ -35,9 +35,13 @@ Events: `request` (with optional `parent`, `restrict_targets`, `enrollment`), `a
 
 - **FAIL** names the invariant, the event index, what was expected and observed, and the
   causal events (the request and its lifecycle, plus capacity, policy and enrollment changes).
-- **INCONCLUSIVE** when a charge-changing event has no ledger observation after it, or the
-  trace is malformed. Missing evidence never passes.
-- **PASS** only when every charge change was observed and no invariant broke.
+- **INCONCLUSIVE** when a charge-changing event has no ledger observation after it, a capacity
+  grant or config change has no independent capacity reading after it, two observations name
+  the same event, an event's own fields are malformed, or the trace is empty. Missing or
+  ambiguous evidence never passes.
+- **PASS** only when every charge and capacity change was observed and no invariant broke.
+  Every result carries `coverage` (events, observations, event kinds), so a PASS over a thin
+  trace reads as thin.
 
 ## Invariants
 
@@ -47,11 +51,11 @@ Events: `request` (with optional `parent`, `restrict_targets`, `enrollment`), `a
 | `charge-until-cleanup` | Cancellation requests, crashes, recovery and fallback keep the charge. Only a confirmed cleanup or completion frees it, once, for the current generation. |
 | `stale-generation` | Recovery moves to a newer generation; a stale completion frees nothing. |
 | `capacity-authority` | Only `admin`, `human` or `policy` authority grants transient capacity (until `expires_at`) or changes configured capacity. An agent's proposal changes nothing. |
-| `allowlist-precedence` | An administrator allowlist wins over requested targets. |
-| `worker-inheritance` | A worker inherits its parent's target restrictions and can only narrow them. |
-| `stale-enrollment` | A request on a revoked enrollment generation is rejected. |
+| `allowlist-precedence` | An administrator allowlist wins over requested targets, at admission, after fallback and at dispatch. |
+| `worker-inheritance` | A worker inherits its parent's target restrictions and can only narrow them; a fallback destination must stay within them. |
+| `stale-enrollment` | A revoked enrollment generation is rejected at admission and at dispatch, so revocation in between is caught. |
 | `policy-change` | Admission and dispatch are re-checked against the current policy version. |
-| `execution-target` | Only a valid target is admitted. |
+| `execution-target` | Only a valid target is admitted, fallen back to or dispatched to. |
 | `ledger` | The observed ledger matches the charges the trace implies. |
 
 ## Seeded exploration
@@ -67,5 +71,8 @@ batch, cancellations, duplicate and stale completions, crashes, recovery, fallba
 grants by trusted and untrusted authority, policy changes, enrollment revocation and clock
 ticks), runs them through your fake provider, and checks each trace. The same seed gives the
 same sequences. A failure is shrunk to a short counterexample, returned with its trace so it
-can be kept as a regression case. The default generator is `governanceCommands()`; pass your
+can be kept as a regression case. An INCONCLUSIVE trace or an exception from your adapter or
+the checker counts as a failure, never a PASS. The counterexample is run once more; if that run
+does not give the same result, the exploration is INCONCLUSIVE and the first failure is kept.
+A sequence your governor turns into no events is counted in the detail, not failed. The default generator is `governanceCommands()`; pass your
 own with `commands`.
