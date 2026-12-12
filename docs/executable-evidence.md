@@ -145,7 +145,9 @@ tdd:
 
 Without that line a run whose passes rest on method-pass evidence is
 inconclusive, and a receipt made under the opt-in stops validating once the line
-is removed. Runners that see each check run (vitest, bun, python-unittest) are
+is removed. The line must appear once, with a plain `true`: a repeated key, a
+quoted value or a trailing comment keeps the strict gate on, and the config
+loader refuses a repeated key. Runners that see each check run (vitest, bun, python-unittest) are
 not affected.
 
 The receipt keeps a summary of the Surefire reports, not the reports: each
@@ -154,8 +156,9 @@ exception type (`AssertionError: org.opentest4j.AssertionFailedError`, never the
 message), and the suite totals. Surefire XML can hold system properties,
 environment values and captured test output, and a failure message or Maven's
 console can quote any value a test touched, so none of these is saved: the
-receipt's command `stdout` and `stderr` are empty. `orca verify` prints the end
-of Maven's console when a run fails, without saving it. `--base` replay
+receipt's command `stdout` and `stderr` are empty. When a run fails,
+`orca verify --runner-output` prints the end of Maven's console without saving
+it; by default it is not printed either, since CI keeps console logs. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.
@@ -202,7 +205,7 @@ keeps a summary of the `-json` events (each test's package, name, status, the
 `file_test.go:N` location of each reported check without its message, and each
 package's result), not the event stream itself. The command's `stdout` and
 `stderr` are saved empty, because the events carry everything the tests print;
-`orca verify` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
+`orca verify --runner-output` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
 

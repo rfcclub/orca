@@ -26,6 +26,8 @@ describe('Config System', () => {
   it('reads accept_method_pass, off by default', () => {
     expect(loadConfig(`tdd:\n  framework: junit-maven\n`).tdd.acceptMethodPass).toBe(false);
     expect(loadConfig(`tdd:\n  accept_method_pass: true\n`).tdd.acceptMethodPass).toBe(true);
+    expect(() => loadConfig(`tdd:\n  accept_method_pass: false\n  accept_method_pass: true\n`)).toThrow(/more than once/);
+    expect(() => loadConfig(`tdd:\n  accept_method_pass: true\ntdd:\n  accept_method_pass: false\n`)).toThrow(/more than once/);
   });
 
   it('validates framework enum', () => {
