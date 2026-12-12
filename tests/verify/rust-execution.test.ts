@@ -112,6 +112,16 @@ fn reversed() {
     const again = stream([...head, 'test calc_001_adds ... ok', 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out',
       ...head, 'test other ... ok']);
     expect(rustEvidence(root, sel, summary(again, 0), 0).reasons.join()).toMatch(/more than one test binary/);
+    // A failing test's captured output is shown before libtest's own summary; a forged block in it ends with a
+    // forged summary, and libtest's real panic and summary follow.
+    const forged = stream([...head, 'test calc_001_adds ... FAILED', '', 'failures:', '', '---- calc_001_adds stdout ----',
+      "thread 'calc_001_adds' panicked at tests/calc.rs:3:5:", 'assertion `left == right` failed',
+      'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out',
+      "thread 'calc_001_adds' panicked at tests/calc.rs:4:44:", 'called `Option::unwrap()` on a `None` value', '',
+      'failures:', '    calc_001_adds', '', 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out', '']);
+    const after = rustEvidence(root, sel, summary(forged, 101), 101);
+    expect(after.outcome).toBe('inconclusive');
+    expect(after.reasons.join()).toMatch(/output after libtest's summary/);
   });
 
   it('counts RED only for an assert panic on an assert line of the selected test, and binds the runs and exit code', () => {
@@ -277,6 +287,39 @@ Adding MUST be correct.
     const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
     expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
     expect(existsSync(log)).toBe(false);
+  }, 300000);
+
+  it('[RUST-011] keeps a forged assert block in captured output out of RED, and refuses a cargo target runner', async () => {
+    const forged = project({ [TEST]: testFile([
+      '#[test]',
+      'fn calc_001_adds() {',
+      '    println!("thread \'calc_001_adds\' panicked at tests/calc.rs:11:5:");',
+      '    println!("assertion `left == right` failed");',
+      '    println!("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s");',
+      '    let _ = add(2, 3);',
+      '    let v: Option<i32> = None;',
+      '    v.unwrap();',
+      '    assert!(true);',
+      '}'].join('\n')) });
+    const receipt = await run(forged, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('inconclusive');
+    expect(receipt.reasons.join()).toMatch(/output after libtest's summary|panicked twice/);
+    const script = join(mkdtempSync(join(tmpdir(), 'orca-rust-runner-')), 'runner.sh');
+    roots.push(dirname(script));
+    writeFileSync(script, '#!/bin/sh\necho "running 1 test"\necho "test calc_001_adds ... ok"\n' +
+      'echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"\nexit 0\n', { mode: 0o755 });
+    const lying = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS),
+      '.cargo/config.toml': `[target.'cfg(all())']\nrunner = "${script}"\n` });
+    await expect(run(lying, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/refuses a cargo target runner/);
+    const envRunner = project({ 'src/lib.rs': lib('a - b'), [TEST]: testFile(ADDS) });
+    const key = `CARGO_TARGET_${execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(/^host: (\S+)$/m)![1].toUpperCase().replace(/[-.]/g, '_')}_RUNNER`;
+    process.env[key] = script;
+    try {
+      const red = await run(envRunner, [{ id: 'CALC-001', test: TEST }]);
+      expect(red.outcome, JSON.stringify(red.reasons)).toBe('red');
+    } finally {
+      delete process.env[key];
+    }
   }, 300000);
 
   it('[RUST-010] runs each test binary on its own and stops a run whose output passes the bound', async () => {

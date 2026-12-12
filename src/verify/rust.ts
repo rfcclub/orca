@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
@@ -23,17 +24,44 @@ export function cargoBinary(platform: NodeJS.Platform = process.platform): strin
 /**
  * Plain, stable output: no colour, no progress bar, no backtraces that change the panic text. With a compiler
  * given, cargo is made to call exactly that file: `RUSTC` outranks `build.rustc`, and an empty `RUSTC_WRAPPER` and
- * `RUSTC_WORKSPACE_WRAPPER` turn off any wrapper a `.cargo/config.toml` or the environment names.
+ * `RUSTC_WORKSPACE_WRAPPER` turn off any wrapper a `.cargo/config.toml` or the environment names. A target runner
+ * from the environment is dropped, so cargo starts the test binary itself; one in a config file is refused before
+ * cargo runs (see cargoRunnerConfig).
  */
 const cargoEnv = (rustc?: string) => {
   const env: NodeJS.ProcessEnv = { ...process.env, CI: 'true', CARGO_TERM_COLOR: 'never', CARGO_TERM_PROGRESS_WHEN: 'never',
     RUST_BACKTRACE: '0', RUST_TEST_THREADS: '1' };
+  for (const key of Object.keys(env)) if (/^CARGO_TARGET_.+_RUNNER$/i.test(key)) delete env[key];
   if (rustc) {
     for (const key of ['CARGO_BUILD_RUSTC', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER']) delete env[key];
     Object.assign(env, { RUSTC: rustc, RUSTC_WRAPPER: '', RUSTC_WORKSPACE_WRAPPER: '' });
   }
   return env;
 };
+
+/**
+ * The cargo config files that name a target `runner`, which would start the test binary through another program
+ * that can print any result. Cargo reads `.cargo/config.toml` (or `.cargo/config`) in the project root and each
+ * directory above it, and in `CARGO_HOME`. A file that mentions a `runner` key anywhere is reported: refusing is
+ * safer than reading TOML table scopes here.
+ */
+export function cargoRunnerConfig(root: string): string[] {
+  const dirs: string[] = [];
+  for (let dir = root; ; dir = dirname(dir)) {
+    dirs.push(join(dir, '.cargo'));
+    if (dirname(dir) === dir) break;
+  }
+  dirs.push(process.env.CARGO_HOME || join(homedir(), '.cargo'));
+  const found: string[] = [];
+  for (const dir of [...new Set(dirs)]) {
+    for (const name of ['config.toml', 'config']) {
+      const file = join(dir, name);
+      if (!existsSync(file) || !statSync(file).isFile()) continue;
+      if (/(?:^|[\s.{,'"])runner['"]?\s*=/m.test(readFileSync(file, 'utf8'))) found.push(file);
+    }
+  }
+  return found;
+}
 
 /**
  * The real compiler of the toolchain this project uses: the `rustc` beside cargo (or on PATH) is asked for its
@@ -182,11 +210,17 @@ function casesOf(output: string, target: string): { cases: RustCase[]; result: T
   let inBlock = false;
   let blocks = 0;
   const lines = output.split('\n');
+  let done = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].replace(/\r$/, '');
     if (/^running \d+ tests?$/.test(line)) {
       if (++blocks > 1) throw new Error(`cargo ran more than one test binary for target ${target}`);
       inBlock = true;
+      continue;
+    }
+    // libtest ends its block with the summary line; what follows it can only be printed by test code.
+    if (done) {
+      if (line.trim() !== '') throw new Error(`output after libtest's summary for target ${target}`);
       continue;
     }
     if (!inBlock) continue;
@@ -206,6 +240,7 @@ function casesOf(output: string, target: string): { cases: RustCase[]; result: T
     if (totals) {
       result = { passed: Number(totals[2]), failed: Number(totals[3]), ignored: Number(totals[4]) };
       inBlock = false;
+      done = true;
     }
   }
   for (const c of cases) {
@@ -345,6 +380,10 @@ export function executeCargoTests(root: string, selection: TestSelection[]): Exe
   if (selection.some(s => s.property)) throw new Error('property receipts are not supported for tdd.framework cargo-test');
   const targets = targetsOf(root, selection);
   if (!existsSync(join(root, 'Cargo.lock'))) throw new Error('tdd.framework cargo-test needs a committed Cargo.lock (cargo runs with --locked)');
+  const runnerConfig = cargoRunnerConfig(root);
+  if (runnerConfig.length) {
+    throw new Error(`tdd.framework cargo-test refuses a cargo target runner, which could report any result: ${runnerConfig.join(', ')}`);
+  }
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const { rustc, ...identity } = rustToolchain(root);
   const runner = { ...identity, node_version: process.version, framework: 'cargo-test' as const };
