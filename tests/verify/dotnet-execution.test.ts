@@ -209,6 +209,7 @@ describe.skipIf(!hasDotnet)('dotnet-test runner', () => {
     expect(receipt.runner.version).toMatch(/^\.NET SDK \d+\./);
     expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'CALC_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
     expect(receipt.command.args).toContain('FullyQualifiedName~Calc.Tests.CalcTests.|FullyQualifiedName~Calc.Tests.CalcTests+');
+    expect(receipt.command.args.join(' ')).toContain('--framework net8.0');
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
     expect(existsSync(join(root, 'tests/Calc.Tests/bin')) || existsSync(join(root, 'tests/Calc.Tests/obj'))).toBe(false);
   }, 300000);
@@ -299,6 +300,12 @@ public class CalcTests {
       'Directory.Build.props': '<Project><Import Project="build/frameworks.props" /></Project>',
       'build/frameworks.props': '<Project><PropertyGroup><TargetFrameworks>net8.0;net7.0</TargetFrameworks></PropertyGroup></Project>' });
     await expect(run(imported, [{ id: 'CALC-001', test: TEST }])).rejects.toThrow(/evaluates to net8\.0, net7\.0/);
+    // A list that only the test build sees: the query finds net8.0, and --framework keeps the run to it.
+    const conditional = project({ [TEST]: perTarget, [PROJECT]: XUNIT.replace('<TargetFramework>net8.0</TargetFramework>',
+      '<TargetFramework>net8.0</TargetFramework>\n    <TargetFrameworks Condition="\'$(VSTestLogger)\' != \'\'">net8.0;net7.0</TargetFrameworks>') });
+    const pinned = await run(conditional, [{ id: 'CALC-001', test: TEST }]);
+    expect(pinned.outcome, JSON.stringify(pinned.reasons) + (pinned.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
+    expect(pinned.command.args.join(' ')).toContain('--framework net8.0');
     // The mapped file holds an overload that asserts; the test the adapter runs is the other part's, which asserts nothing.
     const msClass = (body: string) => `using Microsoft.VisualStudio.TestTools.UnitTesting;\nusing Calc;\nnamespace Calc.Tests;\n[TestClass]\npublic partial class CalcTests {\n${body}\n}\n`;
     const partial = project({ [PROJECT]: MSTEST,
