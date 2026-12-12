@@ -145,7 +145,9 @@ tdd:
 
 Without that line a run whose passes rest on method-pass evidence is
 inconclusive, and a receipt made under the opt-in stops validating once the line
-is removed. Runners that see each check run (vitest, bun, python-unittest) are
+is removed. The line must appear once, with a plain `true`: a repeated key, a
+quoted value or a trailing comment keeps the strict gate on, and the config
+loader refuses a repeated key. Runners that see each check run (vitest, bun, python-unittest) are
 not affected.
 
 The receipt keeps a summary of the Surefire reports, not the reports: each
@@ -154,8 +156,9 @@ exception type (`AssertionError: org.opentest4j.AssertionFailedError`, never the
 message), and the suite totals. Surefire XML can hold system properties,
 environment values and captured test output, and a failure message or Maven's
 console can quote any value a test touched, so none of these is saved: the
-receipt's command `stdout` and `stderr` are empty. `orca verify` prints the end
-of Maven's console when a run fails, without saving it. `--base` replay
+receipt's command `stdout` and `stderr` are empty. When a run fails,
+`orca verify --runner-output` prints the end of Maven's console without saving
+it; by default it is not printed either, since CI keeps console logs. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.
@@ -202,7 +205,7 @@ keeps a summary of the `-json` events (each test's package, name, status, the
 `file_test.go:N` location of each reported check without its message, and each
 package's result), not the event stream itself. The command's `stdout` and
 `stderr` are saved empty, because the events carry everything the tests print;
-`orca verify` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
+`orca verify --runner-output` shows the end of them when a run fails. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
 
@@ -223,8 +226,8 @@ resolves `rust-toolchain.toml`, and runs cargo with `RUSTC` set to
 empty. Those outrank `build.rustc` and the wrappers a `.cargo/config.toml` or the
 environment names, so the compiler that builds the tests is the one bound. The
 receipt binds cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and
-that compiler's path and sha256. Tested with Cargo and rustc 1.97 on the stable channel. Stable
-libtest has no machine-readable output, so Orca reads its plain `--format
+that compiler's path and sha256. Tested with Cargo and rustc 1.97 on the
+stable channel. Stable libtest has no machine-readable output, so Orca reads its plain `--format
 pretty` output. Workspaces with member packages are not supported in this slice.
 
 Only integration tests are supported for now: a mapped `test` must be a file
@@ -247,12 +250,11 @@ RED comes only from the panic text of a standard assert macro:
 `assertion failed: …` from `assert!` without a message, or `assertion \`left ==
 right\` failed` (or `!=`) from `assert_eq!` and `assert_ne!`, raised at a line
 of an assert macro call in the selected test's own body in the selected file.
-A panic raised in a helper, in library code or on another line is inconclusive,
-as is any other panic,
-including `unwrap`, `panic!` and an `assert!` with a custom message (whose text
-cannot be told apart from `panic!`), a failing `Result` return, a compile
-failure, an ignored test and a `#[should_panic]` test (that attribute before or
-after `#[test]`) are inconclusive. A passing
+A panic raised in a helper, in library code or on another line is
+inconclusive. So are any other panic, including `unwrap`, `panic!` and an
+`assert!` with a custom message (whose text cannot be told apart from `panic!`),
+a failing `Result` return, a compile failure, an ignored test and a
+`#[should_panic]` test (that attribute before or after `#[test]`). A passing
 test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
 (or a `debug_` form); that scan is a precondition, so each passing Rust
 assertion carries `evidence: method-pass` and is GREEN only under

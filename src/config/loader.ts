@@ -82,6 +82,10 @@ export function loadConfig(yamlContent: string | null): OrcaConfig {
         // Try to parse as boolean
         if (value === 'true') value = true;
         if (value === 'false') value = false;
+        // The executable gate reads this key on its own and refuses a repeated one; so does the loader.
+        if (currentSection === 'tdd' && kvMatch[1] === 'accept_method_pass' && 'accept_method_pass' in raw.tdd) {
+          throw new Error('tdd.accept_method_pass is set more than once');
+        }
         raw[currentSection][kvMatch[1]] = value;
       }
       continue;
