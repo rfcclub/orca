@@ -4,10 +4,12 @@ export const LIFECYCLE = [
 ] as const
 
 export type Phase = typeof LIFECYCLE[number]
-export type GateVerdict = 'PASS' | 'PASS_WITH_WARNINGS' | 'REVISE' | 'ESCALATE_TO_REVIEWER' | 'BLOCK'
+/** Every verdict orca records or reads back, in increasing severity. The single source for verdict lists. */
+export const GATE_VERDICTS = ['PASS', 'PASS_WITH_WARNINGS', 'REVISE', 'ESCALATE_TO_REVIEWER', 'BLOCK'] as const
+export type GateVerdict = typeof GATE_VERDICTS[number]
 
 /** The verdict name older seal-gate builds and stored verdict files still use; input only. */
-const LEGACY_ESCALATION = 'ESCALATE_TO_HUMAN'
+export const LEGACY_ESCALATION = 'ESCALATE_TO_HUMAN'
 
 /** Reads the old escalation name as the new one at every point a verdict enters orca; anything else is unchanged. */
 export function normalizeGateVerdict<T extends string | undefined>(value: T): T | 'ESCALATE_TO_REVIEWER' {

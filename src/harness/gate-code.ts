@@ -7,12 +7,12 @@ import { readPhaseJson, recordGateVerdict, sha256String } from './phase-json.js'
 import { readPlanJson } from './plan-json.js'
 import { TransitionGuard } from './transition-guard.js'
 import { reviewedCodeDiff, reviewedCodeFiles, reviewedCodeHead } from './code-diff.js'
-import { selectTestEvidence } from './test-evidence.js'
+import { selectTestEvidence, type TestEvidence } from './test-evidence.js'
 import { recheckPendingPath } from './gate-plan.js'
 import { parseSpec } from '../spec/parser.js'
 import { readApprovedSpecSource } from '../verify/spec-source.js'
 import { createPropertySealBridge } from './property-seal.js'
-import { normalizeGateVerdict, type GateVerdict, type VerdictEntry } from './types.js'
+import { GATE_VERDICTS, LEGACY_ESCALATION, normalizeGateVerdict, type GateVerdict, type VerdictEntry } from './types.js'
 import { executeTests, sourceBinding, validateExecutionReceipt, type ExecutionReceipt } from '../verify/execution.js'
 import { readTestContract } from '../verify/change.js'
 import { replayTests } from '../verify/replay.js'
@@ -43,14 +43,37 @@ interface SealReviewPayload {
 }
 
 const BUG_FIX_PATTERN = /\b(fix(?:ed)?|bug|defect|regression)\b/i
-const VALID_SEAL_VERDICTS = new Set([
-  'PASS',
-  'PASS_WITH_WARNINGS',
-  'REVISE',
-  'ESCALATE_TO_REVIEWER',
-  'ESCALATE_TO_HUMAN',
-  'BLOCK',
-])
+// SEAL may still answer with the legacy escalation name; it is normalized before anything is recorded.
+const VALID_SEAL_VERDICTS: ReadonlySet<string> = new Set<string>([...GATE_VERDICTS, LEGACY_ESCALATION])
+
+/** The blocking issue a fail-closed BLOCK receipt carries. */
+interface FailClosedIssue { type: string; severity: string; rule_id: string; next_action: string }
+const SEAL_ADAPTER_ISSUE: FailClosedIssue = {
+  type: 'COMPATIBILITY_RISK', severity: 'CRITICAL', rule_id: 'SEAL_ADAPTER_CONTRACT',
+  next_action: 'Fix the Seal adapter contract error and rerun gate-code',
+}
+const SELF_CHECK_ISSUE: FailClosedIssue = {
+  type: 'EVIDENCE_INVALID', severity: 'CRITICAL', rule_id: 'SELF_CHECK_EVIDENCE',
+  next_action: 'Fix the evidence in self-check.md and rerun gate-code',
+}
+const ABORTED_RUN_ISSUE: FailClosedIssue = {
+  type: 'STATE_CHANGED', severity: 'HIGH', rule_id: 'GATE_RUN_ABORTED',
+  next_action: 'Rerun gate-code on the current tree',
+}
+
+/**
+ * Keeps the original failure as the reported error when the fail-closed receipt cannot be written
+ * either, and attaches the write failure as context instead of replacing the original.
+ */
+function withFailClosedWriteError(err: unknown, writeErr: unknown): Error {
+  const detail = writeErr instanceof Error ? writeErr.message : String(writeErr)
+  const context = ` [the fail-closed BLOCK receipt could not be written: ${detail}; the pending recheck marker keeps this change blocked]`
+  if (err instanceof Error) {
+    err.message += context
+    return err
+  }
+  return new Error(String(err) + context)
+}
 
 function nextVerdictTimestamp(verdictDir: string): number {
   let maxExisting = 0
@@ -110,12 +133,15 @@ function validateSealReviewPayload(raw: unknown): { ok: true; value: SealReviewP
  */
 function enforceMonotonicTw203(
   result: SealReviewPayload,
-  sealOutput: string,
+  diffOutput: string,
   testLog: string,
   hasLiveReplay: boolean,
 ): { result: SealReviewPayload; originalSealVerdict?: GateVerdict } {
   if (hasLiveReplay) return { result }
-  if (!BUG_FIX_PATTERN.test(sealOutput) || testLog.trim().length === 0) return { result }
+  // A change is classified as a bug fix from the reviewed diff only. Self-check claims are the
+  // agent's own words and never select stricter rules (an empty diff with "fix:" in a claim is
+  // not a bug fix).
+  if (!BUG_FIX_PATTERN.test(diffOutput) || testLog.trim().length === 0) return { result }
 
   const originalSealVerdict = normalizeGateVerdict(result.verdict)
   const hasTw203 = result.blocking_issues.some(i => i.rule_id === 'TW203')
@@ -184,6 +210,9 @@ export function regressionEvidence(root: string, changeDir: string): { red: Asse
       if (!baseHash || baseHash !== headHash) return undefined
       if (h.status !== 'passed') return undefined
       if (b.status !== 'failed' && b.status !== 'passed') return undefined
+      // A failed base assertion without a failures list is not an assertion RED: refuse the replay
+      // explicitly rather than through a TypeError swallowed by the catch below.
+      if (b.status === 'failed' && !Array.isArray(b.failures)) return undefined
       if (b.status === 'failed' && b.failures.length > 0) hasMatchedRedToGreen = true
       red.push({ test: b.test, name: b.name, status: b.status, test_sha256: baseHash })
       green.push({ test: h.test, name: h.name, status: h.status, test_sha256: headHash })
@@ -238,7 +267,7 @@ export async function runGateCode(opts: {
     throw new Error('self-check.md required before gate-code — run orca self-check first')
   }
 
-  const selfCheck = parseSelfCheck(readFileSync(selfCheckPath, 'utf-8'))
+  const selfCheckText = readFileSync(selfCheckPath, 'utf-8')
 
   const specContent = lightweight ? `## Acceptance Criteria\n${lightweight.criteria}` : findSpecContent(opts.changeDir)
 
@@ -258,15 +287,8 @@ export async function runGateCode(opts: {
     throw new Error('Working tree or revision changed while gate-code read the reviewed diff')
   }
 
-  // All test-command records, in canonical order, bounded; see selectTestEvidence.
-  // Validated before entering the fail-closed adapter boundary so malformed self-check
-  // evidence refuses cleanly without writing a verdict.
-  const testEvidence = selectTestEvidence(selfCheck.evidence)
-  const references = selfCheck.evidence
-    .filter(e => e.type === 'command')
-    .map(e => ({ type: 'command' as const, command: e.command ?? '', exit_code: e.exit_code ?? 0, output: e.output ?? '' }))
-
   let hasRegressionEvidence = false
+  let selectedEvidence: TestEvidence | undefined
   const pendingPath = recheckPendingPath(opts.changeDir)
   const hadPriorVerdict =
     existsSync(join(opts.changeDir, '.harness', 'gate-verdicts')) ||
@@ -306,7 +328,7 @@ export async function runGateCode(opts: {
     }
   }
 
-  const recordFailClosedBlock = (reason: string) => {
+  const recordFailClosedBlock = (reason: string, issue: FailClosedIssue = SEAL_ADAPTER_ISSUE) => {
     // Supersede any prior PASS for the same diff without deleting or editing historical verdict files.
     // Nested task failures write a task-scoped BLOCK receipt so readLatestVerdicts, finish, and
     // gate-pipeline all block, while leaving phase.json owned by change-level gates.
@@ -316,22 +338,22 @@ export async function runGateCode(opts: {
     const blockEntry: VerdictEntry = {
       verdict: 'BLOCK',
       bound_diff_sha256: diffSha256,
-      evidence_bound: {
-        test_log_sha256: testEvidence.sha256,
-        ...(testEvidence.records.length ? { test_records: testEvidence.records } : {}),
+      evidence_bound: selectedEvidence ? {
+        test_log_sha256: selectedEvidence.sha256,
+        ...(selectedEvidence.records.length ? { test_records: selectedEvidence.records } : {}),
         build_log_sha256: null,
-      },
+      } : { test_log_sha256: null, build_log_sha256: null },
     }
     writeFileSync(join(verdictDir, `${nextVerdictTimestamp(verdictDir)}.json`), JSON.stringify({
       ...blockEntry,
       trust_score: 0,
       blocking_issues: [{
-        type: 'COMPATIBILITY_RISK',
-        severity: 'CRITICAL',
-        rule_id: 'SEAL_ADAPTER_CONTRACT',
+        type: issue.type,
+        severity: issue.severity,
+        rule_id: issue.rule_id,
         evidence: reason,
       }],
-      next_action: 'Fix the Seal adapter contract error and rerun gate-code',
+      next_action: issue.next_action,
       reviewed_files,
       regression_evidence: hasRegressionEvidence,
       ...(opts.taskId ? { task_id: opts.taskId } : {}),
@@ -342,8 +364,43 @@ export async function runGateCode(opts: {
     clearRecheckPending()
   }
 
-  // Invalidate any prior effective verdict BEFORE any work that can fail.
+  /**
+   * Ends a run that publishes no verdict of its own and rethrows `err`. With a prior verdict on
+   * record the run has already invalidated it, so a superseding BLOCK receipt states why and the
+   * run's own marker is cleared: the change stays blocked for a stated reason until a later run
+   * publishes, and no orphaned marker outlives the run (a live-pid marker is never cleaned up by
+   * a later run in the same process). Without a prior verdict there is nothing to supersede and
+   * only the marker is cleared. If the receipt cannot be written the marker stays (fail closed)
+   * and the write error is attached to `err`.
+   */
+  const failWithoutVerdict = (err: unknown, reason: string, issue: FailClosedIssue): never => {
+    try {
+      if (hadPriorVerdict) recordFailClosedBlock(reason, issue)
+      else clearRecheckPending()
+    } catch (writeErr) {
+      throw withFailClosedWriteError(err, writeErr)
+    }
+    throw err
+  }
+
+  // Invalidate any prior effective verdict BEFORE any work that can fail, self-check parsing included.
   markRecheckPending()
+
+  // All test-command records, in canonical order, bounded; see selectTestEvidence. Malformed
+  // self-check evidence refuses before any review; a prior verdict is superseded by a BLOCK first.
+  const { selfCheck, testEvidence } = (() => {
+    try {
+      const parsed = parseSelfCheck(selfCheckText)
+      selectedEvidence = selectTestEvidence(parsed.evidence)
+      return { selfCheck: parsed, testEvidence: selectedEvidence }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return failWithoutVerdict(err, `Self-check evidence rejected: ${message}`, SELF_CHECK_ISSUE)
+    }
+  })()
+  const references = selfCheck.evidence
+    .filter(e => e.type === 'command')
+    .map(e => ({ type: 'command' as const, command: e.command ?? '', exit_code: e.exit_code ?? 0, output: e.output ?? '' }))
 
   // Structural fail-closed boundary: once gate-code has bound this diff and validated
   // self-check inputs, any failure loading/verifying/initializing/calling the SEAL
@@ -429,7 +486,7 @@ export async function runGateCode(opts: {
       throw new Error(`Unverifiable Seal adapter contract response: ${validated.reason}`)
     }
 
-    const enforced = enforceMonotonicTw203(validated.value, sealOutput, testEvidence.testLog, Boolean(regression))
+    const enforced = enforceMonotonicTw203(validated.value, diffOutput, testEvidence.testLog, Boolean(regression))
     sealResult = enforced.result
     originalSealVerdict = enforced.originalSealVerdict
 
@@ -445,28 +502,41 @@ export async function runGateCode(opts: {
     }, opts.probeDeps ?? {}, opts.projectRoot ?? process.cwd())
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    recordFailClosedBlock(`Seal adapter failure: ${message}`)
+    try {
+      recordFailClosedBlock(`Seal adapter failure: ${message}`)
+    } catch (writeErr) {
+      // Keep the SEAL error as the reported cause; the pending marker keeps the change blocked.
+      throw withFailClosedWriteError(err, writeErr)
+    }
     throw err
   }
 
   // Replay and review run tests and tools; a tracked file they wrote would leave this verdict
   // bound to a diff that no longer exists, so stop instead of recording it.
-  if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput) {
-    if (!hadPriorVerdict) clearRecheckPending()
-    throw new Error('Reviewed diff changed during gate-code (a test or tool modified tracked files); no verdict recorded -- rerun the gate')
-  }
-
-  if (lightweight) {
-    const fresh = readLightweight()
-    if (fresh?.source !== lightweight.source || fresh.sha256 !== lightweight.sha256) {
-      if (!hadPriorVerdict) clearRecheckPending()
-      throw new Error('Approved Lightweight spec binding changed during gate-code; no verdict recorded')
+  // Final revalidation. An aborted run publishes no verdict of its own; a prior one is superseded by a
+  // stated BLOCK. A read that throws here (diff collection, the approved spec source, the revision)
+  // aborts the same way and keeps its own error as the reported cause.
+  const recorded = hadPriorVerdict ? 'the prior verdict is superseded by BLOCK' : 'no verdict recorded'
+  let abort: { err: unknown; reason: string } | undefined
+  try {
+    if (reviewedCodeDiff(opts.changeDir, diffOpts) !== diffOutput) {
+      const reason = 'Reviewed diff changed during gate-code (a test or tool modified tracked files)'
+      abort = { err: new Error(`${reason}; ${recorded} -- rerun the gate`), reason }
+    } else if (lightweight) {
+      const fresh = readLightweight()
+      if (fresh?.source !== lightweight.source || fresh.sha256 !== lightweight.sha256) {
+        const reason = 'Approved Lightweight spec binding changed during gate-code'
+        abort = { err: new Error(`${reason}; ${recorded}`), reason }
+      } else if (reviewedCodeHead(opts.changeDir) !== reviewedHead) {
+        const reason = 'Reviewed revision changed during gate-code'
+        abort = { err: new Error(`${reason}; ${recorded}`), reason }
+      }
     }
-    if (reviewedCodeHead(opts.changeDir) !== reviewedHead) {
-      if (!hadPriorVerdict) clearRecheckPending()
-      throw new Error('Reviewed revision changed during gate-code; no verdict recorded')
-    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    abort = { err, reason: `Final revalidation failed during gate-code: ${message}` }
   }
+  if (abort) failWithoutVerdict(abort.err, abort.reason, ABORTED_RUN_ISSUE)
 
   // Build verdict entry for phase.json using the final effective verdict
   const verdictEntry: VerdictEntry = {
@@ -507,8 +577,9 @@ export async function runGateCode(opts: {
     const message = err instanceof Error ? err.message : String(err)
     try {
       recordFailClosedBlock(`Verdict publication failure: ${message}`)
-    } catch {
+    } catch (writeErr) {
       // Pending recheck marker remains on disk so finish and gate-pipeline stay blocked.
+      throw withFailClosedWriteError(err, writeErr)
     }
     throw err
   }

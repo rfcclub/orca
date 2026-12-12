@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runGateCode } from '../../src/harness/gate-code.ts';
+import { readLatestVerdicts } from '../../src/harness/gate-plan.ts';
 
 const cli = fileURLToPath(new URL('../../dist/cli/index.js', import.meta.url));
 const modules = fileURLToPath(new URL('../../node_modules', import.meta.url));
@@ -200,9 +201,22 @@ it.skipIf(process.platform === 'win32')('passes only the approved issue criteria
     expect(seen).not.toContain('Unapproved prose');
     const dir = join(p.change, '.harness', 'gate-verdicts');
     const before = readdirSync(dir);
+    const approved = readFileSync(p.issueFile, 'utf8');
+    // The final read of the approved source throws; the prior PASS is superseded by a stated BLOCK,
+    // never by a new passing verdict, and the run leaves no marker behind.
     await expect(gate(p, () => p.issue('## Acceptance Criteria\n' + line.replace('two', 'three') + '\n')))
       .rejects.toThrow('approved spec source changed');
-    expect(readdirSync(dir)).toEqual(before);
+    const added = readdirSync(dir).filter(name => !before.includes(name));
+    expect(added).toHaveLength(1);
+    const receipt = JSON.parse(readFileSync(join(dir, added[0]!), 'utf8'));
+    expect(receipt.verdict).toBe('BLOCK');
+    expect(receipt.blocking_issues[0].rule_id).toBe('GATE_RUN_ABORTED');
+    expect(readdirSync(join(p.change, '.harness', '.gate-code-recheck-pending'))).toEqual([]);
+    expect(readLatestVerdicts(p.change).code?.verdict).toBe('BLOCK');
+    // A later valid run in the same process clears the blocked state.
+    writeFileSync(p.issueFile, approved);
+    await gate(p);
+    expect(readLatestVerdicts(p.change).code?.verdict).toBe('PASS');
   } finally {
     vi.unstubAllEnvs();
   }
