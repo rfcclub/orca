@@ -4,6 +4,7 @@ import { sha256File } from './phase-json.js'
 import { readDebugLoopJson } from '@gotako/hammerhead-debug'
 import type { DebugLoopJson } from '@gotako/hammerhead-debug'
 import { findProducerTask } from './plan-json.js'
+import { isDagPlan, taskEdges } from './plan-graph.js'
 import type { PlanJson, PlanTask } from './types.js'
 
 export class PlanGuard {
@@ -21,6 +22,15 @@ export class PlanGuard {
     }
     if (!task.test) {
       throw new Error(`${task.id}: no test — can't verify, can't size`)
+    }
+
+    if (isDagPlan(plan)) {
+      for (const edge of taskEdges(task)) {
+        const predecessor = plan.tasks.find(t => t.id === edge.task)
+        if (predecessor?.status === 'complete' || (predecessor?.status === 'skipped' && edge.accept_skipped)) continue
+        throw new Error(`${task.id}: waits on ${edge.task}` +
+          (predecessor?.status === 'skipped' ? ' (skipped; the edge does not accept a skip)' : ''))
+      }
     }
 
     for (const art of task.consumes) {

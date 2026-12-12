@@ -19,9 +19,12 @@ export class TransitionGuard {
       const latestCode = readLatestVerdicts(this.changeDir).code
       if (latestCode && (
         latestCode.verdict === 'BLOCK' ||
-        latestCode.verdict === 'ESCALATE_TO_REVIEWER' ||
+        latestCode.verdict === 'REQUEST_REVIEWERS' ||
         !KNOWN_GATE_VERDICTS.has(latestCode.verdict)
       )) {
+        if (latestCode.harness_unwritable) {
+          throw new Error('latest gate-code receipt is BLOCK: .harness is not writable (or its pending-marker directory is not), so gate-code cannot record a current verdict; make it writable and rerun gate-code')
+        }
         throw new Error(`latest gate-code receipt is ${String(latestCode.verdict)}; cannot finish`)
       }
     }

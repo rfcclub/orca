@@ -4,14 +4,23 @@ export const LIFECYCLE = [
 ] as const
 
 export type Phase = typeof LIFECYCLE[number]
-export type GateVerdict = 'PASS' | 'PASS_WITH_WARNINGS' | 'REVISE' | 'ESCALATE_TO_REVIEWER' | 'BLOCK'
+/** Every verdict orca records or reads back, in increasing severity. The single source for verdict lists. */
+export const GATE_VERDICTS = ['PASS', 'PASS_WITH_WARNINGS', 'REVISE', 'REQUEST_REVIEWERS', 'BLOCK'] as const
+export type GateVerdict = typeof GATE_VERDICTS[number]
 
-/** The verdict name older seal-gate builds and stored verdict files still use; input only. */
-const LEGACY_ESCALATION = 'ESCALATE_TO_HUMAN'
+/**
+ * REQUEST_REVIEWERS (score 30-49) is not a stop and not a wait for a human: the work is done as far
+ * as the author can judge, and independent reviewers are asked to check it. The next action is the
+ * same as for finished code: commit, push and open or update the pull request; the push is what
+ * requests review. It never turns into PASS, SHIP or permission to merge.
+ */
+export const REQUEST_REVIEWERS_NEXT_ACTION = 'commit, push and open or update the pull request; the push requests review from the reviewers on the PR'
 
-/** Reads the old escalation name as the new one at every point a verdict enters orca; anything else is unchanged. */
-export function normalizeGateVerdict<T extends string | undefined>(value: T): T | 'ESCALATE_TO_REVIEWER' {
-  return value === LEGACY_ESCALATION ? 'ESCALATE_TO_REVIEWER' : value
+/** Escalation names older seal-gate builds and stored verdict files still use; input only. */
+export const LEGACY_ESCALATIONS = ['ESCALATE_TO_HUMAN', 'ESCALATE_TO_REVIEWER'] as const
+/** Reads the old escalation names as the new one at every point a verdict enters orca; anything else is unchanged. */
+export function normalizeGateVerdict<T extends string | undefined>(value: T): T | 'REQUEST_REVIEWERS' {
+  return (LEGACY_ESCALATIONS as readonly unknown[]).includes(value) ? 'REQUEST_REVIEWERS' : value
 }
 
 export interface ArtifactRef {
@@ -94,7 +103,17 @@ export interface DebugRef {
   cost: DebugRefCost
 }
 
-export type TaskStatus = 'pending' | 'in_progress' | 'complete'
+export type TaskStatus = 'pending' | 'in_progress' | 'complete' | 'skipped'
+
+/** A predecessor in a graph plan; a bare id is a strict edge (the predecessor's gate must pass). */
+export type PlanDependency = string | { task: string; accept_skipped?: boolean }
+
+export interface TaskSkip {
+  reason: string
+  at: string
+  plan_contract_sha256: string
+  plan_verdict_sha256: string
+}
 
 export interface PlanTask {
   id: string
@@ -109,6 +128,11 @@ export interface PlanTask {
   assertion?: string
   red?: import('../verify/execution.js').ExecutionReceipt
   green?: import('../verify/execution.js').ExecutionReceipt
+  /** Graph plans only (`execution: "dag"`): predecessors that must finish first. */
+  depends_on?: PlanDependency[]
+  /** Graph plans only: an optional task may be skipped with `orca task skip`. */
+  optional?: boolean
+  skip?: TaskSkip
 }
 
 export interface PlanTraceRef {
@@ -125,6 +149,8 @@ export interface PlanEscalation {
 export interface PlanJson {
   schema_version: '1.0'
   change_id: string
+  /** `dag` turns on depends_on/optional (docs/task-graph.md); absent means sequential. */
+  execution?: 'sequential' | 'dag'
   traces_to: PlanTraceRef
   tasks: PlanTask[]
   escalation: PlanEscalation

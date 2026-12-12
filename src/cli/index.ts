@@ -19,6 +19,7 @@ import { cmdCraft } from './commands/craft.js';
 import { cmdGatePipeline } from './commands/gate-pipeline.js';
 import { cmdLearn } from './commands/learn.js';
 import { cmdPlanJson } from './commands/plan-json.js';
+import { cmdTask } from './commands/task.js';
 import { cmdIssue } from './commands/issue.js';
 import { cmdPr } from './commands/pr.js';
 import { cmdGha } from './commands/gha.js';
@@ -161,6 +162,9 @@ switch (command) {
     if (!args[0] || !args[1]) { console.error('Usage: orca plan-json <init|add|start|complete|finish|show> <name> [options]'); process.exit(1); }
     await cmdPlanJson(args[0], args[1], args.slice(2));
     break;
+  case 'task':
+    await cmdTask(args);
+    break;
   case 'issue':
     await cmdIssue(args);
     break;
@@ -226,24 +230,28 @@ Harness commands:
   loop <name>            Drive an approved plan through bounded Pilotfish, gates and verify
                           --config <json> --max-tasks --max-attempts --wall-ms
                           --token-budget --max-tokens (driver-enforced per-attempt cap)
+                          --parallel N runs up to N ready tasks of a graph plan at once
   loop-watch             Poll local ready files (--once | --max-polls, --interval-ms)
                           --max-changes defaults to 1; same loop options apply
   self-check <name>       Scaffold self-check.md (claims, evidence, limitations)
   gate-plan <name>        Run SEAL plan review with criteria locked from the approved intent [--llm [provider]]
   gate-code <name>        Run SEAL gate on current diff [--skip-state-check] [--llm [provider]]
   craft <name>            Show craft review verdict (maintainability)
-  gate-pipeline           Aggregate all change verdicts → SHIP/HOLD/ESCALATE
+  gate-pipeline           Aggregate all change verdicts → SHIP/HOLD/REQUEST_REVIEWERS
   learn <name>            Extract lessons from gate history
   plan-json <action> <name> [options]
                           Weak-model task list, nested inside phase.json's apply phase
                           (enforced only for a change with phase.json: orca phase init <name>)
                           (init|add|start|red|complete|finish|show)
-                          init:     --trace <INTENT-ID> --resolved-by <name>
+                          init:     --trace <INTENT-ID> --resolved-by <name> [--dag]
                           add:      --id --behavior --acceptance --files --test [--assertion] [--consumes]
+                                    [--depends-on T1,T2?] [--optional]  (graph plans; T2? accepts a skip)
                           start/red:<task-id> [--skip-state-check] (requires executed assertion RED)
                           complete: <task-id> [--debug-session --debug-cycle --root-cause] [--escalated]
                           finish:   closes phase.json's "apply" phase once all tasks are complete
                           show:     (no options)
+  task skip <name> <task-id> --reason "..."
+                          Skip a pending optional task in a graph plan (docs/task-graph.md)
 
 Optional GitHub issue commands (local intent.md works without GitHub):
   issue classify <n>      Check an issue's sections against its bug/enhancement shape

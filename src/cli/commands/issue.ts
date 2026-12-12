@@ -18,11 +18,13 @@ export interface IssueDeps {
   log?: (s: string) => void;
   config?: DraftConfig;
   projectRoot?: string;
+  /** Stands in for config `issue.public_cleaning` in tests. */
+  publicCleaning?: boolean;
 }
 
 const USAGE = [
   'Usage: orca issue <classify|draft|open> <number> [--repo owner/name] [--name <change>] [--post]',
-  '       orca issue create --from-change <name> --shape <bug|enhancement> [--title <t>] [--dry-run] [--repo owner/name]',
+  '       orca issue create --from-change <name> --shape <bug|enhancement> [--title <t>] [--dry-run] [--public-cleaning=on|off] [--repo owner/name]',
   '       orca issue init --reviewer <login> [--reviewer <login>] [--agent <login>] [--force] [--repo owner/name]',
 ].join('\n');
 
@@ -89,6 +91,20 @@ export async function cmdIssue(args: string[], deps: IssueDeps = {}): Promise<vo
   for (const f of result.files) log(`  └── ${f}`);
 }
 
+/** `--public-cleaning=on|off` (or `--public-cleaning on|off`) wins; then config `issue.public_cleaning`; default on. */
+function publicCleaningOf(args: string[], deps: IssueDeps): boolean {
+  const inline = args.find(a => a.startsWith('--public-cleaning='))?.split('=')[1];
+  const value = inline ?? flag(args, '--public-cleaning');
+  if (value !== undefined) {
+    if (value === 'on') return true;
+    if (value === 'off') return false;
+    throw new Error(`invalid --public-cleaning value "${value}" (expected on or off)\n${USAGE}`);
+  }
+  if (deps.publicCleaning !== undefined) return deps.publicCleaning;
+  const path = join(getWorkspaceDir(), 'config.yaml');
+  return loadConfig(existsSync(path) ? readFileSync(path, 'utf-8') : null).issue?.public_cleaning ?? true;
+}
+
 function configFromDisk(): DraftConfig {
   const path = join(getWorkspaceDir(), 'config.yaml');
   const cfg = loadConfig(existsSync(path) ? readFileSync(path, 'utf-8') : null);
@@ -108,6 +124,7 @@ async function cmdIssueSetup(sub: 'create' | 'init', args: string[], deps: Issue
     if (!name || !shape) throw new Error(`--from-change and --shape are required\n${USAGE}`);
     await createIssueFromChange({
       port, repo, name, shape, title: flag(args, '--title'), dryRun, log,
+      publicCleaning: publicCleaningOf(args, deps),
       changesDir: deps.changesDir ?? getChangesDir(),
     });
     return;

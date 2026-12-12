@@ -302,11 +302,17 @@ orca craft user-auth
 
 ### orca gate-pipeline
 
-Aggregates every change's gate verdicts into one SHIP/HOLD/ESCALATE pipeline decision:
+Aggregates every change's gate verdicts into one SHIP/HOLD/REQUEST_REVIEWERS pipeline decision:
 
 ```bash
 orca gate-pipeline
 ```
+
+`REQUEST_REVIEWERS` means the work is done as far as the author can judge and
+independent reviewers are asked to check it: commit, push and open or update
+the pull request; the push requests review. It exits non-zero and never counts
+as SHIP or permission to merge. The old names `ESCALATE_TO_HUMAN` and
+`ESCALATE_TO_REVIEWER` are read as `REQUEST_REVIEWERS`, in stored files too.
 
 ### orca learn <name>
 
@@ -704,3 +710,27 @@ rejected rather than silently ignored. Archive revalidates the executable
 receipt but does not promote a lightweight spec to the living specifications.
 Force archive can skip the executable receipt check, but a Lightweight change
 still needs a valid approved source and cannot contain mixed workflow artifacts.
+
+### Lightweight grammar limits
+
+Orca reads the opt-in fields the way Markdown renders them, and only that much:
+
+- `## Intent Approval`, `## Acceptance Criteria`, `Status:`, `Spec Source:`,
+  `Spec SHA-256:` and `- AC-n: WHEN ... THEN ...` lines may be indented by up
+  to three spaces. Four spaces or a tab make a code block, which is ignored.
+- Text inside fenced code blocks and HTML comments is ignored. A line that
+  starts with `<!--` shows no metadata, even after the comment closes. An
+  inline comment after visible text is dropped and the text on both sides is
+  kept, so `Status: <!-- reviewed --> APPROVED` reads as `Status: APPROVED`.
+- Inside `## Acceptance Criteria` every non-blank line must be one criterion.
+  Notes, comments or wrapped lines there are an error, not ignored.
+- An approval section with neither `Spec Source:` nor `Spec SHA-256:` is a
+  Standard change. When either field is present, both must appear exactly once
+  and the status must be `APPROVED`, or the commands fail instead of falling
+  back to Standard.
+- `github:owner/repo#n` reads github.com through `gh`. GitHub Enterprise hosts
+  need a new source syntax and are not supported.
+- Trust memory: the Standard code gate saves Seal's trust memory before the
+  mutation probe; the Lightweight gate saves it only after the approved
+  binding and the reviewed diff are confirmed, so a failed binding check never
+  changes it. The difference is intentional.

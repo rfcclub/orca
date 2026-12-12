@@ -130,7 +130,7 @@ function seedBoundPass(change: string, priorFile = '1000.json') {
 function assertBlockedEverywhere(
   change: string,
   result: { verdict: string; blocking_issues: Array<{ rule_id?: string }>; original_seal_verdict?: string },
-  expectedVerdict: 'BLOCK' | 'ESCALATE_TO_REVIEWER' = 'BLOCK',
+  expectedVerdict: 'BLOCK' | 'REQUEST_REVIEWERS' = 'BLOCK',
 ) {
   expect(result.verdict).toBe(expectedVerdict)
   expect(result.original_seal_verdict).toBeDefined()
@@ -292,8 +292,8 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     createPhaseJson(change, 'discount-fix')
     const result = await runGateCode({ changeDir: change, projectRoot: root, skipStateCheck: true })
     expect(result.blocking_issues.some(i => i.rule_id === 'TW205')).toBe(true)
-    expect(result.original_seal_verdict).toBe('ESCALATE_TO_REVIEWER')
-    assertBlockedEverywhere(change, result, 'ESCALATE_TO_REVIEWER')
+    expect(result.original_seal_verdict).toBe('REQUEST_REVIEWERS')
+    assertBlockedEverywhere(change, result, 'REQUEST_REVIEWERS')
   }, 90000)
 
   it.each([
@@ -439,16 +439,18 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     ['CHANGE BLOCK -> TASK PASS', [{ file: '1000.json', verdict: 'BLOCK' }, { file: '2000.json', verdict: 'PASS', task_id: 'T1' }], 'BLOCK', 'HOLD', true],
     ['CHANGE BLOCK -> TASK REVISE', [{ file: '1000.json', verdict: 'BLOCK' }, { file: '2000.json', verdict: 'REVISE', task_id: 'T2' }], 'BLOCK', 'HOLD', true],
     ['CHANGE PASS -> TASK BLOCK', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'BLOCK', task_id: 'T3' }], 'BLOCK', 'HOLD', true],
-    ['CHANGE PASS -> TASK ESCALATE_TO_REVIEWER', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'ESCALATE_TO_REVIEWER', task_id: 'T4' }], 'ESCALATE_TO_REVIEWER', 'ESCALATE_TO_REVIEWER', true],
+    ['CHANGE PASS -> TASK REQUEST_REVIEWERS', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'REQUEST_REVIEWERS', task_id: 'T4' }], 'REQUEST_REVIEWERS', 'REQUEST_REVIEWERS', true],
     ['CHANGE PASS -> TASK PASS_WITH_WARNINGS', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'PASS_WITH_WARNINGS', task_id: 'T5' }], 'PASS_WITH_WARNINGS', 'SHIP', false],
     ['CHANGE PASS -> TASK PASS', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'PASS', task_id: 'T6' }], 'PASS', 'SHIP', false],
     ['CHANGE REVISE -> TASK BLOCK', [{ file: '1000.json', verdict: 'REVISE' }, { file: '2000.json', verdict: 'BLOCK', task_id: 'T7' }], 'BLOCK', 'HOLD', true],
     ['CHANGE BLOCK -> later CHANGE PASS', [{ file: '1000.json', verdict: 'BLOCK' }, { file: '2000.json', verdict: 'PASS' }], 'PASS', 'SHIP', false],
     ['TASK-ONLY PASS', [{ file: '1000.json', verdict: 'PASS', task_id: 'T8' }], undefined, 'HOLD', false],
     ['TASK-ONLY PASS_WITH_WARNINGS', [{ file: '1000.json', verdict: 'PASS_WITH_WARNINGS', task_id: 'T9' }], undefined, 'HOLD', false],
-    ['TASK-ONLY REVISE', [{ file: '1000.json', verdict: 'REVISE', task_id: 'T10' }], undefined, 'HOLD', false],
-    ['TASK-ONLY ESCALATE_TO_REVIEWER', [{ file: '1000.json', verdict: 'ESCALATE_TO_REVIEWER', task_id: 'T11' }], 'ESCALATE_TO_REVIEWER', 'ESCALATE_TO_REVIEWER', true],
-    ['TASK-ONLY ESCALATE -> TASK BLOCK', [{ file: '1000.json', verdict: 'ESCALATE_TO_REVIEWER', task_id: 'T12' }, { file: '2000.json', verdict: 'BLOCK', task_id: 'T13' }], 'BLOCK', 'HOLD', true],
+    // #40: a failing task receipt counts the same with or without a change-level receipt before it.
+    ['TASK-ONLY REVISE', [{ file: '1000.json', verdict: 'REVISE', task_id: 'T10' }], 'REVISE', 'HOLD', false],
+    ['CHANGE PASS -> TASK REVISE', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'REVISE', task_id: 'T17' }], 'REVISE', 'HOLD', false],
+    ['TASK-ONLY REQUEST_REVIEWERS', [{ file: '1000.json', verdict: 'REQUEST_REVIEWERS', task_id: 'T11' }], 'REQUEST_REVIEWERS', 'REQUEST_REVIEWERS', true],
+    ['TASK-ONLY ESCALATE -> TASK BLOCK', [{ file: '1000.json', verdict: 'REQUEST_REVIEWERS', task_id: 'T12' }, { file: '2000.json', verdict: 'BLOCK', task_id: 'T13' }], 'BLOCK', 'HOLD', true],
     ['TASK-ONLY BLOCK', [{ file: '1000.json', verdict: 'BLOCK', task_id: 'T14' }], 'BLOCK', 'HOLD', true],
     ['CHANGE PASS -> TASK UNKNOWN (BOGUS)', [{ file: '1000.json', verdict: 'PASS' }, { file: '2000.json', verdict: 'BOGUS', task_id: 'T15' }], 'BLOCK', 'HOLD', true],
     ['TASK-ONLY UNKNOWN (BOGUS)', [{ file: '1000.json', verdict: 'BOGUS', task_id: 'T16' }], 'BLOCK', 'HOLD', true],
@@ -476,7 +478,7 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
       plan: { verdict: 'PASS', required: true },
     }]).decision
     expect(decision).toBe(expectedDecision)
-    if (finishThrows) expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK|ESCALATE_TO_REVIEWER/i)
+    if (finishThrows) expect(() => new TransitionGuard(change).canEnter('finish')).toThrow(/BLOCK|REQUEST_REVIEWERS/i)
     else expect(() => new TransitionGuard(change).canEnter('finish')).not.toThrow()
   })
 

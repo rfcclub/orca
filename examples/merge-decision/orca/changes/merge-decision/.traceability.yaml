@@ -1,0 +1,8 @@
+scenarios:
+  - scenario: merge-decision-current-approval-merges
+    test: merge-decision.test.js
+  - scenario: merge-decision-never-unsafe-merge
+    test: merge-decision.test.js
+    generators:
+      - generator.mjs
+    corpus: orca/corpus/merge-decision-never-unsafe-merge.json

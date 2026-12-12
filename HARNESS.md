@@ -216,7 +216,10 @@ intent → plan → branch → apply → gate-code → verify → finish → arc
 - **plan**: `plan.json` — a flat list of small tasks, each with an
   embedded micro-spec (`behavior` + `acceptance`), file scope (≤2 files),
   and a designated test. This is where the hard thinking (task-splitting)
-  happens, once, usually by a stronger model or a human.
+  happens, once, usually by a stronger model or a human. A plan can also be
+  a task graph (`"execution": "dag"`, `depends_on`, `optional`): tasks that
+  share a file must be ordered, so independent branches can later run in
+  parallel. See [docs/task-graph.md](docs/task-graph.md).
 - **apply**: for each task, in order — write a failing test from
   `acceptance`, write code, run the test, mark complete. Each task
   produces a hash of its output files; later tasks that `--consumes`
@@ -372,14 +375,16 @@ verdict.blocking_issues      // must-fix issues, if any
 ```
 
 Real verdict thresholds (this is what `gate-code`'s printed verdict
-maps to):
+maps to). SEAL itself may still name the 30–49 band `ESCALATE_TO_REVIEWER`
+(or `ESCALATE_TO_HUMAN` in older builds); Orca reads both, including stored
+verdict files, as `REQUEST_REVIEWERS`:
 
 | Verdict | Trust Score | What Orca does |
 |---|---|---|
 | `PASS` | ≥ 85 | `gate-code` exits 0 — proceed to `verify` |
 | `PASS_WITH_WARNINGS` | 70–84 | exits 0, prints advisory notes (e.g. `SPEC_UNTESTED`) |
 | `REVISE` | 50–69 | exits non-zero — `blocking_issues` names what to fix |
-| `ESCALATE_TO_REVIEWER` | 30–49 | hand the evidence to an independent reviewer before continuing |
+| `REQUEST_REVIEWERS` | 30–49 | not a stop and not a wait for a human: commit, push and open or update the PR; the push requests review. Never PASS, SHIP or a merge |
 | `BLOCK` | < 30, or a hard rule (see below) | exits non-zero — do not proceed |
 
 A handful of hard rules `BLOCK`/`ESCALATE` regardless of trust score —

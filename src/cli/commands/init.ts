@@ -102,6 +102,13 @@ artifacts:
 ## Impact
 
 <!-- Affected code, APIs, dependencies, systems -->
+
+<!-- Optional: "## How this could fail". For a change that is hard to reverse
+(data migration, published interface, security boundary) or highly uncertain,
+assume it shipped and failed: list the most plausible causes, each with a
+concrete trigger and the cheapest evidence that would catch it early (a test,
+an assertion, a check), or "no cheap evidence". Each item with cheap evidence
+becomes a test or task in the plan. Skip it for small, reversible changes. -->
 `);
 
     writeFileSafe(join(schemasDir, 'templates', 'spec.md'), `## ADDED Requirements
@@ -112,6 +119,12 @@ artifacts:
 #### Scenario: <!-- scenario name -->
 - **WHEN** <!-- condition -->
 - **THEN** <!-- expected outcome with typed assertion -->
+
+<!-- One Scenario per behaviour. Variants of the same behaviour (other inputs, edge
+cases, combinations) go in one Property block, not in more Scenarios: a line
+"#### Property: <invariant name>" followed by FOR ALL <generated inputs>,
+THEN <relation that holds for every input> and RUNS <count>. A requirement that
+decides merging, permissions or policy needs one Property per stated invariant. -->
 `);
 
     writeFileSafe(join(schemasDir, 'templates', 'design.md'), `## Context

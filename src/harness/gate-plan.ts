@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
-import { normalizeGateVerdict, type GateVerdict } from './types.js'
+import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict, type PlanJson } from './types.js'
+import { validatePlanGraph } from './plan-graph.js'
 import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-source.js'
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
 
@@ -117,6 +118,15 @@ export async function runGatePlan(opts: {
     throw new GatePlanError('plan artifact missing — the change needs plan.json or tasks.md')
   }
   const artifactText = readFileSync(join(opts.changeDir, artifact), 'utf-8')
+  if (artifact === 'plan.json') {
+    // A broken task graph never reaches the reviewer (#17): IDs, edges, cycles and file scope.
+    let parsed: unknown
+    try { parsed = JSON.parse(artifactText) } catch { parsed = undefined }
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as PlanJson).tasks)) {
+      const graphErrors = validatePlanGraph(parsed as PlanJson)
+      if (graphErrors.length) throw new GatePlanError(`plan.json task graph is invalid: ${graphErrors.join('; ')}`)
+    }
+  }
 
   // Always regenerated from the approved intent; never read back as input.
   const harnessDir = join(opts.changeDir, '.harness')
@@ -163,17 +173,11 @@ export async function runGatePlan(opts: {
 }
 
 export interface LatestVerdicts {
-  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding; invalid_receipt?: boolean; raw_verdict?: unknown }
+  code?: { verdict: GateVerdict; trust_score?: number; bound_diff_sha256?: string; bound_head_sha?: string; spec_source?: SpecSourceBinding; invalid_receipt?: boolean; raw_verdict?: unknown; harness_unwritable?: boolean }
   plan?: { verdict: GateVerdict; trust_score?: number }
 }
 
-export const KNOWN_GATE_VERDICTS: ReadonlySet<string> = new Set([
-  'PASS',
-  'PASS_WITH_WARNINGS',
-  'REVISE',
-  'ESCALATE_TO_REVIEWER',
-  'BLOCK',
-])
+export const KNOWN_GATE_VERDICTS: ReadonlySet<string> = new Set(GATE_VERDICTS)
 
 /**
  * Directory of per-invocation pending-recheck markers. Each gate-code run writes its own file here
@@ -197,6 +201,26 @@ export function hasPendingRecheck(changeDir: string): boolean {
   }
 }
 
+/**
+ * True when the change's `.harness` directory or the pending-marker directory inside it exists but
+ * cannot be written. gate-code invalidates a prior verdict by writing its pending marker there before
+ * any review; when it cannot, a rerun dies
+ * before it can supersede anything, so no recorded verdict may be treated as current (fail closed).
+ */
+export function harnessUnwritable(changeDir: string): boolean {
+  // The marker's own directory is checked too: it can exist (empty) and refuse writes while
+  // `.harness` itself stays writable, and then no marker can be created there either.
+  for (const dir of [join(changeDir, '.harness'), recheckPendingPath(changeDir)]) {
+    if (!existsSync(dir)) continue
+    try {
+      accessSync(dir, constants.W_OK | constants.X_OK)
+    } catch {
+      return true
+    }
+  }
+  return false
+}
+
 /** Numeric-prefix ordering so timestamp filenames sort chronologically across digit-width boundaries. */
 function compareVerdictFiles(a: string, b: string): number {
   const ma = /^(\d+)/.exec(a)
@@ -210,14 +234,14 @@ function compareVerdictFiles(a: string, b: string): number {
 
 /**
  * Verdict severity order derived directly from pipeline-gate.ts decision precedence:
- * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, escalates at >=3) < ESCALATE_TO_REVIEWER (3, immediate escalate) < BLOCK (4, immediate HOLD).
+ * PASS (0) < PASS_WITH_WARNINGS (1) < REVISE (2, HOLD; escalates at >=3) < REQUEST_REVIEWERS (3, immediate escalate) < BLOCK (4, immediate HOLD).
  * Unknown verdicts default to 4 (HOLD) so they are never silently dropped.
  */
 const VERDICT_SEVERITY: Readonly<Record<string, number>> = {
   PASS: 0,
   PASS_WITH_WARNINGS: 1,
   REVISE: 2,
-  ESCALATE_TO_REVIEWER: 3,
+  REQUEST_REVIEWERS: 3,
   BLOCK: 4,
 }
 
@@ -229,14 +253,23 @@ function verdictSeverity(verdict: string | undefined): number {
  * Latest code verdict and latest plan verdict of a change; plan records carry `kind: "plan"`.
  * Distinguishes missing history (returns `{}`) from present-but-invalid history (unrecognized
  * verdict or corrupt JSON receipt is normalized to an explicit BLOCK state). An in-progress
- * recheck marker (`.harness/.gate-code-recheck-pending`) always resolves `latest.code` to BLOCK.
+ * recheck marker (`.harness/.gate-code-recheck-pending`) always resolves `latest.code` to BLOCK, and so
+ * does a recorded code verdict whose `.harness` directory cannot be written (see harnessUnwritable).
  */
 export function readLatestVerdicts(changeDir: string): LatestVerdicts {
   const verdictDir = join(changeDir, '.harness', 'gate-verdicts')
   const latest: LatestVerdicts = {}
   if (existsSync(verdictDir)) {
     let hasChangeLevel = false
-    for (const file of readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
+    let names: string[]
+    try {
+      names = readdirSync(verdictDir)
+    } catch {
+      // A verdict history that exists but cannot be listed is present-but-invalid: fail closed.
+      names = []
+      latest.code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true }
+    }
+    for (const file of names.filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
       let raw: unknown
       try {
         raw = JSON.parse(readFileSync(join(verdictDir, file), 'utf-8'))
@@ -262,21 +295,25 @@ export function readLatestVerdicts(changeDir: string): LatestVerdicts {
         ? ({ ...record, verdict: normalized } as NonNullable<LatestVerdicts['code']>)
         : ({ ...record, verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, raw_verdict: rawVerdict } as NonNullable<LatestVerdicts['code']>)
 
+      const failing = effective.verdict !== 'PASS' && effective.verdict !== 'PASS_WITH_WARNINGS'
       if (!record.task_id) {
+        // A change-level review covers the whole diff, so a newer one supersedes earlier receipts.
         hasChangeLevel = true
         latest.code = effective
-      } else if (!hasChangeLevel) {
-        if ((effective.verdict === 'BLOCK' || effective.verdict === 'ESCALATE_TO_REVIEWER') &&
-            verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
-          latest.code = effective
-        }
-      } else if (verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+      } else if ((failing || hasChangeLevel) &&
+                 verdictSeverity(effective.verdict) > verdictSeverity(latest.code?.verdict)) {
+        // A failing task receipt (REVISE, REQUEST_REVIEWERS, BLOCK, invalid) raises the verdict the
+        // same way whether or not a change-level receipt came before it. A passing task receipt never
+        // stands in for a missing change-level verdict and never lowers one.
         latest.code = effective
       }
     }
   }
   if (hasPendingRecheck(changeDir)) {
     latest.code = { verdict: 'BLOCK', trust_score: 0 }
+  }
+  if (latest.code && harnessUnwritable(changeDir)) {
+    latest.code = { verdict: 'BLOCK', trust_score: 0, harness_unwritable: true }
   }
   return latest
 }
