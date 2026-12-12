@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { declaredTests, goEvidence } from '../../src/verify/golang.js';
+import { declaredTests, goEvidence, summarizeGoTest } from '../../src/verify/golang.js';
 
 const hasGo = (() => { try { execFileSync('go', ['version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 const roots: string[] = [];
@@ -60,10 +60,28 @@ func helper(t *testing.T) { t.Error("no") }`));
   it('refuses a report made for another selection and a malformed event', () => {
     const root = project({ [TEST]: testFile(ADDS) }, null);
     const sel = [{ id: 'CALC-001', test: TEST }];
-    const wrong = goEvidence(root, sel, JSON.stringify({ stdout: '', stderr: '', run: '^(TestOther)$' }), 0);
+    const wrong = goEvidence(root, sel, summarizeGoTest('', '^(TestOther)$'), 0);
     expect(wrong.reasons.join()).toMatch(/not made for this selection/);
-    const bad = goEvidence(root, sel, JSON.stringify({ stdout: '{"Action":"weird"}\n', stderr: '', run: '^(TestCALC_001_adds)$' }), 0);
+    const bad = goEvidence(root, sel, summarizeGoTest('{"Action":"weird"}\n', '^(TestCALC_001_adds)$'), 0);
     expect(bad.reasons.join()).toMatch(/invalid go test report/);
+  });
+
+  it('keeps what a test printed out of the saved report and labels a pass as method-pass', () => {
+    const root = project({ [TEST]: testFile(ADDS) }, null);
+    const secret = 'synthetic-private-value-4b8e';
+    const pkg = 'example.com/demo/calc';
+    const events = [
+      { Action: 'run', Package: pkg, Test: 'TestCALC_001_adds' },
+      { Action: 'output', Package: pkg, Test: 'TestCALC_001_adds', Output: `token=${secret}\n` },
+      { Action: 'pass', Package: pkg, Test: 'TestCALC_001_adds' },
+      { Action: 'pass', Package: pkg },
+    ].map(e => JSON.stringify(e)).join('\n');
+    const saved = summarizeGoTest(events, '^(TestCALC_001_adds)$');
+    expect(events).toContain(secret);
+    expect(saved).not.toContain(secret);
+    const r = goEvidence(root, [{ id: 'CALC-001', test: TEST }], saved, 0);
+    expect(r.outcome, r.reasons.join()).toBe('green');
+    expect(r.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'TestCALC_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
   });
 });
 
@@ -75,6 +93,22 @@ describe.skipIf(!hasGo)('go-test runner', () => {
     expect(receipt.runner.framework).toBe('go-test');
     expect(receipt.runner.version).toMatch(/^go version go1\.\d+/);
     expect(receipt.command.args).toEqual(['test', '-json', '-count=1', '-run=^(TestCALC_001_adds)$', './calc']);
+    expect(receipt.assertions[0].evidence).toBe('method-pass');
+    expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
+  }, 180000);
+
+  it('[GO-008] saves no test output in the report and labels a pass whose check never ran as method-pass', async () => {
+    const secret = 'synthetic-private-value-c03d';
+    const root = project({ [TEST]: testFile(`func TestCALC_001_adds(t *testing.T) {
+\tt.Log("token=${secret}")
+\tif Add(2, 3) == 99 {
+\t\tt.Errorf("never")
+\t}
+}`) });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('green');
+    expect(receipt.assertions[0].evidence).toBe('method-pass');
+    expect(receipt.report).not.toContain(secret);
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
   }, 180000);
 

@@ -112,7 +112,13 @@ assertion failure that makes RED. A panic, a timeout, a build failure, a
 skipped test or a package that never finishes is inconclusive. A passing test
 is GREEN only when its function body calls `t.Error…`, `t.Fatal…`, `t.Fail…`
 or a testify `assert.`/`require.` helper; a check made only in a helper
-function is not seen. `--base` replay runs in the base checkout and needs no
+function is not seen. That scan is a precondition, not proof that a check ran,
+so each passing Go assertion in the receipt carries `evidence: method-pass`:
+the test function returned without a failure, and nothing more. The receipt
+keeps a summary of the `-json` events (each test's package, name, status and
+`file_test.go:N:` lines of at most 2,000 characters, and each package's result),
+not the event stream itself; the command output is kept as a bounded tail, as
+for the other runners. `--base` replay runs in the base checkout and needs no
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
 

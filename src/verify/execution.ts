@@ -26,7 +26,8 @@ export interface ExecutionReceipt {
   property_report?: string;
   property_report_sha256?: string;
   property_invocation?: string;
-  assertions: { id: string; test: string; name: string; status: string; failures: string[] }[];
+  /** evidence 'method-pass': the runner saw the test method pass but cannot see whether an assertion ran in it. */
+  assertions: { id: string; test: string; name: string; status: string; failures: string[]; evidence?: 'method-pass' }[];
   reasons: string[];
   started_at: string;
   finished_at: string;

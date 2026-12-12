@@ -105,7 +105,15 @@ const eventSchema = z.object({
   Package: z.string().optional(), ImportPath: z.string().optional(), Test: z.string().optional(),
   Output: z.string().optional(), Elapsed: z.number().optional(), FailedBuild: z.string().optional(),
 }).strict();
-const reportSchema = z.object({ stdout: z.string(), stderr: z.string(), run: z.string() });
+const MESSAGE_LIMIT = 2000;
+const bounded = (text: string) => text.length > MESSAGE_LIMIT ? `${text.slice(0, MESSAGE_LIMIT)}… [truncated]` : text;
+const reportSchema = z.object({
+  run: z.string(),
+  error: z.string().max(MESSAGE_LIMIT + 20).optional(),
+  packages: z.record(z.string(), z.enum(['pass', 'fail', 'skip'])),
+  cases: z.array(z.object({ pkg: z.string(), name: z.string(), status: z.enum(['passed', 'failed', 'skipped', 'error']),
+    failures: z.array(z.string().max(MESSAGE_LIMIT + 20)) }).strict()),
+}).strict();
 
 interface GoCase { pkg: string; name: string; status: 'passed' | 'failed' | 'skipped' | 'error'; failures: string[] }
 
@@ -139,13 +147,26 @@ function casesOf(stdout: string): { cases: GoCase[]; packages: Map<string, strin
     const crashed = lines.some(l => /^panic: |\[recovered\]|^\s*panic: |test timed out after/.test(l));
     const reported = lines.map(l => l.trimEnd()).filter(l => /^\s+[\w.-]+_test\.go:\d+: /.test(l)).map(l => l.trim());
     cases.push({ pkg, name, status: action === 'pass' ? 'passed' : action === 'skip' ? 'skipped' : crashed ? 'error' : 'failed',
-      failures: action === 'fail' ? (crashed ? ['Error: panic or timeout'] : reported.map(r => `AssertionError: ${r}`)) : [] });
+      failures: action === 'fail' ? (crashed ? ['Error: panic or timeout'] : reported.map(r => bounded(`AssertionError: ${r}`))) : [] });
   }
   for (const key of terminal.keys()) if (!started.has(key)) throw new Error(`test ${key.split('\0')[1]} finished without starting`);
   return { cases, packages };
 }
 
-/** Evidence from a Go receipt's report: go test -json events, with RED only from a reported test failure. */
+/**
+ * The receipt keeps only what the evidence rules read: per test its package, name, status and bounded check lines,
+ * and each package's result. The raw -json stream carries everything the tests printed, so it is not saved.
+ */
+export function summarizeGoTest(stdout: string, run: string): string {
+  try {
+    const { cases, packages } = casesOf(stdout);
+    return JSON.stringify({ run, packages: Object.fromEntries(packages), cases });
+  } catch (error) {
+    return JSON.stringify({ run, error: bounded((error as Error).message), packages: {}, cases: [] });
+  }
+}
+
+/** Evidence from a Go receipt's summary of go test -json events, with RED only from a reported test failure. */
 export function goEvidence(root: string, selection: TestSelection[], report: string, exitCode: number | null): Evidence {
   const reasons: string[] = [];
   const assertions: ExecutionReceipt['assertions'] = [];
@@ -153,10 +174,11 @@ export function goEvidence(root: string, selection: TestSelection[], report: str
   let green = false;
   let red = false;
   try {
-    const { stdout, run } = reportSchema.parse(JSON.parse(report));
+    const { run, error, cases, packages: finished } = reportSchema.parse(JSON.parse(report));
     const targets = targetsOf(root, selection);
     if (run !== runPattern(targets)) throw new Error('the report was not made for this selection');
-    const { cases, packages } = casesOf(stdout);
+    if (error) throw new Error(error);
+    const packages = new Map(Object.entries(finished));
     for (const t of targets) {
       if (t.reason) { reasons.push(t.reason); continue; }
       if (packages.get(t.importPath) === undefined) reasons.push(`go test did not finish package ${t.importPath} (build failure or crash)`);
@@ -169,7 +191,9 @@ export function goEvidence(root: string, selection: TestSelection[], report: str
       if (match.status === 'failed' && match.failures.length === 0) {
         reasons.push(`${t.id} failed without a reported check (t.Error, t.Fatal) line`);
       }
-      assertions.push({ id: t.id, test: t.test, name: match.name, status: match.status, failures: match.failures });
+      // go test reports that the function returned without a failure, not that a check ran: method-pass evidence.
+      assertions.push({ id: t.id, test: t.test, name: match.name, status: match.status, failures: match.failures,
+        ...(match.status === 'passed' ? { evidence: 'method-pass' as const } : {}) });
       matchedKeys.push(`${t.importPath}\0${match.name}`);
     }
     if (new Set(matchedKeys).size !== matchedKeys.length) {
@@ -214,7 +238,8 @@ export function executeGoTests(root: string, selection: TestSelection[]): Execut
   const result = run
     ? spawnSync(entry, args, { cwd: root, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024, env: goEnv() })
     : { status: null, stdout: '', stderr: 'no test function matched the selection; go test was not started', error: undefined };
-  const report = JSON.stringify({ stdout: result.stdout ?? '', stderr: result.stderr ?? '', run });
+  const report = summarizeGoTest(result.stdout ?? '', run);
+  const tail = (text: string) => text.length > 64000 ? text.slice(-64000) : text;
   const reasons: string[] = [];
   if (result.error) reasons.push(`Runner failed: ${result.error.message}`);
   const evidence = goEvidence(root, selection, report, result.status);
@@ -224,6 +249,6 @@ export function executeGoTests(root: string, selection: TestSelection[]): Execut
       hashBytes(readFileSync(entry)) !== runner.sha256) reasons.push('Execution inputs changed while the runner was running');
   return { version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
     source, tests, runner, selection, command: { executable: entry, args: run ? args : [], exit_code: result.status,
-      stdout: result.stdout ?? '', stderr: result.stderr ?? '' }, report, report_sha256: hashBytes(report),
+      stdout: tail(result.stdout ?? ''), stderr: tail(result.stderr ?? '') }, report, report_sha256: hashBytes(report),
     assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() };
 }
