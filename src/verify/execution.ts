@@ -128,22 +128,29 @@ function reportEvidence(root: string, selection: TestSelection[], report: string
  * The project's tdd.framework from openspec/config.yaml or orca/config.yaml; vitest when neither sets one.
  * Only that key is read, so placeholders or values elsewhere in the file cannot change how tests execute.
  */
-/** A tdd key from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
-function tddSetting(root: string, name: string): string | undefined {
+/** Every value a tdd key is given in the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
+function tddSettings(root: string, name: string): string[] {
   for (const dir of ['openspec', LEGACY_WORKSPACE_DIR, 'orca']) {
     const path = join(root, dir, 'config.yaml');
     if (!existsSync(path)) continue;
+    const values: string[] = [];
     let section = '';
     for (const line of readFileSync(path, 'utf8').split('\n')) {
       const top = /^(\w+):\s*$/.exec(line.trimEnd());
       if (top) { section = top[1]; continue; }
       if (/^\S/.test(line)) { section = ''; continue; }
-      const key = new RegExp(`^\\s+${name}:\\s*(\\S+)\\s*$`).exec(line);
-      if (section === 'tdd' && key) return key[1];
+      const key = new RegExp(`^\\s+${name}:(.*)$`).exec(line.trimEnd());
+      if (section === 'tdd' && key) values.push(key[1].trim());
     }
-    return undefined;
+    return values;
   }
-  return undefined;
+  return [];
+}
+
+/** A tdd key's first value, the reading frameworkOf has always used. */
+function tddSetting(root: string, name: string): string | undefined {
+  const value = tddSettings(root, name)[0];
+  return value === undefined || !/^\S+$/.test(value) ? undefined : value;
 }
 
 /** tdd.framework from the first workspace config, in getWorkspaceDir's order (openspec, legacy, orca). */
@@ -156,7 +163,10 @@ export function frameworkOf(root: string): string {
  * the test method return but could not see a check run. Without it such a run is not GREEN.
  */
 export function acceptsMethodPass(root: string): boolean {
-  return tddSetting(root, 'accept_method_pass') === 'true';
+  // Exactly one plain `true`. A repeated key, a quoted value or a trailing comment is ambiguous, and the config
+  // loader may read it differently (it keeps the last value), so the strict gate stays on.
+  const values = tddSettings(root, 'accept_method_pass');
+  return values.length === 1 && values[0] === 'true';
 }
 
 /** The reason method-pass GREEN is refused, or undefined when the receipt does not rest on it or the project opted in. */
