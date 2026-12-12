@@ -1,10 +1,11 @@
 # Executable test evidence
 
-Orca invokes the project's local Vitest runner directly. A local Git repository
-with a HEAD commit and a local Vitest installation are prerequisites. GitHub and
-network access are not required. Two runners are supported, chosen by
-`tdd.framework` in `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the
-default) and `bun`. Any other value is refused before a runner starts.
+Orca invokes the project's test runner directly. A local Git repository with a
+HEAD commit is a prerequisite. GitHub and network access are not required by
+Orca itself. Three runners are supported, chosen by `tdd.framework` in
+`openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
+needs a local Vitest installation), `bun` and `junit-maven`. Any other value is
+refused before a runner starts.
 
 ## Bun
 
@@ -37,6 +38,49 @@ the guarantee is parity with Vitest, not more.
 
 Not supported on Bun yet: property receipts and `--base` replay. Both are
 refused with a reason and never fall back to Vitest.
+
+## JUnit 5 through Maven
+
+```yaml
+tdd:
+  framework: junit-maven
+```
+
+Orca runs `mvn` from `PATH` (or `ORCA_MVN`, an absolute path) directly, never
+through a shell, from a project with `pom.xml` at its root. It binds the
+launcher's real path and sha256 and the whole `mvn --version` text, which names
+the Maven build, the JDK and the OS. Plugin and JUnit versions come from
+`pom.xml`, which is part of the source binding. Tested with Maven 3.9, JDK 17
+and 21, JUnit Jupiter 5.11 and Surefire 3.5. Windows is refused for now,
+because `mvn.cmd` needs a shell. Multi-module builds are not supported in this
+slice: the reports must land in the root's `target/surefire-reports`, and when
+they do not, the result is inconclusive.
+
+A mapped `test` must be a `.java` file under `src/test/java/`; its path names
+the class (`src/test/java/demo/CalcTest.java` is `demo.CalcTest`). Orca runs
+`mvn --batch-mode test -Dtest=<class>,<class>$*` with a per-run
+`surefire.reportNameSuffix`, reruns turned off and full stack traces. Every
+testcase it reads must carry that suffix, so a report from another run is
+never used. Orca deletes its own report files afterwards. `target/` must be
+ignored by Git: a build that writes into tracked or untracked source changes
+the source binding, and that run is inconclusive.
+
+An exact `assertion` is the method name, with nested classes in front
+(`Inner > deep`). Without one, the method name must contain the scenario id
+with every character that a Java name cannot hold turned into `_`
+(`CALC-001` is `CALC_001`, as in `void CALC_001_adds()`). Exactly one executed
+testcase must match.
+
+RED comes only from a Surefire `<failure>`, which is how JUnit reports an
+`AssertionError`. A thrown exception (`<error>`), a compile failure, a skipped
+or disabled test, a parameterized case without an exact name, or a flaky rerun
+is inconclusive. JUnit counts no assertions, so Orca reads the selected
+method's body instead: a passing test is GREEN only when that body calls an
+`assert…`, `fail`, `verify` or `then` helper. An assertion made only inside
+another method is not seen, and that test stays inconclusive. `--base` replay
+runs Maven in the base checkout with the head's test file and needs no
+`node_modules`; a replay harness may include files under `src/test/`.
+Property receipts are refused.
 
 ## Assertion mapping
 

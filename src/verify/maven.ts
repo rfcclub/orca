@@ -1,0 +1,266 @@
+import { randomUUID } from 'node:crypto';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { delimiter, isAbsolute, join, relative } from 'node:path';
+import { z } from 'zod';
+import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
+
+type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
+
+export const MAVEN_FRAMEWORK = 'junit-maven';
+const TEST_ROOT = 'src/test/java/';
+const REPORTS = join('target', 'surefire-reports');
+
+/**
+ * The mvn launcher on PATH (or ORCA_MVN, which must be absolute), resolved to its real file.
+ * Windows is refused: mvn.cmd cannot be started without a shell.
+ */
+export function mavenBinary(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') throw new Error('tdd.framework junit-maven is not supported on Windows yet (mvn.cmd needs a shell)');
+  const given = process.env.ORCA_MVN;
+  if (given !== undefined && !isAbsolute(given)) throw new Error('ORCA_MVN must be an absolute path');
+  const candidates = given ? [given] : (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, 'mvn'));
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) return realpathSync(candidate);
+  }
+  throw new Error('mvn not found on PATH (set ORCA_MVN)');
+}
+
+/** The identity a Maven receipt binds: the launcher's real path and sha256, and `mvn --version` (Maven build, JDK, OS). */
+export function mavenRunnerIdentity(): { entry: string; sha256: string; version: string } {
+  const entry = mavenBinary();
+  const version = execFileSync(entry, ['--version', '--batch-mode'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+    .split('\n').map(l => l.trimEnd()).filter(Boolean).join('\n');
+  return { entry, sha256: hashBytes(readFileSync(entry)), version };
+}
+
+/** demo/CalcTest.java under src/test/java/ is the class demo.CalcTest. Anything else is not a Maven test class. */
+export function testClassOf(root: string, test: string): string {
+  const rel = relative(realpathSync(root), selectedFile(root, test)).split('\\').join('/');
+  const match = /^src\/test\/java\/((?:[A-Za-z_$][\w$]*\/)*[A-Za-z_$][\w$]*)\.java$/.exec(rel);
+  if (!match) throw new Error(`junit-maven test must be a .java file under ${TEST_ROOT}: ${test}`);
+  return match[1].split('/').join('.');
+}
+
+interface XmlNode { name: string; attrs: Record<string, string>; children: XmlNode[]; text: string }
+const ELEMENTS = new Set(['testsuite', 'properties', 'property', 'testcase', 'failure', 'error', 'skipped',
+  'system-out', 'system-err', 'flakyFailure', 'flakyError', 'rerunFailure', 'rerunError', 'stackTrace']);
+
+const decode = (text: string) => text.replace(/&(#\d+|#x[0-9a-f]+|amp|lt|gt|quot|apos);/gi, (_, e: string) =>
+  e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10))
+    : ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[e.toLowerCase()]);
+
+/** A strict reader for one Surefire XML report: known elements, attributes, text and CDATA. Anything else throws. */
+function parseSurefire(xml: string): XmlNode {
+  const source = xml.replace(/^\uFEFF?\s*<\?xml[^?]*\?>/, '');
+  const root: XmlNode = { name: '#root', attrs: {}, children: [], text: '' };
+  const stack = [root];
+  const token = /<!\[CDATA\[([\s\S]*?)\]\]>|<!--[\s\S]*?-->|<(\/?)([A-Za-z][\w:-]*)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/y;
+  let at = 0;
+  while (at < source.length) {
+    token.lastIndex = at;
+    const m = token.exec(source);
+    if (!m) throw new Error(`unexpected Surefire report content at ${at}`);
+    at = token.lastIndex;
+    const [whole, cdata, closing, name, attrText, selfClosing, text] = m;
+    const top = stack[stack.length - 1];
+    if (cdata !== undefined) { top.text += cdata; continue; }
+    if (whole.startsWith('<!--')) continue;
+    if (text !== undefined) {
+      if (top === root && text.trim()) throw new Error('text outside the Surefire testsuite');
+      top.text += decode(text);
+      continue;
+    }
+    if (!ELEMENTS.has(name)) throw new Error(`unknown Surefire element <${name}>`);
+    if (closing) {
+      if (stack.length < 2 || top.name !== name) throw new Error(`unbalanced Surefire </${name}>`);
+      stack.pop();
+      continue;
+    }
+    const attrs: Record<string, string> = {};
+    for (const a of attrText.matchAll(/([\w:-]+)="([^"]*)"/g)) attrs[a[1]] = decode(a[2]);
+    const node: XmlNode = { name, attrs, children: [], text: '' };
+    top.children.push(node);
+    if (!selfClosing) stack.push(node);
+  }
+  if (stack.length !== 1 || root.children.length !== 1 || root.children[0].name !== 'testsuite') throw new Error('malformed Surefire report');
+  return root.children[0];
+}
+
+interface MavenCase {
+  className: string;
+  fullName: string;
+  status: 'passed' | 'failed' | 'error' | 'skipped' | 'flaky';
+  failures: string[];
+}
+
+const count = (value: string | undefined) => {
+  const n = Number(value ?? '0');
+  if (!Number.isInteger(n) || n < 0) throw new Error(`invalid Surefire count ${value}`);
+  return n;
+};
+
+/** Cases of every report this run wrote; the nonce in each classname ties a case to this invocation. */
+function casesOf(files: Record<string, string>, nonce: string): { cases: MavenCase[]; totals: Record<string, number> } {
+  const cases: MavenCase[] = [];
+  const totals = { tests: 0, failures: 0, errors: 0, skipped: 0 };
+  const suffix = `(${nonce})`;
+  for (const xml of Object.values(files)) {
+    const suite = parseSurefire(xml);
+    totals.tests += count(suite.attrs.tests);
+    totals.failures += count(suite.attrs.failures);
+    totals.errors += count(suite.attrs.errors);
+    totals.skipped += count(suite.attrs.skipped);
+    for (const node of suite.children) {
+      if (node.name !== 'testcase') continue;
+      const classname = node.attrs.classname ?? '';
+      if (!classname.endsWith(suffix)) throw new Error(`testcase ${node.attrs.name ?? ''} does not carry this run's report suffix`);
+      const className = classname.slice(0, -suffix.length);
+      const kinds = node.children.map(c => c.name);
+      const failure = node.children.find(c => c.name === 'failure' || c.name === 'error');
+      const status: MavenCase['status'] = kinds.some(k => /^(flaky|rerun)/.test(k)) ? 'flaky'
+        : kinds.includes('error') ? 'error' : kinds.includes('failure') ? 'failed' : kinds.includes('skipped') ? 'skipped' : 'passed';
+      const nested = className.split('$').slice(1);
+      cases.push({
+        className: className.split('$')[0],
+        fullName: [...nested, node.attrs.name ?? ''].join(' > '),
+        status,
+        failures: failure ? [`${failure.name === 'failure' ? 'AssertionError' : 'Error'}: ${failure.attrs.type ?? 'unknown'}: ${failure.attrs.message ?? ''}`.trimEnd()] : [],
+      });
+    }
+  }
+  return { cases, totals };
+}
+
+/** Strip comments, string and char literals so brace matching and the assertion scan read only code. */
+function codeOnly(source: string): string {
+  return source.replace(/"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    m => m.replace(/[^\n]/g, ' '));
+}
+
+const ASSERTION_CALL = /(?:^|[^\w$])(?:assert\w*|fail|verify|then)\s*\(/;
+
+/**
+ * JUnit counts no assertions, so a method body is read instead: the selected method must be declared once in
+ * the selected file and its body must call an assert*, fail, verify or then helper. An assertion made only
+ * inside another method is not seen, so that test stays inconclusive rather than GREEN.
+ */
+export function methodCallsAssertion(source: string, method: string): boolean {
+  const code = codeOnly(source);
+  const name = method.replace(/[^\w$]/g, '\\$&');
+  const declarations = [...code.matchAll(new RegExp(`(?:^|[^\\w$.])void\\s+${name}\\s*\\(`, 'g'))];
+  if (declarations.length !== 1) return false;
+  let at = code.indexOf('{', declarations[0].index! + declarations[0][0].length);
+  if (at < 0 || /[;]/.test(code.slice(declarations[0].index! + declarations[0][0].length, at))) return false;
+  const start = at;
+  let depth = 0;
+  for (; at < code.length; at++) {
+    if (code[at] === '{') depth++;
+    else if (code[at] === '}' && --depth === 0) return ASSERTION_CALL.test(code.slice(start + 1, at));
+  }
+  return false;
+}
+
+/** CALC-001 becomes the token CALC_001, which a Java method name can carry. */
+const idToken = (id: string) => id.replace(/[^\w$]/g, '_');
+
+const reportSchema = z.object({
+  nonce: z.string().regex(/^orca[0-9a-f]{32}$/),
+  files: z.record(z.string().regex(/^TEST-[\w.$-]+\.xml$/), z.string()),
+});
+
+/** Evidence from a Maven receipt's report; the same rules as Vitest's, with RED from a JUnit failure, never an error. */
+export function mavenEvidence(root: string, selection: TestSelection[], report: string, exitCode: number | null): Evidence {
+  const reasons: string[] = [];
+  const assertions: ExecutionReceipt['assertions'] = [];
+  let green = false;
+  let red = false;
+  try {
+    const { nonce, files } = reportSchema.parse(JSON.parse(report));
+    if (Object.keys(files).length === 0) throw new Error('no Surefire report was written for this run');
+    const { cases, totals } = casesOf(files, nonce);
+    const failedTotal = cases.filter(c => c.status === 'failed').length;
+    const erroredTotal = cases.filter(c => c.status === 'error').length;
+    if (totals.tests !== cases.length || totals.failures !== failedTotal || totals.errors !== erroredTotal ||
+        totals.skipped !== cases.filter(c => c.status === 'skipped').length) {
+      reasons.push('Reporter assertion totals are inconsistent');
+    }
+    if (cases.some(c => c.status === 'flaky')) reasons.push('Surefire reran a flaky test; a rerun result is not evidence');
+    for (const selected of selection) {
+      const className = testClassOf(root, selected.test);
+      const token = new RegExp(`(?:^|[^A-Za-z0-9])${idToken(selected.id).replace(/[$]/g, '\\$')}(?![0-9])`);
+      const matches = cases.filter(c => c.className === className)
+        .filter(c => selected.assertion ? c.fullName === selected.assertion : token.test(c.fullName));
+      if (matches.length !== 1) {
+        reasons.push(`Expected exactly one executed assertion for ${selected.id}; found ${matches.length}`);
+        continue;
+      }
+      const [match] = matches;
+      if (match.status === 'passed') {
+        const method = match.fullName.split(' > ').pop() ?? '';
+        if (!methodCallsAssertion(readFileSync(selectedFile(root, selected.test), 'utf8'), method)) {
+          reasons.push(`${selected.id} passed but its test method calls no assertion Orca can see`);
+        }
+      }
+      assertions.push({ id: selected.id, test: selected.test, name: match.fullName, status: match.status, failures: match.failures });
+    }
+    if (new Set(assertions.map(a => `${testClassOf(root, a.test)}\0${a.name}`)).size !== assertions.length) {
+      reasons.push('An executed assertion was reused for multiple required IDs');
+    }
+    green = exitCode === 0 && failedTotal === 0 && erroredTotal === 0 && assertions.length === selection.length &&
+      assertions.every(a => a.status === 'passed');
+    const failed = assertions.filter(a => a.status === 'failed');
+    red = exitCode === 1 && erroredTotal === 0 && assertions.length === selection.length &&
+      assertions.every(a => a.status === 'passed' || a.status === 'failed') &&
+      failed.length > 0 && failed.length === failedTotal &&
+      failed.every(a => a.failures.length > 0 && a.failures.every(f => /^AssertionError\b/.test(f)));
+    if (!green && !red) reasons.push('Required assertions did not establish GREEN or assertion-failure RED');
+  } catch (error) {
+    reasons.push(`Missing or invalid Surefire report: ${(error as Error).message}`);
+  }
+  return { assertions, reasons, outcome: reasons.length === 0 ? green ? 'green' : red ? 'red' : 'inconclusive' : 'inconclusive' };
+}
+
+/** Runs the selected JUnit classes through `mvn test` (no shell) and builds a receipt like executeTests' Vitest path. */
+export function executeMavenTests(root: string, selection: TestSelection[]): ExecutionReceipt {
+  if (selection.some(s => s.property)) throw new Error('property receipts are not supported for tdd.framework junit-maven');
+  if (!existsSync(join(root, 'pom.xml'))) throw new Error('tdd.framework junit-maven needs a pom.xml at the project root');
+  const classes = [...new Set(selection.map(s => testClassOf(root, s.test)))];
+  const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
+  const runner = { ...mavenRunnerIdentity(), node_version: process.version, framework: 'junit-maven' as const };
+  const entry = runner.entry;
+  const source = sourceBinding(root);
+  const nonce = `orca${randomUUID().replace(/-/g, '')}`;
+  const reports = join(root, REPORTS);
+  const ours = () => existsSync(reports) ? readdirSync(reports).filter(f => f.startsWith('TEST-') && f.endsWith(`-${nonce}.xml`)).sort() : [];
+  // Nested classes run with their outer class only when named; the $* pattern names them.
+  const args = ['--batch-mode', '--no-transfer-progress', 'test', `-Dtest=${classes.flatMap(c => [c, `${c}$*`]).join(',')}`,
+    '-Dsurefire.failIfNoSpecifiedTests=true', `-Dsurefire.reportNameSuffix=${nonce}`, '-DtrimStackTrace=false',
+    '-Dsurefire.rerunFailingTestsCount=0', '-Dmaven.test.failure.ignore=false'];
+  const started_at = new Date().toISOString();
+  try {
+    const run = spawnSync(entry, args, { cwd: root, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024,
+      env: { ...process.env, CI: 'true', MAVEN_ARGS: undefined } });
+    const files = Object.fromEntries(ours().map(f => [f, readFileSync(join(reports, f), 'utf8')]));
+    const report = JSON.stringify({ nonce, files });
+    const reasons: string[] = [];
+    if (run.error) reasons.push(`Runner failed: ${run.error.message}`);
+    const evidence = mavenEvidence(root, selection, report, run.status);
+    reasons.push(...evidence.reasons);
+    if (JSON.stringify(sourceBinding(root)) !== JSON.stringify(source) ||
+        selection.some(s => hashBytes(readFileSync(selectedFile(root, s.test))) !== tests[s.test]) ||
+        hashBytes(readFileSync(entry)) !== runner.sha256) {
+      reasons.push('Execution inputs changed while the runner was running (is target/ ignored by git?)');
+    }
+    const tail = (text: string) => text.length > 64000 ? text.slice(-64000) : text;
+    return { version: 1, outcome: reasons.length === 0 ? evidence.outcome : 'inconclusive',
+      source, tests, runner, selection, command: { executable: entry, args, exit_code: run.status,
+        stdout: tail(run.stdout ?? ''), stderr: tail(run.stderr ?? '') }, report, report_sha256: hashBytes(report),
+      assertions: evidence.assertions, reasons, started_at, finished_at: new Date().toISOString() };
+  } finally {
+    for (const file of ours()) rmSync(join(reports, file), { force: true });
+    for (const file of existsSync(reports) ? readdirSync(reports).filter(f => f.endsWith(`-${nonce}.txt`)) : []) {
+      rmSync(join(reports, file), { force: true });
+    }
+  }
+}
