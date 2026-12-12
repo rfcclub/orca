@@ -76,11 +76,21 @@ export function runPipelineGate(entries: PipelineVerdictEntry[]): PipelineResult
     .filter(v => v.plan && !v.plan.verdict && !v.plan.required)
     .map(v => `${v.change ?? 'unknown'}: no plan verdict (created before gate-plan existed)`)
 
+  // REVISE means the reviewer asked for changes: it never ships. Three or more at once go to an
+  // independent reviewer instead of back to the author.
   const revises = verdicts.filter(v => v.verdict === 'REVISE')
   if (revises.length >= 3) {
     return {
       decision: 'ESCALATE_TO_REVIEWER',
+      blocking: revises.map(v => v.change ?? 'unknown'),
       summary: `ESCALATE: ${revises.length} changes require revision — hand to an independent reviewer`,
+    }
+  }
+  if (revises.length > 0) {
+    return {
+      decision: 'HOLD',
+      blocking: revises.map(v => v.change ?? 'unknown'),
+      summary: `HOLD: ${revises.length} change(s) have a REVISE verdict — revise and rerun gate-code`,
     }
   }
 

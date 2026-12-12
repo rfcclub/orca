@@ -35,14 +35,26 @@ describe('runPipelineGate', () => {
     expect(runPipelineGate(verdicts).decision).toBe('ESCALATE_TO_REVIEWER')
   })
 
-  it('SHIP with only 2 REVISE verdicts (not 3)', () => {
+  // #40: REVISE asks for changes, so it never ships. Below three it holds; at three it escalates.
+  it('HOLD with 2 REVISE verdicts and names both changes', () => {
     const verdicts: PipelineVerdictEntry[] = [
       { verdict: 'REVISE', change: 'a' },
       { verdict: 'REVISE', change: 'b' },
       { verdict: 'PASS', change: 'c' },
     ]
-    // Only 2 REVISE — should SHIP (not escalate)
-    expect(runPipelineGate(verdicts).decision).toBe('SHIP')
+    const result = runPipelineGate(verdicts)
+    expect(result.decision).toBe('HOLD')
+    expect(result.blocking).toEqual(['a', 'b'])
+  })
+
+  it('HOLD with a single REVISE verdict among passing changes', () => {
+    const result = runPipelineGate([
+      { verdict: 'PASS', change: 'a', trust_score: 95 },
+      { verdict: 'REVISE', change: 'b', trust_score: 70 },
+    ])
+    expect(result.decision).toBe('HOLD')
+    expect(result.blocking).toEqual(['b'])
+    expect(result.aggregate_trust_score).toBeUndefined()
   })
 
   it('ESCALATE when any verdict is ESCALATE_TO_REVIEWER', () => {
