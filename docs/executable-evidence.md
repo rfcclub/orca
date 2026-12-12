@@ -128,7 +128,16 @@ or disabled test, a parameterized case without an exact name, or a flaky rerun
 is inconclusive. JUnit counts no assertions, so Orca reads the selected
 method's body instead: a passing test is GREEN only when that body calls an
 `assert…`, `fail`, `verify` or `then` helper. An assertion made only inside
-another method is not seen, and that test stays inconclusive. `--base` replay
+another method is not seen, and that test stays inconclusive. This scan is a
+precondition, not proof that an assertion ran: a helper call in a branch that
+never executes still passes it. So each passing Maven assertion in the receipt
+carries `evidence: method-pass`, which means JUnit saw the method return without
+a failure, and nothing more.
+
+The receipt keeps a summary of the Surefire reports, not the reports: each
+testcase's class, name, status and a failure line of at most 2,000 characters,
+and the suite totals. Surefire XML can hold system properties, environment
+values and captured test output, so it is read locally and never saved. `--base` replay
 runs Maven in the base checkout with the head's test file and needs no
 `node_modules`; a replay harness may include files under `src/test/`.
 Property receipts are refused.
