@@ -285,3 +285,43 @@ it('prints JSON from the CLI and exits 1 on an error-severity diagnostic', () =>
     process.chdir(cwd);
   }
 });
+
+it('reads CRLF spec headings with their lines, as verify does', () => {
+  const p = project();
+  p.write('orca/changes/demo/spec.md', standardSpec.split('\n').join('\r\n'));
+  p.write('gen.ts', 'export const g = 1;\n');
+  p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: sorting-stable-order\n    test: tests/p.test.ts\n    generators: [gen.ts]\n'));
+  p.write('tests/p.test.ts', '');
+  p.write('tests/demo/demo/sorting-empty-list.test.ts', '');
+  const { result } = p.compile();
+  expect(result.contract_valid, JSON.stringify(result.diagnostics)).toBe(true);
+  expect(result.obligations.filter(o => o.mandatory).map(o => [o.id, o.source.line])).toEqual([
+    ['sorting-empty-list', 11],
+    ['sorting-stable-order', 15],
+  ]);
+});
+
+it('reports a property mapping problem once, not again as an unmapped property', () => {
+  for (const entry of ['  - scenario: sorting-stable-order\n    test: tests/p.test.ts\n',
+    '  - scenario: sorting-stable-order\n    test: tests/p.test.ts\n    generators: [missing.ts]\n']) {
+    const p = project();
+    p.write('orca/changes/demo/spec.md', standardSpec);
+    p.write('orca/changes/demo/.traceability.yaml', trace(entry));
+    p.write('tests/p.test.ts', '');
+    p.write('tests/demo/demo/sorting-empty-list.test.ts', '');
+    const { result } = p.compile();
+    const codes = result.diagnostics.filter(d => d.obligation_id === 'sorting-stable-order').map(d => d.code);
+    expect(codes, JSON.stringify(result.diagnostics)).toHaveLength(1);
+    expect(codes[0]).toMatch(/^ORCA_PROPERTY_GENERATOR_(MAPPING_MISSING|UNREADABLE)$/);
+  }
+});
+
+it('reports a Lightweight criterion without a test once', () => {
+  const p = project();
+  const spec = ['# Fix', '', '## Acceptance Criteria', '- AC-1: WHEN a THEN b', ''].join('\n');
+  p.write('orca/changes/demo/spec.md', spec);
+  p.write('orca/changes/demo/intent.md', `# Intent\n\n## Intent Approval\nStatus: APPROVED\nSpec Source: local:spec.md\nSpec SHA-256: ${hash(spec)}\n`);
+  p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: AC-1\n'));
+  const { result } = p.compile();
+  expect(result.diagnostics.filter(d => d.code === 'ORCA_CRITERION_MAPPING_MISSING'), JSON.stringify(result.diagnostics)).toHaveLength(1);
+});

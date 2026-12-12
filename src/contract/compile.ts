@@ -108,8 +108,9 @@ function slugify(text: string): string {
 
 /** Where each Scenario/Property heading sits, exactly as the parser splits them, and whether it is inside a literal. */
 function headingLines(text: string): Map<string, { line: number; literal: boolean }[]> {
-  const lines = text.split('\n');
-  const visible = visibleLines(text.split(/\r?\n/));
+  // Split the same way as the visible lines, so a CRLF heading does not keep its \r and miss the regex.
+  const lines = text.split(/\r?\n/);
+  const visible = visibleLines(lines);
   const out = new Map<string, { line: number; literal: boolean }[]>();
   let requirement: string | undefined;
   lines.forEach((line, index) => {
@@ -396,6 +397,8 @@ export function compileContract(root: string, changeDir: string, name: string, o
   const traceFile = rel(trace);
   inputs[traceFile] = existsSync(trace) ? hashBytes(readFileSync(trace)) : null;
   const mapped = new Set<string>();
+  // An entry already diagnosed is not reported again as unmapped by the sweeps after the loop.
+  const diagnosed = new Set<string>();
   mappingChecked = true;
   if (existsSync(trace)) {
     let entries: unknown[] | undefined;
@@ -411,8 +414,10 @@ export function compileContract(root: string, changeDir: string, name: string, o
     }
     for (const [index, raw] of (entries ?? []).entries()) {
       const at = { file: traceFile };
-      const fail = (code: string, message: string, extra: Partial<Diagnostic> = {}, blocks = true) =>
+      const fail = (code: string, message: string, extra: Partial<Diagnostic> = {}, blocks = true) => {
+        if (extra.obligation_id) diagnosed.add(extra.obligation_id);
         report({ code, severity: 'error', phase: 'mapping', message, location: at, ...extra }, blocks ? message : undefined);
+      };
       const parsed = mappingSchema.safeParse(raw);
       if (!parsed.success) {
         fail('ORCA_MAPPING_ENTRY_INVALID', parsed.error.message, { observed: { entry: index }, repair_kind: 'FIX_MAPPING_ENTRY' });
@@ -494,20 +499,21 @@ export function compileContract(root: string, changeDir: string, name: string, o
   }
   inputs[rel(intent)] = intentBytes ? hashBytes(intentBytes) : null;
   if (fields) {
-    for (const id of mandatory) if (!mapped.has(id)) {
+    for (const id of mandatory) if (!mapped.has(id) && !diagnosed.has(id)) {
       const message = `Lightweight criterion needs an explicit test mapping: ${id}`;
       report({ code: 'ORCA_CRITERION_MAPPING_MISSING', severity: 'error', phase: 'mapping', obligation_id: id, message,
         location: byId.get(id)?.source, expected: { test: 'explicit path' }, observed: { test: null }, repair_kind: 'ADD_TEST_MAPPING' }, message);
     }
   }
-  for (const id of properties.keys()) if (!mapped.has(id)) {
+  for (const id of properties.keys()) if (!mapped.has(id) && !diagnosed.has(id)) {
     const message = `Property needs generator source mappings: ${id}`;
     report({ code: 'ORCA_PROPERTY_GENERATOR_MAPPING_MISSING', severity: 'error', phase: 'mapping', obligation_id: id, message,
       location: byId.get(id)?.source, expected: { generator_sources: 'nonempty' }, observed: { generator_sources: [] },
       repair_kind: 'ADD_GENERATOR_MAPPING' }, message);
   }
   for (const o of obligations) {
-    if (o.mandatory && !o.selection && defaults[o.id] && byId.get(o.id) === o) o.selection = { test: defaults[o.id], mapping: 'default' };
+    // A diagnosed entry gets no default selection: its explicit mapping failed, so a default would be a second, false finding.
+    if (o.mandatory && !o.selection && defaults[o.id] && byId.get(o.id) === o && !diagnosed.has(o.id)) o.selection = { test: defaults[o.id], mapping: 'default' };
   }
   // A selected test must be a readable file inside the project; checked without running it. verify
   // reports the same problem when it executes, so this does not change what verify throws.
