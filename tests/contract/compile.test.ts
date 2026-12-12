@@ -49,6 +49,8 @@ it('lists Standard scenarios and properties with ids, strengths, spans and defau
   p.write('orca/changes/demo/spec.md', standardSpec);
   p.write('gen.ts', 'export const g = 1;\n');
   p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: sorting-stable-order\n    test: tests/p.test.ts\n    generators: [gen.ts]\n'));
+  p.write('tests/p.test.ts', '');
+  p.write('tests/demo/demo/sorting-empty-list.test.ts', '');
   const { result } = p.compile();
   expect(result.workflow).toBe('standard');
   expect(result.contract_valid).toBe(true);
@@ -110,6 +112,7 @@ it('treats a draft Lightweight intent as an inventory that authorizes nothing, w
   p.write('orca/changes/demo/spec.md', spec);
   p.write('orca/changes/demo/intent.md', '# Intent\n\n## Intent Approval\nStatus: DRAFT\nSpec Source: local:spec.md\n');
   p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: AC-1\n    test: tests/a.test.ts\n'));
+  p.write('tests/a.test.ts', '');
   const { result } = p.compile();
   expect(result.status.approval).toBe('draft');
   expect(result.contract_valid).toBe(true);
@@ -124,6 +127,7 @@ it('verifies an approved Lightweight contract with the same selection verify exe
   p.write('orca/changes/demo/spec.md', spec);
   p.write('orca/changes/demo/intent.md', `# Intent\n\n## Intent Approval\nStatus: APPROVED\nSpec Source: local:spec.md\nSpec SHA-256: ${hash(spec)}\n`);
   p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: AC-1\n    test: tests/a.test.ts\n    status: passing\n'));
+  p.write('tests/a.test.ts', '');
   const { result } = p.compile();
   expect(result.contract_valid).toBe(true);
   expect(result.spec_source).toEqual({ source: 'local:spec.md', sha256: hash(spec) });
@@ -140,6 +144,56 @@ it('reports a malformed binding as one global error', () => {
   expect(result.diagnostics.map(d => d.code)).toEqual(['ORCA_SOURCE_BINDING_INVALID']);
   expect(result).toMatchObject({ workflow: 'lightweight', obligations: [], status: { approval: 'invalid' } });
   expect(blocking).toBe('Spec SHA-256 must be the approved 64-character lowercase digest');
+});
+
+it('refuses an approved binding with a blank or unknown source, as verify does', () => {
+  const p = project();
+  for (const source of ['', 'gitlab:owner/repo#1']) {
+    p.write('orca/changes/demo/intent.md', `# Intent\n\n## Intent Approval\nStatus: APPROVED\nSpec Source: ${source}\nSpec SHA-256: ${'0'.repeat(64)}\n`);
+    const { result, blocking } = p.compile();
+    expect(result.diagnostics.map(d => d.code)).toEqual(['ORCA_SOURCE_BINDING_INVALID']);
+    expect(blocking).toBe('Spec Source must be local:spec.md or github:owner/repo#number');
+    expect(() => readTestContract(p.root, p.change, p.name)).toThrow('Spec Source must be local:spec.md or github:owner/repo#number');
+  }
+});
+
+it('reports a selected test file that does not exist, explicit or by convention', () => {
+  const p = project();
+  p.write('orca/changes/demo/spec.md', standardSpec.replace(property('stable order'), '') + [
+    '### Requirement: Paging', 'The system MUST page.', '', '#### Scenario: Next', '- **WHEN** x', '- **THEN** y = 1', '',
+  ].join('\n'));
+  p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: paging-next\n    test: tests/missing.test.ts\n'));
+  const { result, blocking } = p.compile();
+  const missing = result.diagnostics.filter(d => d.code === 'ORCA_TEST_FILE_UNREADABLE');
+  expect(missing.map(d => [d.obligation_id, d.observed])).toEqual([
+    ['sorting-empty-list', { test: 'tests/demo/demo/sorting-empty-list.test.ts', mapping: 'default' }],
+    ['paging-next', { test: 'tests/missing.test.ts', mapping: 'explicit' }],
+  ]);
+  expect(result.status.mapping).toBe('invalid');
+  expect(blocking).toBeUndefined();
+  p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: paging-next\n    test: ../outside.test.ts\n'));
+  writeFileSync(join(p.root, '..', 'outside.test.ts'), '');
+  try {
+    expect(p.compile().result.diagnostics.find(d => d.obligation_id === 'paging-next')?.message).toMatch(/escapes project/);
+  } finally {
+    rmSync(join(p.root, '..', 'outside.test.ts'), { force: true });
+  }
+});
+
+it('keeps both records when two spec files reuse an id across strengths, and binds the test to the required one', () => {
+  const p = project();
+  const one = (strength: string) => ['# S', '## Purpose', 'x', '## Requirements', '',
+    '### Requirement: A', `The system ${strength} do A.`, '', '#### Scenario: One', '- **WHEN** x', '- **THEN** y = 1', ''].join('\n');
+  p.write('orca/changes/demo/specs/first/spec.md', one('SHOULD'));
+  p.write('orca/changes/demo/specs/second/spec.md', one('MUST'));
+  p.write('tests/demo/second/a-one.test.ts', '');
+  const { result, selection } = p.compile();
+  expect(result.obligations.map(o => [o.strength, o.source.file, o.selection?.test])).toEqual([
+    ['SHOULD', 'orca/changes/demo/specs/first/spec.md', undefined],
+    ['MUST', 'orca/changes/demo/specs/second/spec.md', 'tests/demo/second/a-one.test.ts'],
+  ]);
+  expect(result.diagnostics.map(d => [d.code, d.location?.file])).toEqual([['ORCA_DUPLICATE_ID', 'orca/changes/demo/specs/second/spec.md']]);
+  expect(selection).toEqual([{ id: 'a-one', test: 'tests/demo/second/a-one.test.ts' }]);
 });
 
 it('does not read a GitHub source without --resolve-github', () => {
@@ -181,6 +235,7 @@ it('warns about a mapping for an unknown id and never counts it', () => {
   const p = project();
   p.write('orca/changes/demo/spec.md', standardSpec.replace(property('stable order'), ''));
   p.write('orca/changes/demo/.traceability.yaml', trace('  - scenario: sorting-empty-lst\n    test: tests/x.test.ts\n'));
+  p.write('tests/demo/demo/sorting-empty-list.test.ts', '');
   const { result, selection } = p.compile();
   expect(result.diagnostics.map(d => [d.code, d.severity])).toEqual([['ORCA_MAPPING_UNKNOWN_ID', 'warning']]);
   expect(result.contract_valid).toBe(true);
@@ -213,6 +268,7 @@ it('writes nothing, and its output is deterministic and follows the input bytes'
 it('prints JSON from the CLI and exits 1 on an error-severity diagnostic', () => {
   const p = project();
   p.write('orca/changes/demo/spec.md', standardSpec.replace(property('stable order'), ''));
+  p.write('tests/demo/demo/sorting-empty-list.test.ts', '');
   const cwd = process.cwd();
   process.chdir(p.root);
   try {

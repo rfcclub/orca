@@ -9,8 +9,8 @@ import { corpusPath } from '../property/corpus-path.js';
 import { hasApprovalRecord } from '../harness/gate-plan.js';
 import { hashBytes, selectedFile, type TestSelection } from '../verify/execution.js';
 import {
-  criteriaSectionAt, isLocalSource, MALFORMED_CRITERION, readSpecSourceFields, readSpecSourceText, scanCriteria,
-  sourceDigest, visibleLines, type SpecSourceBinding,
+  criteriaSectionAt, isLocalSource, isValidSourceForm, MALFORMED_CRITERION, readSpecSourceFields, readSpecSourceText, scanCriteria,
+  SOURCE_FORM_ERROR, sourceDigest, visibleLines, type SpecSourceBinding,
 } from '../verify/spec-source.js';
 
 /**
@@ -239,6 +239,14 @@ export function compileContract(root: string, changeDir: string, name: string, o
       'Lightweight spec source needs an approved intent');
     }
     const source = fields.source;
+    if ((source || fields.approved) && !isValidSourceForm(source)) {
+      // an approved binding must name a readable source; verify has always refused this
+      approval = fields.approved ? 'invalid' : approval;
+      structureValid = false;
+      report({ code: 'ORCA_SOURCE_BINDING_INVALID', severity: 'error', phase: 'approval', message: SOURCE_FORM_ERROR,
+        location: { file: rel(intent) }, observed: { source }, repair_kind: 'FIX_SOURCE' }, SOURCE_FORM_ERROR);
+      return finish();
+    }
     if (!source) {
       structureValid = false;
       report({ code: 'ORCA_SOURCE_NOT_NAMED', severity: 'error', phase: 'source', location: { file: rel(intent) },
@@ -265,7 +273,7 @@ export function compileContract(root: string, changeDir: string, name: string, o
       return finish();
     }
     const file = isLocalSource(source) ? rel(join(changeDir, 'spec.md')) : source;
-    const lineOf = (i: number) => (isLocalSource(source) ? startLine + i + 1 : i + 1);
+    const lineOf = (i: number) => startLine + i + 1;
     const lines = scanCriteria(section);
     for (const l of lines) {
       if (l.problem === 'malformed') {
@@ -360,14 +368,23 @@ export function compileContract(root: string, changeDir: string, name: string, o
             if (property) properties.set(block.id, property);
           }
         }
-        if (seenBefore) return;
+        if (seenBefore) {
+          const prior = byId.get(block.id)!;
+          // a collision across strengths is reported here; two required records were reported above
+          if (prior.source.file !== file && !(isMandatory && prior.mandatory)) {
+            report({ code: 'ORCA_DUPLICATE_ID', severity: 'error', phase: 'structure', obligation_id: block.id,
+              message: `"${block.id}" is defined in two spec files (${prior.strength} and ${req.strength}); rename one`,
+              location: { file, line: at.at(-1)?.line }, related: [prior.source], repair_kind: 'RENAME_DUPLICATE_ID' });
+          } else return;
+        }
         const o: InternalObligation = {
           kind, id: block.id, strength: req.strength, mandatory: isMandatory, requirement: req.title,
           source: { file, line: at[0]?.line }, text: block.title, then: block.then.map(t => t.text),
           ...(property ? { property: { runs: property.runs, max_discard_ratio: property.maxDiscardRatio ?? 0, coverage: property.coverage } } : {}),
         };
         obligations.push(o);
-        byId.set(o.id, o);
+        // the record verify's selection binds to is the required one
+        if (!seenBefore || (isMandatory && !byId.get(o.id)!.mandatory)) byId.set(o.id, o);
       };
       for (const sc of req.scenarios) add('scenario', sc);
       for (const p of req.properties ?? []) add('property', p, p);
@@ -490,7 +507,23 @@ export function compileContract(root: string, changeDir: string, name: string, o
       repair_kind: 'ADD_GENERATOR_MAPPING' }, message);
   }
   for (const o of obligations) {
-    if (o.mandatory && !o.selection && defaults[o.id]) o.selection = { test: defaults[o.id], mapping: 'default' };
+    if (o.mandatory && !o.selection && defaults[o.id] && byId.get(o.id) === o) o.selection = { test: defaults[o.id], mapping: 'default' };
+  }
+  // A selected test must be a readable file inside the project; checked without running it. verify
+  // reports the same problem when it executes, so this does not change what verify throws.
+  const checkedTests = new Set<string>();
+  for (const o of obligations) {
+    const test = o.mandatory && byId.get(o.id) === o ? o.selection?.test : undefined;
+    if (!test || checkedTests.has(`${o.id}\0${test}`)) continue;
+    checkedTests.add(`${o.id}\0${test}`);
+    try {
+      selectedFile(root, test);
+    } catch (error) {
+      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+      report({ code: 'ORCA_TEST_FILE_UNREADABLE', severity: 'error', phase: 'mapping', obligation_id: o.id,
+        message: missing ? `Selected test file does not exist: ${test}` : (error as Error).message,
+        location: o.source, observed: { test, mapping: o.selection!.mapping }, repair_kind: 'ADD_TEST_MAPPING' });
+    }
   }
   return finish();
 }

@@ -42,6 +42,11 @@ Each diagnostic has `code`, `severity` (`error`, `warning` or `info`), `phase`
 `location`, `related` locations, `obligation_id`, `expected`, `observed` and a
 `repair_kind` naming the kind of fix.
 
+When two spec files reuse an id, both records stay in the inventory and the
+test selection binds to the required one. A selected test, mapped or by
+convention, must be a readable file inside the project; the check reads no
+test and runs nothing.
+
 The output is deterministic: the same input bytes give the same JSON.
 
 ## Diagnostic codes
@@ -57,7 +62,7 @@ The output is deterministic: the same input bytes give the same JSON.
 | `ORCA_SPEC_NOT_FOUND` | error | yes |
 | `ORCA_CRITERION_MALFORMED` | error | yes |
 | `ORCA_CRITERIA_EMPTY` | error | yes |
-| `ORCA_DUPLICATE_ID` | error | yes |
+| `ORCA_DUPLICATE_ID` | error | yes for two required records; no for a collision across strengths |
 | `ORCA_SCENARIO_OR`, `ORCA_SCENARIO_MISSING_THEN`, `ORCA_PROPERTY_*`, `ORCA_SPEC_INVALID` | error | yes |
 | `ORCA_SPEC_SCHEMA_UNSUPPORTED` | error | no (verify only warns) |
 | `ORCA_BLOCK_IN_LITERAL` | error | no (verify still counts the heading) |
@@ -66,6 +71,7 @@ The output is deterministic: the same input bytes give the same JSON.
 | `ORCA_MAPPING_UNKNOWN_ID` | warning | no (never counted as coverage) |
 | `ORCA_CRITERION_MAPPING_MISSING`, `ORCA_LIGHTWEIGHT_PROPERTY_MAPPING` | error | yes |
 | `ORCA_PROPERTY_GENERATOR_MAPPING_MISSING`, `ORCA_PROPERTY_CORPUS_PATH_INVALID`, `ORCA_PROPERTY_GENERATOR_UNREADABLE` | error | yes |
+| `ORCA_TEST_FILE_UNREADABLE` | error | no (verify fails when it runs the test) |
 
 ## Compatibility
 

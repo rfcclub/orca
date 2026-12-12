@@ -14,6 +14,12 @@ interface ResolvedSpecSource extends SpecSourceBinding {
 }
 
 const ISSUE_SOURCE = /^github:([\w.-]+\/[\w.-]+)#([1-9]\d*)$/;
+export const SOURCE_FORM_ERROR = 'Spec Source must be local:spec.md or github:owner/repo#number';
+/** True when the source is one of the two forms Orca can read; says nothing about whether it exists. */
+export function isValidSourceForm(source: string): boolean {
+  const issue = ISSUE_SOURCE.exec(source);
+  return source === 'local:spec.md' || (!!issue && Number.isSafeInteger(Number(issue[2])));
+}
 const LOCAL = 'local:spec.md';
 const heading = /^##[ \t]+Acceptance Criteria[ \t]*\r?$/;
 const criterion = /^ {0,3}- (AC-[1-9]\d*): WHEN (\S.*) THEN (\S.*)$/;
@@ -142,7 +148,7 @@ export function readSpecSourceText(changeDir: string, source: string): string {
   }
   const issue = ISSUE_SOURCE.exec(source);
   const number = Number(issue?.[2]);
-  if (!issue || !Number.isSafeInteger(number)) throw new Error('Spec Source must be local:spec.md or github:owner/repo#number');
+  if (!issue || !Number.isSafeInteger(number)) throw new Error(SOURCE_FORM_ERROR);
   try {
     return new GhCliPort(issue[1]).getIssueBodySync(number);
   } catch {
