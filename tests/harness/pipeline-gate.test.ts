@@ -47,6 +47,29 @@ describe('runPipelineGate', () => {
     expect(result.blocking).toEqual(['a', 'b'])
   })
 
+  it('an explicit escalation still escalates when another change has REVISE, and both are named', () => {
+    const result = runPipelineGate([
+      { verdict: 'REVISE', change: 'a' },
+      { verdict: 'ESCALATE_TO_REVIEWER', change: 'b' },
+      { verdict: 'PASS', change: 'c' },
+    ])
+    expect(result.decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.blocking).toEqual(['b', 'a'])
+  })
+
+  it('three REVISE plus an explicit escalation names every affected change', () => {
+    const result = runPipelineGate([
+      { verdict: 'REVISE', change: 'a' },
+      { verdict: 'REVISE', change: 'b' },
+      { verdict: 'REVISE', change: 'c' },
+      { verdict: 'ESCALATE_TO_REVIEWER', change: 'd' },
+    ])
+    expect(result.decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.blocking).toEqual(['d', 'a', 'b', 'c'])
+    expect(result.summary).toContain('1 change(s) need an independent reviewer')
+    expect(result.summary).toContain('3 change(s) require revision')
+  })
+
   it('HOLD with a single REVISE verdict among passing changes', () => {
     const result = runPipelineGate([
       { verdict: 'PASS', change: 'a', trust_score: 95 },
