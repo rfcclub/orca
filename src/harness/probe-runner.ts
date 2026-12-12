@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { mkdtempSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -71,6 +72,11 @@ const JUNIT_ASSERTION = /^\s*(?:\[ERROR\]\s+)?(?:org\.opentest4j\.AssertionFaile
  */
 export const DOTNET_ASSERTION = /^\s+Error Message:\r?\n\s+(?:Assert\.\w+\(\) Failure\b|(?:Assert|CollectionAssert|StringAssert)\.\w+ failed\.|Expected: )/m
 
+/** The build folder the .NET probe of this project uses, outside the project, the same for every call. */
+export function dotnetProbeArtifacts(root: string, project: string): string {
+  return join(tmpdir(), `orca-probe-dotnet-${createHash('sha256').update(`${realpathSync(root)}\0${project}`).digest('hex').slice(0, 16)}`)
+}
+
 /**
  * The .NET probe runs the classes the test file declares, in its test project, pinned to the one target framework
  * MSBuild evaluates (a second framework's run could kill a mutation the first one missed), with build output in a
@@ -84,7 +90,9 @@ function dotnetProbe(root: string, rel: string): ProbeRunner {
   const project = testProjectOf(root, rel)
   const { entry } = dotnetRunnerIdentity(root)
   const env = { ...process.env, DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1', MSBUILDDISABLENODEREUSE: '1' }
-  const artifacts = join(mkdtempSync(join(tmpdir(), 'orca-probe-dotnet-')), 'artifacts')
+  // One build folder per project, reused by every probe of it (dotnet test creates it; nothing here does), so the
+  // runs build incrementally and no folder is left behind per call or on a skip.
+  const artifacts = dotnetProbeArtifacts(root, project)
   const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', project, '-nologo', `-property:ArtifactsPath=${artifacts}`,
     '-getProperty:TargetFramework', '-getProperty:TargetFrameworks'], { cwd: root, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 }))
   if (frameworks.length !== 1) return { skip: `${project} evaluates to ${frameworks.length ? frameworks.join(', ') : 'no'} target frameworks, not one` }

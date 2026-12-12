@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkTestPinsBehavior } from 'seal-gate'
-import { DOTNET_ASSERTION, goProbe, probeRunner } from '../../src/harness/probe-runner.ts'
+import { DOTNET_ASSERTION, dotnetProbeArtifacts, goProbe, probeRunner } from '../../src/harness/probe-runner.ts'
 
 const modules = fileURLToPath(new URL('../../node_modules', import.meta.url))
 const roots: string[] = []
@@ -85,6 +85,13 @@ describe('probeRunner picks the configured runner', () => {
     if ('skip' in runner) throw new Error(runner.skip)
     expect(runner.run_command[1].slice(0, 5)).toEqual(['test', 'tests/Calc.Tests/Calc.Tests.csproj', '--nologo', '--framework', 'net8.0'])
     expect(runner.run_command[1].at(-1)).toBe('FullyQualifiedName~Calc.Tests.CalcTests.|FullyQualifiedName~Calc.Tests.CalcTests+')
+    // The build folder is the project's own, the same on every call, and nothing creates it before the run.
+    const artifacts = dotnetProbeArtifacts(root, 'tests/Calc.Tests/Calc.Tests.csproj')
+    expect(runner.run_command[1]).toContain(artifacts)
+    expect(existsSync(artifacts)).toBe(false)
+    const again = probeRunner(root, join(root, 'tests/Calc.Tests/CalcTests.cs'))
+    if ('skip' in again) throw new Error(again.skip)
+    expect(again.run_command).toEqual(runner.run_command)
     const multi = project('dotnet-test', { ...files,
       'tests/Calc.Tests/Calc.Tests.csproj': csproj(XUNIT, '<TargetFrameworks>net8.0;net7.0</TargetFrameworks>') })
     expect(probeRunner(multi, join(multi, 'tests/Calc.Tests/CalcTests.cs'))).toEqual({
@@ -169,6 +176,7 @@ describe('Seal mutation probe through the configured runner', () => {
     writeFileSync(join(root, 'tests/Calc.Tests/CalcTests.cs'), xunit('// limit 42\n', 'Assert.True(Calc.Calculator.Add(1, 1) > 0);'))
     expect(await probe(root, 'tests/Calc.Tests/CalcTests.cs')).toMatchObject({ pinned: false })
     expect(existsSync(join(root, 'tests/Calc.Tests/bin')) || existsSync(join(root, 'tests/Calc.Tests/obj'))).toBe(false)
+    rmSync(dotnetProbeArtifacts(root, 'tests/Calc.Tests/Calc.Tests.csproj'), { recursive: true, force: true })
   }, 900000)
 
   it.runIf(hasGo)('go-test: pinned and unpinned', async () => {
