@@ -160,6 +160,11 @@ it('admits an approved lightweight spec without a plan verdict but holds shippin
   expect(pipeline.combined).toContain('Pipeline decision: SHIP');
   await gate(p, undefined, 'REVISE');
   expect(p.run('gate-pipeline').combined).toContain('not a passing verdict');
+  await gate(p, undefined, 'ESCALATE_TO_REVIEWER');
+  const review = p.run('gate-pipeline');
+  expect(review.status, review.combined).toBe(1);
+  expect(review.combined).toContain('Pipeline decision: REQUEST_REVIEWERS');
+  expect(review.combined).toContain('commit, push and open or update the pull request');
   await gate(p);
   writeFileSync(join(p.root, 'source.js'), 'export const value = 2; // new diff\n');
   const reverified = p.run('verify', 'value-fix', '--base', p.base);
