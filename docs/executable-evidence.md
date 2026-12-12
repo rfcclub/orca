@@ -2,10 +2,11 @@
 
 Orca invokes the project's test runner directly. A local Git repository with a
 HEAD commit is a prerequisite. GitHub and network access are not required by
-Orca itself. Six runners are supported, chosen by `tdd.framework` in
+Orca itself. Eight runners are supported, chosen by `tdd.framework` in
 `openspec/config.yaml` (or `orca/config.yaml`): `vitest` (the default, which
 needs a local Vitest installation), `bun`, `python-unittest`, `junit-maven`,
-`go-test` and `dotnet-test`. Any other value is refused before a runner starts.
+`go-test`, `cargo-test`, `dotnet-test` and `cmake-gtest`. Any other value is refused
+before a runner starts.
 
 ## Bun
 
@@ -209,6 +210,74 @@ package's result), not the event stream itself. The command's `stdout` and
 `node_modules`; a replay harness may include other `_test.go` files and
 `testdata/`. Property receipts are refused.
 
+## Rust through Cargo
+
+```yaml
+tdd:
+  framework: cargo-test
+```
+
+Orca runs `cargo` from `PATH` (or `ORCA_CARGO`, an absolute path) directly,
+never through a shell, from a single package with `Cargo.toml` and a committed
+`Cargo.lock` at its root. It runs with `--locked`, so the lockfile is never
+rewritten, and `target/` must be ignored by Git. Orca asks the `rustc` beside
+cargo (or on `PATH`) for its sysroot from the project root, so a rustup proxy
+resolves `rust-toolchain.toml`, and runs cargo with `RUSTC` set to
+`<sysroot>/bin/rustc` and `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` set
+empty. Those outrank `build.rustc` and the wrappers a `.cargo/config.toml` or the
+environment names, so the compiler that builds the tests is the one bound. A
+target `runner` would start the test binary through another program that can
+print any result: one from a `CARGO_TARGET_<triple>_RUNNER` variable is dropped,
+and a `.cargo/config.toml` (or `.cargo/config`) in the project root, a directory
+above it or `CARGO_HOME` that sets a `runner` key is refused before cargo runs.
+The receipt binds cargo's path and sha256, the `cargo -vV` and `rustc -vV` texts, and
+that compiler's path and sha256. Tested with Cargo and rustc 1.97 on the
+stable channel. Stable libtest has no machine-readable output, so Orca reads its plain `--format
+pretty` output. Workspaces with member packages are not supported in this slice.
+
+Only integration tests are supported for now: a mapped `test` must be a file
+directly under `tests/`, and its file name names the test binary
+(`tests/calc.rs` is `--test calc`). Unit tests inside `src/` and doc tests are
+refused. Orca reads the file before anything runs and finds `#[test]` functions
+by their path inside the binary (`inner::deep` for a test in `mod inner`). An
+exact `assertion` is that path. Without one, the path must contain the scenario
+id with each character a Rust name cannot hold turned into `_`, compared without
+case (`CALC-001` matches `fn calc_001_adds()`). Exactly one function must match.
+Orca then runs `cargo test --locked --no-fail-fast --test <binary> -- --exact
+<paths> --test-threads=1 --format pretty` once for each selected binary, so each
+run's libtest output belongs to that binary. Each run's output is bounded while
+it is read (16 MB per stream); a run that passes the bound or the time limit is
+stopped and reported inconclusive without its output being parsed. The report
+keeps each run's binary, arguments and exit code, and the receipt's exit code is
+0 when every run passed, else 101 when a test failed, else the other code.
+
+RED comes only from the panic text of a standard assert macro:
+`assertion failed: …` from `assert!` without a message, or `assertion \`left ==
+right\` failed` (or `!=`) from `assert_eq!` and `assert_ne!`, raised at a line
+of an assert macro call in the selected test's own body in the selected file.
+A panic raised in a helper, in library code or on another line is
+inconclusive. So are any other panic, including `unwrap`, `panic!` and an
+`assert!` with a custom message (whose text cannot be told apart from `panic!`;
+an `assert_eq!` or `assert_ne!` with a custom message still starts with the
+macro's own words and counts),
+a failing `Result` return, a compile failure, an ignored test and a
+`#[should_panic]` test (that attribute before or after `#[test]`). A passing
+test is GREEN only when its body calls `assert!`, `assert_eq!` or `assert_ne!`
+(or a `debug_` form); that scan is a precondition, so each passing Rust
+assertion carries `evidence: method-pass` and is GREEN only under
+`tdd.accept_method_pass: true`, as for Maven. The receipt keeps a summary (each
+test's binary, path, status, and for a failure the panic location and the
+macro's own words, never a custom message or the asserted expression, and each
+binary's totals), not the captured output. The command's `stdout` and `stderr`
+are saved empty; `orca verify --runner-output` shows the end of cargo's output
+when a run fails. `--base` replay runs in the base checkout and needs no
+`node_modules`. Property receipts are refused. A failing test's captured output
+is shown before libtest's own summary, so any non-blank line after the first
+`test result:` line, a second panic of the same test or a second report of a
+test makes the run inconclusive. Test code is still trusted beyond that: a test
+that writes past libtest's capture and then exits the process can print lines
+that look like results.
+
 ## .NET (dotnet test)
 
 ```yaml
@@ -264,6 +333,70 @@ stack traces and captured output, so it is never saved, and the command's
 `stdout` and `stderr` are saved empty; `orca verify --runner-output` shows the
 end of the console when a run fails. `--base` replay runs in the base checkout
 and needs no `node_modules`. Property receipts are refused.
+
+## C++ through CMake and GoogleTest
+
+```yaml
+tdd:
+  framework: cmake-gtest
+  accept_method_pass: true
+```
+
+The second line is needed for GREEN (see below) and must stay a plain `true`
+with no comment after it.
+
+Orca runs `cmake` from `PATH` (or `ORCA_CMAKE`, an absolute path) and the
+`ctest` beside it, never through a shell, for a project with `CMakeLists.txt`
+at its root. The compiler is `CXX` (absolute, or a name looked up on `PATH`) or
+`c++`, and CMake is configured with exactly that compiler. The receipt binds
+cmake's path and sha256, the cmake and ctest versions, and the compiler's path,
+sha256 and version. Tested with CMake 3.28, GCC 13 and GoogleTest 1.14; the test
+reads each test's source file from GoogleTest's XML, which GoogleTest 1.10 and
+later write.
+
+Each run configures (`-DCMAKE_BUILD_TYPE=Debug`) and builds the whole project in
+a fresh build tree outside the repository, so nothing is written into the
+working tree. The project must register its GoogleTest tests with CTest through
+`gtest_discover_tests` or `gtest_add_tests`; Orca asks
+`ctest --show-only=json-v1` which binary holds each selected test and runs that
+binary directly with `--gtest_filter=<names>` and `--gtest_output=xml`, once for
+each binary and working directory, from the `WORKING_DIRECTORY` ctest registered.
+A selected test whose ctest command passes other arguments (besides the
+`--gtest_also_run_disabled_tests` that `gtest_discover_tests` adds), or that sets
+any property other than `WORKING_DIRECTORY`, `LABELS`, `DEF_SOURCE_LINE` and
+the `SKIP_REGULAR_EXPRESSION` that `gtest_discover_tests` adds (an `ENVIRONMENT`,
+fixtures, `DISABLED`, `WILL_FAIL`, a timeout, another skip pattern and so on), is
+inconclusive, because Orca would not run it as ctest does. Orca applies that skip
+pattern itself: a test that prints `[  SKIPPED ]` would be skipped by ctest, so
+its run is inconclusive even when the XML report says it passed. The host's
+`GTEST_*` variables are dropped, so repeat, shuffle or fail-fast settings cannot
+change the run.
+
+A mapped `test` must be a `.cpp`, `.cc` or `.cxx` file. Orca reads it first and
+finds the `TEST` or `TEST_F` the scenario names: an exact `assertion`
+(`Calc.Adds`, GoogleTest's `Suite.Name`), or the one test whose name carries the
+scenario id with every character a C++ name cannot hold turned into `_`
+(`CALC-001` is `CALC_001_adds`). `TEST_P` and typed tests are not supported, a
+`DISABLED_` test is inconclusive, and ctest must list exactly one test with the
+selected name. GoogleTest's XML names the file each test came from, and it must
+be the selected file.
+
+RED comes only from a failure GoogleTest reports at a `file:line` that is the
+line of an `EXPECT_…`, `ASSERT_…`, `FAIL()` or `ADD_FAILURE()` check (with its
+streamed message) inside the selected test. A thrown exception, a failure
+anywhere else, a crash or timeout (no XML report), a build or configure failure,
+a skipped test and a missing id are inconclusive. A passing test is GREEN only
+when its body has such a check, and then only as method-pass evidence: the body
+returned without a failure, and GoogleTest cannot show that the check ran. So
+GREEN needs `tdd.accept_method_pass: true`, as for Maven. Each run's exit code
+must agree with its own report (0 with no failing test, 1 with at least one), or
+the result is inconclusive. The receipt keeps per run its binary's path in the
+build tree, its directory (`source:…` or `build:…`), the names it ran and its
+exit code, and per
+test its name, file, status and the location of each failed check, never the
+message. Build logs and test output are not saved; `orca verify
+--runner-output` shows their end when a run fails. `--base` replay builds the base checkout the same way and
+needs no `node_modules`. Property receipts are refused.
 
 ## Assertion mapping
 

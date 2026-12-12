@@ -12,6 +12,8 @@ import { pythonRunnerIdentity } from './python.js';
 import { mavenRunnerIdentity, MAVEN_FRAMEWORK } from './maven.js';
 import { dotnetRunnerIdentity, DOTNET_FRAMEWORK } from './dotnet.js';
 import { goRunnerIdentity, GO_FRAMEWORK } from './golang.js';
+import { rustRunnerIdentity, RUST_FRAMEWORK } from './rust.js';
+import { cppRunnerIdentity, CPP_FRAMEWORK } from './cpp.js';
 import { type SpecSourceBinding } from './spec-source.js';
 
 /**
@@ -73,10 +75,12 @@ export function checkChangeEvidence(root: string, changeDir: string, name: strin
           python.sha256 !== execution.runner.sha256 || python.version !== execution.runner.version ||
           process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
     } else if (execution.runner.framework === MAVEN_FRAMEWORK || execution.runner.framework === GO_FRAMEWORK ||
-               execution.runner.framework === DOTNET_FRAMEWORK) {
+               execution.runner.framework === RUST_FRAMEWORK || execution.runner.framework === DOTNET_FRAMEWORK ||
+               execution.runner.framework === CPP_FRAMEWORK) {
       const framework = execution.runner.framework;
       const identity = framework === MAVEN_FRAMEWORK ? mavenRunnerIdentity() : framework === GO_FRAMEWORK ? goRunnerIdentity()
-        : dotnetRunnerIdentity(root);
+        : framework === RUST_FRAMEWORK ? rustRunnerIdentity(root) : framework === DOTNET_FRAMEWORK ? dotnetRunnerIdentity(root)
+        : cppRunnerIdentity();
       if (frameworkOf(root) !== framework || identity.entry !== execution.runner.entry || identity.sha256 !== execution.runner.sha256 ||
           identity.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
     } else {
