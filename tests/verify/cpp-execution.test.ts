@@ -100,7 +100,7 @@ ${cases}
   const caseXml = (root: string, inner: string, attrs = 'status="run" result="completed"') =>
     `<testcase name="CALC_001_adds" file="${realpathSync(root)}/${TEST}" line="6" ${attrs} classname="Calc">${inner}</testcase>`;
   const runOf = (root: string, inner: string, exit: number, attrs?: string) =>
-    summarizeGoogleTest(root, ['Calc.CALC_001_adds'], [{ binary: 'calc_test', filter: ['Calc.CALC_001_adds'], exit_code: exit, xml: xml(root, caseXml(root, inner, attrs)) }]);
+    summarizeGoogleTest(root, ['Calc.CALC_001_adds'], [{ binary: 'calc_test', directory: 'build:.', filter: ['Calc.CALC_001_adds'], exit_code: exit, xml: xml(root, caseXml(root, inner, attrs)) }]);
   const sel = [{ id: 'CALC-001', test: TEST }];
 
   it('keeps only the check location of a failure and labels a pass as method-pass', () => {
@@ -125,13 +125,36 @@ ${cases}
     expect(elsewhere.reasons.join()).toMatch(/failed outside a check line of Calc\.CALC_001_adds/);
     const skipped = cppEvidence(root, sel, runOf(root, '<skipped message="later"/>', 0, 'status="run" result="skipped"'), 0);
     expect(skipped.outcome).toBe('inconclusive');
-    const cut = summarizeGoogleTest(root, ['Calc.CALC_001_adds'], [{ binary: 'calc_test', filter: ['Calc.CALC_001_adds'], exit_code: 0, xml: '<testsuites>' }]);
+    const cut = summarizeGoogleTest(root, ['Calc.CALC_001_adds'], [{ binary: 'calc_test', directory: 'build:.', filter: ['Calc.CALC_001_adds'], exit_code: 0, xml: '<testsuites>' }]);
     expect(cppEvidence(root, sel, cut, 0).reasons.join()).toMatch(/incomplete GoogleTest report/);
-    const crashed = summarizeGoogleTest(root, ['Calc.CALC_001_adds'], [{ binary: 'calc_test', filter: ['Calc.CALC_001_adds'], exit_code: null, xml: null }]);
+    const crashed = summarizeGoogleTest(root, ['Calc.CALC_001_adds'], [{ binary: 'calc_test', directory: 'build:.', filter: ['Calc.CALC_001_adds'], exit_code: null, xml: null }]);
     expect(cppEvidence(root, sel, crashed, null).reasons.join()).toMatch(/calc_test wrote no GoogleTest report/);
     const other = summarizeGoogleTest(root, ['Calc.Other'], []);
     expect(cppEvidence(root, sel, other, null).reasons.join()).toMatch(/not made for this selection/);
   });
+
+  it('keeps a run whose exit disagrees with its own report out of RED, even when another run failed a check', () => {
+    const root = project({ [TEST]: testFile(`${ADDS}\nTEST(Calc, CALC_002_more) {\n  EXPECT_EQ(add(1, 1), 2);\n}`) }, null);
+    const two = [{ id: 'CALC-001', test: TEST }, { id: 'CALC-002', test: TEST }];
+    const file = `${realpathSync(root)}/${TEST}`;
+    const doc = (body: string) => xml(root, body);
+    const passing = doc(`<testcase name="CALC_002_more" file="${file}" line="9" status="run" result="completed" classname="Calc"></testcase>`);
+    const failing = doc(`<testcase name="CALC_001_adds" file="${file}" line="6" status="run" result="completed" classname="Calc"><failure message="${file}:7&#x0A;x" type=""/></testcase>`);
+    const runs = (exit: number) => [
+      { binary: 'calc_test', directory: 'source:a', filter: ['Calc.CALC_001_adds'], exit_code: 1, xml: failing },
+      { binary: 'calc_test', directory: 'source:b', filter: ['Calc.CALC_002_more'], exit_code: exit, xml: passing }];
+    const names = ['Calc.CALC_001_adds', 'Calc.CALC_002_more'];
+    const honest = cppEvidence(root, two, summarizeGoogleTest(root, names, runs(0)), 1);
+    expect(honest.outcome, honest.reasons.join()).toBe('red');
+    const mixed = cppEvidence(root, two, summarizeGoogleTest(root, names, runs(1)), 1);
+    expect(mixed.outcome).toBe('inconclusive');
+    expect(mixed.reasons.join()).toMatch(/calc_test exited 1 but its report shows 0 failing test/);
+  });
+});
+
+// CI installs GoogleTest and sets ORCA_REQUIRE_CMAKE_GTEST, so there the runner tests below must run, not skip.
+it.runIf(process.env.ORCA_REQUIRE_CMAKE_GTEST === '1')('CMake finds GoogleTest where the runner tests are required', () => {
+  expect(hasGTest).toBe(true);
 });
 
 describe.skipIf(!hasGTest)('cmake-gtest runner', () => {
@@ -143,7 +166,7 @@ describe.skipIf(!hasGTest)('cmake-gtest runner', () => {
     expect(receipt.runner.framework).toBe('cmake-gtest');
     expect(receipt.runner.version).toMatch(/^cmake version 3\.\d+[\s\S]*ctest version[\s\S]*\n\/\S+ [0-9a-f]{64} /);
     expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'Calc.CALC_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
-    expect(JSON.parse(receipt.report).runs).toEqual([{ binary: 'calc_test', filter: ['Calc.CALC_001_adds'], exit_code: 0, report: true }]);
+    expect(JSON.parse(receipt.report).runs).toEqual([{ binary: 'calc_test', directory: 'build:.', filter: ['Calc.CALC_001_adds'], exit_code: 0, report: true }]);
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
     const strict = project(files, 'cmake-gtest', false);
     const refused = await run(strict, [{ id: 'CALC-001', test: TEST }]);
@@ -232,4 +255,36 @@ Adding MUST be correct.
     const checked = checkChangeEvidence(root, change, 'calc-change');
     expect(checked, JSON.stringify(checked.reasons)).toEqual({ valid: true, reasons: [] });
   }, 900000);
+
+  it('[CPP-008] runs each test from the directory ctest registered for it, and refuses a property Orca does not apply', async () => {
+    const reads = (name: string, want: string) => `TEST(Calc, ${name}) {
+  std::ifstream in("data.txt");
+  std::string got;
+  std::getline(in, got);
+  EXPECT_EQ(got, "${want}");
+}`;
+    const cmake = (extra: string) => `cmake_minimum_required(VERSION 3.20)
+project(calc CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(GTest REQUIRED)
+enable_testing()
+add_library(calc src/calc.cpp)
+target_include_directories(calc PUBLIC include)
+add_executable(calc_test tests/calc_test.cpp)
+target_link_libraries(calc_test calc GTest::gtest_main)
+add_test(NAME a COMMAND calc_test --gtest_filter=Calc.CALC_001_reads_a WORKING_DIRECTORY \${CMAKE_SOURCE_DIR}/a)
+add_test(NAME b COMMAND calc_test --gtest_filter=Calc.CALC_002_reads_b WORKING_DIRECTORY \${CMAKE_SOURCE_DIR}/b)
+${extra}`;
+    const files = (extra: string) => ({ 'CMakeLists.txt': cmake(extra), 'a/data.txt': 'from a\n', 'b/data.txt': 'from b\n',
+      [TEST]: testFile(`#include <fstream>\n#include <string>\n${reads('CALC_001_reads_a', 'from a')}\n${reads('CALC_002_reads_b', 'from b')}`) });
+    const sel = [{ id: 'CALC-001', test: TEST }, { id: 'CALC-002', test: TEST }];
+    const root = project(files(''));
+    const receipt = await run(root, sel);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons) + (receipt.diagnostics?.stdout ?? '').slice(-2000)).toBe('green');
+    expect(JSON.parse(receipt.report).runs.map((r: { directory: string }) => r.directory)).toEqual(['source:a', 'source:b']);
+    const env = project(files('set_tests_properties(b PROPERTIES ENVIRONMENT "MODE=fast")'));
+    const refused = await run(env, sel);
+    expect(refused.outcome).toBe('inconclusive');
+    expect(refused.reasons.join()).toMatch(/ctest sets ENVIRONMENT on Calc\.CALC_002_reads_b, which Orca does not apply/);
+  }, 300000);
 });

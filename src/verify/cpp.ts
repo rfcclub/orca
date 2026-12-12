@@ -136,14 +136,14 @@ const decode = (text: string) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|\w+);/g, (w
     : name.startsWith('#') ? String.fromCodePoint(Number(name.slice(1))) : ENTITIES[name] ?? whole);
 const attrsOf = (tag: string) => Object.fromEntries([...tag.matchAll(/([\w:-]+)="([^"]*)"/g)].map(m => [m[1], decode(m[2])]));
 
-interface CppCase { binary: string; name: string; file: string; status: 'passed' | 'failed' | 'skipped' | 'error'; failures: string[] }
+interface CppCase { run: number; binary: string; name: string; file: string; status: 'passed' | 'failed' | 'skipped' | 'error'; failures: string[] }
 
 /**
  * Cases from one GoogleTest XML report. A failure whose first line is `file:line` comes from a check; anything
  * else (a thrown exception, a fatal failure in a fixture outside the test) is an error. Only the location is kept:
  * a check's message can quote any value the test touched.
  */
-function casesOf(root: string, binary: string, xml: string): { cases: CppCase[]; tests: number } {
+function casesOf(root: string, run: number, binary: string, xml: string): { cases: CppCase[]; tests: number } {
   const suites = /<testsuites\b([^>]*)>/.exec(xml);
   if (!suites || !/<\/testsuites>\s*$/.test(xml)) throw new Error(`${binary} wrote an incomplete GoogleTest report`);
   const base = realpathSync(root);
@@ -166,7 +166,7 @@ function casesOf(root: string, binary: string, xml: string): { cases: CppCase[];
     const status: CppCase['status'] = attrs.status === 'notrun' || attrs.result === 'skipped' || /<skipped\b/.test(inner) ? 'skipped'
       : failures.some(f => !f.startsWith('AssertionError')) ? 'error' : failures.length ? 'failed'
         : attrs.result === 'completed' || attrs.result === undefined ? 'passed' : 'error';
-    cases.push({ binary, name: `${attrs.classname ?? ''}.${attrs.name ?? ''}`, file, status, failures: status === 'skipped' ? [] : failures });
+    cases.push({ run, binary, name: `${attrs.classname ?? ''}.${attrs.name ?? ''}`, file, status, failures: status === 'skipped' ? [] : failures });
   }
   return { cases, tests: cases.length };
 }
@@ -174,24 +174,28 @@ function casesOf(root: string, binary: string, xml: string): { cases: CppCase[];
 const reportSchema = z.object({
   filter: z.array(z.string()),
   error: z.string().max(MESSAGE_LIMIT + 20).optional(),
-  runs: z.array(z.object({ binary: z.string(), filter: z.array(z.string()), exit_code: z.number().int().nullable(),
-    report: z.boolean() }).strict()),
-  cases: z.array(z.object({ binary: z.string(), name: z.string(), file: z.string(),
+  runs: z.array(z.object({ binary: z.string(), directory: z.string(), filter: z.array(z.string()),
+    exit_code: z.number().int().nullable(), report: z.boolean() }).strict()),
+  cases: z.array(z.object({ run: z.number().int(), binary: z.string(), name: z.string(), file: z.string(),
     status: z.enum(['passed', 'failed', 'skipped', 'error']), failures: z.array(z.string().max(MESSAGE_LIMIT + 40)) }).strict()),
 }).strict();
 
 /** The selected GoogleTest names, sorted; a report must have been made for exactly these. */
 const planOf = (targets: Target[]) => [...new Set(targets.filter(t => !t.reason).map(t => t.name))].sort();
 
-/** One run per test binary: its path inside the build tree, the names it ran, its exit code and its XML (if any). */
-export interface CppRun { binary: string; filter: string[]; exit_code: number | null; xml: string | null }
+/**
+ * One run per test binary and working directory: the binary's path inside the build tree, the directory ctest
+ * registered for its tests, the names it ran, its exit code and its XML (if any).
+ */
+export interface CppRun { binary: string; directory: string; filter: string[]; exit_code: number | null; xml: string | null }
 
 /** The receipt keeps per run its binary, names and exit code, and per case its name, file, status and check locations. */
 export function summarizeGoogleTest(root: string, filter: string[], runs: CppRun[], error?: string): string {
-  const head = { filter, runs: runs.map(r => ({ binary: r.binary, filter: r.filter, exit_code: r.exit_code, report: r.xml !== null })) };
+  const head = { filter, runs: runs.map(r => ({ binary: r.binary, directory: r.directory, filter: r.filter, exit_code: r.exit_code,
+    report: r.xml !== null })) };
   try {
     if (error) throw new Error(error);
-    const cases = runs.flatMap(r => r.xml === null ? [] : casesOf(root, r.binary, r.xml).cases);
+    const cases = runs.flatMap((r, i) => r.xml === null ? [] : casesOf(root, i, r.binary, r.xml).cases);
     return JSON.stringify({ ...head, cases });
   } catch (err) {
     return JSON.stringify({ ...head, error: bounded((err as Error).message), cases: [] });
@@ -221,11 +225,18 @@ export function cppEvidence(root: string, selection: TestSelection[], report: st
       throw new Error('the runs do not cover the selection');
     }
     if (combinedExitCode(data.runs.map(r => r.exit_code)) !== exitCode) throw new Error('the exit code does not match the runs');
-    for (const run of data.runs) {
-      if (!run.report) reasons.push(`${run.binary} wrote no GoogleTest report (crash, timeout or setup failure)`);
-      const ran = data.cases.filter(c => c.binary === run.binary && c.status !== 'skipped').map(c => c.name);
+    if (data.cases.some(c => c.run >= data.runs.length || data.runs[c.run].binary !== c.binary)) throw new Error('a case names no run');
+    data.runs.forEach((run, i) => {
+      if (!run.report) { reasons.push(`${run.binary} wrote no GoogleTest report (crash, timeout or setup failure)`); return; }
+      const mine = data.cases.filter(c => c.run === i);
+      const ran = mine.filter(c => c.status !== 'skipped').map(c => c.name);
       if (ran.some(n => !run.filter.includes(n))) reasons.push(`${run.binary} ran a test that was not selected`);
-    }
+      // Each binary's exit must agree with its own report, so one binary's failure cannot cover another's odd exit.
+      const failing = mine.filter(c => c.status === 'failed' || c.status === 'error').length;
+      if (!(run.exit_code === 0 && failing === 0) && !(run.exit_code === 1 && failing > 0)) {
+        reasons.push(`${run.binary} exited ${run.exit_code} but its report shows ${failing} failing test(s)`);
+      }
+    });
     const keys: string[] = [];
     for (const t of targets) {
       if (t.reason) { reasons.push(t.reason); continue; }
@@ -248,7 +259,7 @@ export function cppEvidence(root: string, selection: TestSelection[], report: st
       // GoogleTest reports that the test body returned without a failure, not that a check ran: method-pass evidence.
       assertions.push({ id: t.id, test: t.test, name: match.name, status, failures: match.failures,
         ...(status === 'passed' ? { evidence: 'method-pass' as const } : {}) });
-      keys.push(`${match.binary}\0${match.name}`);
+      keys.push(`${match.run}\0${match.name}`);
     }
     if (new Set(keys).size !== keys.length) reasons.push('An executed assertion was reused for multiple required IDs');
     const failing = data.cases.filter(c => c.status === 'failed' || c.status === 'error');
@@ -256,7 +267,7 @@ export function cppEvidence(root: string, selection: TestSelection[], report: st
     const failed = assertions.filter(a => a.status === 'failed');
     red = exitCode === 1 && assertions.length === selection.length && failed.length > 0 &&
       assertions.every(a => a.status === 'passed' || a.status === 'failed') &&
-      failing.every(c => c.status === 'failed' && keys.includes(`${c.binary}\0${c.name}`)) &&
+      failing.every(c => c.status === 'failed' && keys.includes(`${c.run}\0${c.name}`)) &&
       failed.every(a => a.failures.length > 0 && a.failures.every(f => /^AssertionError\b/.test(f)));
     if (!green && !red) reasons.push('Required assertions did not establish GREEN or assertion-failure RED');
   } catch (error) {
@@ -268,9 +279,21 @@ export function cppEvidence(root: string, selection: TestSelection[], report: st
 const ctestSchema = z.object({ tests: z.array(z.object({ name: z.string(), command: z.array(z.string()).optional(),
   properties: z.array(z.object({ name: z.string(), value: z.unknown() })).optional() }).passthrough()) }).passthrough();
 
-/** Each GoogleTest name that ctest registered (gtest_discover_tests or gtest_add_tests), with its binary and directory. */
-function discovered(build: string, ctestJson: string): Map<string, { binary: string; cwd: string }[]> {
-  const out = new Map<string, { binary: string; cwd: string }[]>();
+/**
+ * The ctest test properties Orca can honour: the working directory it runs the binary from, the skip pattern and
+ * labels gtest_discover_tests adds (a skip shows in the XML report), and CMake's own bookkeeping.
+ */
+const SUPPORTED_PROPERTIES = new Set(['WORKING_DIRECTORY', 'SKIP_REGULAR_EXPRESSION', 'LABELS', '_BACKTRACE_TRIPLES']);
+
+interface Registered { binary: string; cwd: string; reason?: string }
+
+/**
+ * Each GoogleTest name that ctest registered (gtest_discover_tests or gtest_add_tests), with its binary and
+ * directory. A test whose command has arguments besides its one `--gtest_filter`, or that sets a property Orca does
+ * not apply (an environment, fixtures, DISABLED, WILL_FAIL, a timeout, ...), carries a reason and is not run.
+ */
+function discovered(build: string, ctestJson: string): Map<string, Registered[]> {
+  const out = new Map<string, Registered[]>();
   for (const test of ctestSchema.parse(JSON.parse(ctestJson)).tests) {
     const [binary, ...args] = test.command ?? [];
     const filters = args.filter(a => a.startsWith('--gtest_filter='));
@@ -280,9 +303,24 @@ function discovered(build: string, ctestJson: string): Map<string, { binary: str
     const real = existsSync(binary) ? realpathSync(binary) : binary;
     if (relative(build, real).startsWith('..')) continue;
     const dir = test.properties?.find(p => p.name === 'WORKING_DIRECTORY')?.value;
-    out.set(name, [...(out.get(name) ?? []), { binary: real, cwd: typeof dir === 'string' ? dir : build }]);
+    // gtest_discover_tests adds --gtest_also_run_disabled_tests to every test; DISABLED_ tests are refused before
+    // anything runs, so leaving it out changes nothing for a selected test.
+    const extra = args.filter(a => a !== filters[0] && a !== '--gtest_also_run_disabled_tests');
+    const unsupported = (test.properties ?? []).map(p => p.name).filter(n => !SUPPORTED_PROPERTIES.has(n));
+    const reason = extra.length ? `ctest runs ${name} with arguments Orca does not pass (${extra.join(' ')})`
+      : unsupported.length ? `ctest sets ${unsupported.join(', ')} on ${name}, which Orca does not apply` : undefined;
+    out.set(name, [...(out.get(name) ?? []), { binary: real, cwd: typeof dir === 'string' ? dir : build, ...(reason ? { reason } : {}) }]);
   }
   return out;
+}
+
+/** A run's directory as `source:<path>`, `build:<path>` or `outside`, with no temporary or home path in it. */
+function directoryOf(root: string, build: string, cwd: string): string {
+  const real = existsSync(cwd) ? realpathSync(cwd) : cwd;
+  const inside = (base: string) => { const rel = relative(base, real); return rel.startsWith('..') || isAbsolute(rel) ? null : rel.split(sep).join('/') || '.'; };
+  const fromSource = inside(realpathSync(root));
+  const fromBuild = inside(build);
+  return fromBuild !== null ? `build:${fromBuild}` : fromSource !== null ? `source:${fromSource}` : 'outside';
 }
 
 /**
@@ -321,21 +359,24 @@ export function executeGoogleTests(root: string, selection: TestSelection[]): Ex
         if (listed.status !== 0) error = 'ctest could not list the tests';
         else {
           const found = discovered(build, listed.stdout);
-          const byBinary = new Map<string, { cwd: string; names: string[] }>();
+          // One run per binary and working directory, so each test runs from the directory ctest registered for it.
+          const groups = new Map<string, { binary: string; cwd: string; names: string[] }>();
           for (const name of filter) {
             const where = found.get(name) ?? [];
             if (where.length !== 1) { error = `ctest lists ${where.length} tests named ${name}; exactly one is required`; break; }
-            const entry = byBinary.get(where[0].binary) ?? { cwd: where[0].cwd, names: [] };
+            if (where[0].reason) { error = where[0].reason; break; }
+            const key = `${where[0].binary}\0${where[0].cwd}`;
+            const entry = groups.get(key) ?? { binary: where[0].binary, cwd: where[0].cwd, names: [] };
             entry.names.push(name);
-            byBinary.set(where[0].binary, entry);
+            groups.set(key, entry);
           }
           if (!error) {
             let index = 0;
-            for (const [binary, { cwd, names }] of [...byBinary].sort(([a], [b]) => a.localeCompare(b))) {
+            for (const [, { binary, cwd, names }] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
               const xml = join(temp, `report-${index++}.xml`);
               const result = step(binary, [`--gtest_filter=${names.join(':')}`, `--gtest_output=xml:${xml}`, '--gtest_color=no'], cwd, 600000);
-              runs.push({ binary: relative(build, binary).split(sep).join('/'), filter: names, exit_code: result.status,
-                xml: existsSync(xml) ? readFileSync(xml, 'utf8') : null });
+              runs.push({ binary: relative(build, binary).split(sep).join('/'), directory: directoryOf(root, build, cwd), filter: names,
+                exit_code: result.status, xml: existsSync(xml) ? readFileSync(xml, 'utf8') : null });
             }
           }
         }

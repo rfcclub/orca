@@ -273,8 +273,11 @@ writes past libtest's capture can print lines that look like results.
 ```yaml
 tdd:
   framework: cmake-gtest
-  accept_method_pass: true   # needed for GREEN, see below
+  accept_method_pass: true
 ```
+
+The second line is needed for GREEN (see below) and must stay a plain `true`
+with no comment after it.
 
 Orca runs `cmake` from `PATH` (or `ORCA_CMAKE`, an absolute path) and the
 `ctest` beside it, never through a shell, for a project with `CMakeLists.txt`
@@ -290,9 +293,15 @@ a fresh build tree outside the repository, so nothing is written into the
 working tree. The project must register its GoogleTest tests with CTest through
 `gtest_discover_tests` or `gtest_add_tests`; Orca asks
 `ctest --show-only=json-v1` which binary holds each selected test and runs that
-binary directly with `--gtest_filter=<names>` and `--gtest_output=xml`. The
-host's `GTEST_*` variables are dropped, so repeat, shuffle or fail-fast settings
-cannot change the run.
+binary directly with `--gtest_filter=<names>` and `--gtest_output=xml`, once for
+each binary and working directory, from the `WORKING_DIRECTORY` ctest registered.
+A selected test whose ctest command passes other arguments (besides the
+`--gtest_also_run_disabled_tests` that `gtest_discover_tests` adds), or that sets
+any property other than `WORKING_DIRECTORY`, `SKIP_REGULAR_EXPRESSION` and
+`LABELS` (an `ENVIRONMENT`, fixtures, `DISABLED`, `WILL_FAIL`, a timeout and so
+on), is inconclusive, because Orca would not run it as ctest does. The host's
+`GTEST_*` variables are dropped, so repeat, shuffle or fail-fast settings cannot
+change the run.
 
 A mapped `test` must be a `.cpp`, `.cc` or `.cxx` file. Orca reads it first and
 finds the `TEST` or `TEST_F` the scenario names: an exact `assertion`
@@ -310,11 +319,14 @@ anywhere else, a crash or timeout (no XML report), a build or configure failure,
 a skipped test and a missing id are inconclusive. A passing test is GREEN only
 when its body has such a check, and then only as method-pass evidence: the body
 returned without a failure, and GoogleTest cannot show that the check ran. So
-GREEN needs `tdd.accept_method_pass: true`, as for Maven. The receipt keeps per
-binary its path in the build tree, the names it ran and its exit code, and per
+GREEN needs `tdd.accept_method_pass: true`, as for Maven. Each run's exit code
+must agree with its own report (0 with no failing test, 1 with at least one), or
+the result is inconclusive. The receipt keeps per run its binary's path in the
+build tree, its directory (`source:…` or `build:…`), the names it ran and its
+exit code, and per
 test its name, file, status and the location of each failed check, never the
-message. Build logs and test output are not saved; `orca verify` shows their
-end when a run fails. `--base` replay builds the base checkout the same way and
+message. Build logs and test output are not saved; `orca verify
+--runner-output` shows their end when a run fails. `--base` replay builds the base checkout the same way and
 needs no `node_modules`. Property receipts are refused.
 
 ## Assertion mapping
