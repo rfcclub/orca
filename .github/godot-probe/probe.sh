@@ -29,19 +29,22 @@ mkdir -p "$HOME"
 echo "== import"
 timeout 300 "$G" --headless --path proj --import; echo "import exit=$?"
 ls -la proj proj/.godot | head -40
+mkdir -p proj/orca_x && cp "$GITHUB_WORKSPACE/.github/godot-probe/orca_post_run.gd" proj/orca_x/hook.gd
 run() {
   echo "==== run $1"
-  rm -f "$work/r.xml"
-  timeout 300 "$G" --headless --path proj -s res://addons/gut/gut_cmdln.gd "-gtest=$1" "-gjunit_xml_file=$work/r.xml" -gexit -gconfig= > "$work/out.txt" 2>&1
+  rm -f "$work/r.json"
+  ORCA_GUT_REPORT="$work/r.json" timeout 300 "$G" --headless --path proj -s res://addons/gut/gut_cmdln.gd "-gtest=$1" -gpost_run_script=res://orca_x/hook.gd -gexit -gconfig= -gdisable_colors > "$work/out.txt" 2>&1
   echo "exit=$?"
-  tail -c 6000 "$work/out.txt"
-  echo "---- xml"
-  cat "$work/r.xml" 2>/dev/null || echo "(no xml)"
+  grep -v "^ *\[[0-9]*\] \|backtrace" "$work/out.txt" | tail -c 3000
+  echo "---- json"
+  python3 -m json.tool "$work/r.json" 2>/dev/null || cat "$work/r.json" 2>/dev/null || echo "(no json)"
 }
 run res://test/test_mixed.gd
 run res://test/test_setup_error.gd
-echo "== junit exporter"; cat proj/addons/gut/junit_xml_export.gd
-echo "== failing text"; grep -n "failing\|Unexpected Errors" -r proj/addons/gut/*.gd | head -60
-echo "== gut_cmdln help"
-timeout 120 "$G" --headless --path proj -s res://addons/gut/gut_cmdln.gd -gh 2>&1 | sed -n 1,400p
+run res://test/test_probe.gd
+echo "== exporter"; cat proj/addons/gut/result_exporter.gd
+echo "== hook"; cat proj/addons/gut/hook_script.gd
+echo "== tracker"; sed -n 1,200p proj/addons/gut/error_tracker.gd
+echo "== gut run_test"; sed -n 560,700p proj/addons/gut/gut.gd
+echo "== update check"; grep -rn "check_update\|is now available" proj/addons/gut --include=*.gd | head
 exit 1
