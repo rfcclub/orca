@@ -35,7 +35,10 @@ the receipt or the agent. Unknown fields are refused.
 }
 ```
 
-Only `intent_id` and `policy_version` are required. Each other field adds a check.
+Only `intent_id` and `policy_version` are required to run the check. A `VERIFIED` verdict also
+needs `head_hash`, `policy_sha256`, `source_revision`, `agent` and `observed_actions`: each one
+left out is reported UNKNOWN, because intent, version and head hash alone anchor the log bytes,
+not the policy content, the source, the agent or the full list of attempts.
 
 ## Binding and provenance
 
@@ -53,21 +56,30 @@ anchor record: with `head_hash` it passes, without it it is UNKNOWN.
 
 | Verdict | Meaning |
 |---|---|
-| `VERIFIED` | The chain is intact and matches the anchor, the receipt is bound to the expected intent, policy and agent, every observed attempt is in it, it ended DONE, and nothing in it contradicts DONE. |
+| `VERIFIED` | The chain is intact and matches the anchor, the receipt is bound to the expected intent, policy digest, source and agent, the observer's attempts match it one for one, it ended DONE, and nothing in it contradicts DONE. |
 | `BLOCKED` | The receipt is sound and the run ended BLOCKED. It is trustworthy evidence that the run did not complete. |
 | `FAILED` | The receipt is malformed, edited, bound to something else, missing an attempt, or says DONE while its entries show an incomplete run. |
-| `UNKNOWN` | Nothing failed, but something could not be shown: no anchor, a source revision without an anchor, or a claim about live infrastructure. |
+| `UNKNOWN` | Nothing failed, but something could not be shown: a missing binding, attempts the observer did not list, an authority chain or sender attestation Orca does not resolve, or a claim about live infrastructure. |
 
 `FAILED` wins over `BLOCKED`, and `BLOCKED` over `UNKNOWN`. Missing evidence is never `VERIFIED`.
+
+Even `VERIFIED` is about the record. Every result carries `not_covered`: outcome effects, egress
+and tool hashes are what the runtime reported to Seal, so the receipt shows they were recorded,
+not that they are true; and live infrastructure is outside what a receipt can show.
 
 ## Checks
 
 - **chain**: Seal's own `verifyReceipt`, against `head_hash`, `policy_sha256` and `run_id`.
 - **binding**: the policy's task is `intent_id` and its version `policy_version`; every decided
   intent names the same task and, when given, the expected agent id, instance and runtime.
-- **completeness**: every action in `observed_actions` appears in the receipt. A final PASS
-  that leaves out an earlier blocked or crashed attempt fails here, or on the anchor.
-- **authority**: an action allowed on delegated authority carries its authority chain.
+- **completeness**: each action id in `observed_actions` appears in the receipt at least as
+  many times as the observer listed it. Seal records a repeated action id as its own decision
+  (a DENY with `DUPLICATE_ACTION_ID`), so counts are compared, not membership. A final PASS that
+  leaves out an earlier blocked or crashed attempt fails here, or on the anchor. Attempts in the
+  receipt that the observer did not list are UNKNOWN.
+- **authority**: an action allowed on delegated authority carries its authority chain. A
+  recorded chain, or a sender attestation, is a reference Orca does not resolve (it does not
+  hold the policy's delegations or the sender's keys), so it is UNKNOWN.
 - **consistency** (DONE receipts): every allowed action has exactly one outcome; no outcome is
   invalid evidence or records undeclared effects, an unmatched or unverified route, or an
   unauthorized tool change; after a rollback the capability state is restored and revoked;

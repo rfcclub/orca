@@ -18,6 +18,11 @@ function receipt() {
   return g.close('DONE');
 }
 
+const full = (r: ReturnType<typeof receipt>) => ({
+  intent_id: 'T-1', policy_version: '1', head_hash: r.head_hash, policy_sha256: r.policy_sha256,
+  source_revision: 'abc123', agent: { agent_id: 'agent-1' }, observed_actions: ['a1', 'a2'],
+});
+
 function files(r: unknown, e: unknown) {
   const root = mkdtempSync(join(tmpdir(), 'orca-receipt-'));
   roots.push(root);
@@ -30,13 +35,15 @@ describe('orca verify-receipt', () => {
   it('SR-201 prints the verdict, denied actions and findings, and exits 0 only when VERIFIED', async () => {
     const r = receipt();
     const out: string[] = [];
-    const [rp, ep] = files(r, { intent_id: 'T-1', policy_version: '1', head_hash: r.head_hash });
+    const [rp, ep] = files(r, full(r));
     expect(await cmdVerifyReceipt(rp, ep, { log: s => out.push(s) })).toBe(0);
     expect(out.join('\n')).toMatch(/^✓ VERIFIED: run run-9 ended DONE/);
     expect(out.join('\n')).toContain('denied a2: EFFECT_NOT_ALLOWED');
     expect(out.join('\n')).toContain('It authorizes nothing.');
+    expect(out.join('\n')).toContain('not covered: outcome effects');
 
-    const [rp2, ep2] = files(r, { intent_id: 'T-1', policy_version: '1' });
+    // Intent, version and head hash alone anchor the bytes, not the agent, source or attempts.
+    const [rp2, ep2] = files(r, { intent_id: 'T-1', policy_version: '1', head_hash: r.head_hash });
     const json: string[] = [];
     expect(await cmdVerifyReceipt(rp2, ep2, { json: true, log: s => json.push(s) })).toBe(1);
     expect(JSON.parse(json[0]).verdict).toBe('UNKNOWN');
@@ -54,7 +61,7 @@ describe('orca verify-receipt', () => {
 
   it('SR-203 the verifier is part of the public API', async () => {
     const r = receipt();
-    expect((await fromRoot(r, { intent_id: 'T-1', policy_version: '1', head_hash: r.head_hash })).verdict).toBe('VERIFIED');
+    expect((await fromRoot(r, full(r))).verdict).toBe('VERIFIED');
   });
 
   it('SR-204 --replay-policy adds an audit replay that never changes the exit code', async () => {
