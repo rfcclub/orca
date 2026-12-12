@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkTestPinsBehavior } from 'seal-gate'
-import { goProbe, probeRunner } from '../../src/harness/probe-runner.ts'
+import { DOTNET_ASSERTION, goProbe, probeRunner } from '../../src/harness/probe-runner.ts'
 
 const modules = fileURLToPath(new URL('../../node_modules', import.meta.url))
 const roots: string[] = []
@@ -17,6 +17,15 @@ const has = (cmd: string, args: string[]) => { try { execFileSync(cmd, args, { s
 const hasGo = has('go', ['version'])
 const hasPython = has('python3', ['--version'])
 const hasMaven = has('mvn', ['--version']) && has('javac', ['-version'])
+const hasDotnet = (() => { try { return Number(execFileSync('dotnet', ['--version'], { encoding: 'utf8' }).split('.')[0]) >= 8 } catch { return false } })()
+const csproj = (packages: string, framework = '<TargetFramework>net8.0</TargetFramework>') => `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>${framework}<IsPackable>false</IsPackable><IsTestProject>true</IsTestProject></PropertyGroup>
+  <ItemGroup><Compile Include="../../src/Calc/*.cs" /></ItemGroup>
+  <ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.6.0" />${packages}</ItemGroup>
+</Project>
+`
+const XUNIT = '<PackageReference Include="xunit" Version="2.4.2" /><PackageReference Include="xunit.runner.visualstudio" Version="2.4.5" />'
+const CALC_CS = 'namespace Calc;\npublic static class Calculator { public static int Add(int a, int b) { return a + b; } }\n'
 
 function project(framework: string | null, files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), 'orca-probe-'))
@@ -32,7 +41,12 @@ function project(framework: string | null, files: Record<string, string>): strin
 async function probe(root: string, test: string) {
   const runner = probeRunner(root, join(root, test))
   if ('skip' in runner) throw new Error(runner.skip)
-  return checkTestPinsBehavior({ test_file: join(root, test), workdir: root, ...runner } as never)
+  const { cleanup, ...run } = runner
+  try {
+    return await checkTestPinsBehavior({ test_file: join(root, test), workdir: root, ...run } as never)
+  } finally {
+    cleanup?.()
+  }
 }
 
 describe('probeRunner picks the configured runner', () => {
@@ -69,6 +83,39 @@ describe('probeRunner picks the configured runner', () => {
     expect(runner.run_command[1]).toContain('-Dtest=demo.CalcTest')
   })
 
+  it.runIf(hasDotnet)('runs dotnet test on the classes the file declares, pinned to the one evaluated framework', () => {
+    const files = { 'src/Calc/Calc.cs': CALC_CS, 'tests/Calc.Tests/CalcTests.cs': 'using Xunit;\nnamespace Calc.Tests;\npublic class CalcTests { [Fact] public void A() { Assert.Equal(5, Calc.Calculator.Add(2, 3)); } }\n' }
+    const root = project('dotnet-test', { ...files, 'tests/Calc.Tests/Calc.Tests.csproj': csproj(XUNIT) })
+    const runner = probeRunner(root, join(root, 'tests/Calc.Tests/CalcTests.cs'))
+    if ('skip' in runner) throw new Error(runner.skip)
+    expect(runner.run_command[1].slice(0, 5)).toEqual(['test', 'tests/Calc.Tests/Calc.Tests.csproj', '--nologo', '--framework', 'net8.0'])
+    expect(runner.run_command[1].at(-1)).toBe('FullyQualifiedName~Calc.Tests.CalcTests.|FullyQualifiedName~Calc.Tests.CalcTests+')
+    // Each probe builds in a private folder of its own, which only its cleanup removes; nothing is built yet.
+    const artifacts = runner.run_command[1][runner.run_command[1].indexOf('--artifacts-path') + 1]
+    expect(artifacts.startsWith(tmpdir())).toBe(true)
+    expect(existsSync(artifacts)).toBe(false)
+    const other = probeRunner(root, join(root, 'tests/Calc.Tests/CalcTests.cs'))
+    if ('skip' in other) throw new Error(other.skip)
+    const otherArtifacts = other.run_command[1][other.run_command[1].indexOf('--artifacts-path') + 1]
+    expect(dirname(otherArtifacts)).not.toBe(dirname(artifacts))
+    runner.cleanup!()
+    expect(existsSync(dirname(artifacts))).toBe(false)
+    expect(existsSync(dirname(otherArtifacts))).toBe(true)
+    other.cleanup!()
+    expect(existsSync(dirname(otherArtifacts))).toBe(false)
+    // A skip leaves no folder behind.
+    const probeFolders = () => readdirSync(tmpdir()).filter(name => name.startsWith('orca-probe-dotnet-')).length
+    const before = probeFolders()
+    const multi = project('dotnet-test', { ...files,
+      'tests/Calc.Tests/Calc.Tests.csproj': csproj(XUNIT, '<TargetFrameworks>net8.0;net7.0</TargetFrameworks>') })
+    expect(probeRunner(multi, join(multi, 'tests/Calc.Tests/CalcTests.cs'))).toEqual({
+      skip: 'tests/Calc.Tests/Calc.Tests.csproj evaluates to net8.0, net7.0 target frameworks, not one' })
+    expect(probeFolders()).toBe(before)
+    const partial = project('dotnet-test', { ...files, 'tests/Calc.Tests/Calc.Tests.csproj': csproj(XUNIT),
+      'tests/Calc.Tests/CalcTests.cs': 'namespace Calc.Tests;\npublic partial class CalcTests { }\n' })
+    expect(probeRunner(partial, join(partial, 'tests/Calc.Tests/CalcTests.cs'))).toMatchObject({ skip: expect.stringMatching(/partial type/) })
+  }, 300000)
+
   it('names a framework it cannot probe instead of running bun on it', () => {
     const root = project('cargo-test', { 'tests/calc.rs': '' })
     expect(probeRunner(root, join(root, 'tests/calc.rs'))).toEqual({ skip: 'tdd.framework cargo-test has no mutation-probe runner yet' })
@@ -96,6 +143,13 @@ describe('probeRunner picks the configured runner', () => {
       expect(java.test('org.opentest4j.AssertionFailedError: expected: <6> but was: <5>\n')).toBe(true)
       expect(java.test('[ERROR] COMPILATION ERROR :\n[ERROR] CalcTest.java:[5,3] cannot find symbol\n')).toBe(false)
     }
+    const failed = (message: string) => `  Failed T.C.A [5 ms]\n  Error Message:\n${message}\n  Stack Trace:\n     at T.C.A()\n`
+    expect(DOTNET_ASSERTION.test(failed('   Assert.Equal() Failure\nExpected: 5\nActual:   -1'))).toBe(true)
+    expect(DOTNET_ASSERTION.test(failed('     Expected: 5\n  But was:  -1\n'))).toBe(true)
+    expect(DOTNET_ASSERTION.test(failed('   Assert.AreEqual failed. Expected:<5>. Actual:<-1>. '))).toBe(true)
+    expect(DOTNET_ASSERTION.test(failed('   System.InvalidOperationException : Expected: x'))).toBe(false)
+    expect(DOTNET_ASSERTION.test(failed('   Test method T.C.E threw exception: \nSystem.InvalidOperationException: Expected: x'))).toBe(false)
+    expect(DOTNET_ASSERTION.test('CalcTests.cs(3,40): error CS0103: The name \'Ad\' does not exist in the current context\n')).toBe(false)
     const python = pattern('python-unittest', 'tests/test_calc.py')
     if (python) {
       expect(python.test('Traceback (most recent call last):\nAssertionError: 6 != 5\n')).toBe(true)
@@ -128,6 +182,16 @@ describe('Seal mutation probe through the configured runner', () => {
     expect(await probe(root, 'tests/test_pinned.py')).toEqual({ pinned: true, survivors: [] })
     expect(await probe(root, 'tests/test_weak.py')).toMatchObject({ pinned: false })
   }, 120000)
+
+  it.runIf(hasDotnet)('dotnet-test: pinned and unpinned', async () => {
+    const xunit = (comment: string, body: string) => `${comment}using Xunit;\nnamespace Calc.Tests;\npublic class CalcTests { [Fact] public void A() { ${body} } }\n`
+    const root = project('dotnet-test', { 'src/Calc/Calc.cs': CALC_CS, 'tests/Calc.Tests/Calc.Tests.csproj': csproj(XUNIT),
+      'tests/Calc.Tests/CalcTests.cs': xunit('', 'Assert.Equal(5, Calc.Calculator.Add(2, 3));') })
+    expect(await probe(root, 'tests/Calc.Tests/CalcTests.cs')).toEqual({ pinned: true, survivors: [] })
+    writeFileSync(join(root, 'tests/Calc.Tests/CalcTests.cs'), xunit('// limit 42\n', 'Assert.True(Calc.Calculator.Add(1, 1) > 0);'))
+    expect(await probe(root, 'tests/Calc.Tests/CalcTests.cs')).toMatchObject({ pinned: false })
+    expect(existsSync(join(root, 'tests/Calc.Tests/bin')) || existsSync(join(root, 'tests/Calc.Tests/obj'))).toBe(false)
+  }, 900000)
 
   it.runIf(hasGo)('go-test: pinned and unpinned', async () => {
     const root = project('go-test', {
