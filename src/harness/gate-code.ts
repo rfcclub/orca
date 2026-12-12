@@ -177,6 +177,23 @@ function enforceMonotonicTw203(
   }
 }
 
+/**
+ * What Seal is told about one failed base assertion: the failure's class and where in the test file it
+ * failed, e.g. `AssertionError at tests/discount.test.js:12`. The message itself is left out, because an
+ * assertion message quotes the actual and expected values, which can be any data the test touched; the
+ * stack is left out because it names temporary replay paths. A failure whose first line names no error
+ * class is reported as `Failure`, which Seal does not take as assertion evidence.
+ */
+export function failureSummary(failure: string, testPath: string): string {
+  const [first, ...stack] = failure.split('\n')
+  const kind = /^\s*(?:error:\s*)?((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*(?:Error|Exception|Failure))\b/.exec(first)?.[1] ?? 'Failure'
+  const file = testPath.split(/[\\/]/).pop()!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const line = stack.map(l => new RegExp(`(?:^|[\\\\/\\s(])${file}:(\\d+)(?::\\d+)?\\)?\\s*$`).exec(l)?.[1]).find(Boolean)
+  return line ? `${kind} at ${testPath}:${line}` : `${kind} in ${testPath}`
+}
+
+const isAssertionSummary = (summary: string) => /^(?:[\w$]+\.)*(?:\w*Assert\w*|ComparisonFailure) (?:at|in) /.test(summary)
+
 /** Seal's evidence.red_green (TW203): one RED run and one GREEN run of the same named test. */
 export interface RedGreenRecord {
   red: { test: string; exit_code: number; output: string }
@@ -229,11 +246,12 @@ function liveRegressionReplay(root: string, changeDir: string):
       // A failed base assertion without a failures list is not an assertion RED: refuse the replay
       // explicitly rather than through a TypeError swallowed by the catch below.
       if (b.status === 'failed' && !Array.isArray(b.failures)) return undefined
-      if (b.status === 'failed' && b.failures.length > 0 && !redGreen) {
+      const summaries = b.status === 'failed' ? b.failures.map(f => failureSummary(f, b.test)) : []
+      // Only an assertion class is RED evidence. A test path can itself contain words Seal reads as
+      // assertion text (tests/expected.test.js), so a crash is never summarized into a record at all.
+      if (summaries.length > 0 && summaries.every(isAssertionSummary) && !redGreen) {
         const test = `${b.test} > ${b.name}`
-        // The first line of each failure is the assertion message; the stack below it names
-        // temporary replay paths and the runner's install, which differ per run and say nothing.
-        const output = b.failures.map(f => f.split('\n')[0]).join('\n')
+        const output = summaries.join('\n')
         redGreen = {
           red: { test, exit_code: baseExit as number, output },
           green: { test, exit_code: 0, output: '' },

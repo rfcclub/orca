@@ -271,15 +271,20 @@ tests. When HEAD fails by assertion and the current tree passes, Seal receives
 
 ```json
 {
-  "red":   { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 1, "output": "AssertionError: expected 8 to be 9 // Object.is equality" },
+  "red":   { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 1, "output": "AssertionError at tests/discount.test.js:3" },
   "green": { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 0, "output": "" }
 }
 ```
 
 `test` is the test file and the executed assertion's name. `exit_code` is the
-runner's exit at HEAD and on the current tree. `output` is the first line of each
-assertion failure of that test at HEAD; stack lines name temporary paths and are
-left out. A valid record lets Seal clear TW203. Without a valid replay no record
+runner's exit at HEAD and on the current tree. `output` names, for each failure
+of that test at HEAD, its error class and the test file line it failed at. The
+failure message is never sent: an assertion message quotes the actual and
+expected values, which can be any data the test touched. Only a failure whose
+class is an assertion class (AssertionError, AssertionFailedError,
+ComparisonFailure and the like) makes a record; a crash makes none, because a
+test path such as `tests/expected.test.js` could otherwise read as assertion
+text. A valid record lets Seal clear TW203. Without a valid replay no record
 is sent, and Orca's own B-prime rule keeps TW203 blocking whatever the test log
 says.
 

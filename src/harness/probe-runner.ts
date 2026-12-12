@@ -1,10 +1,12 @@
 import { createRequire } from 'node:module'
-import { dirname, join, relative, resolve, sep } from 'node:path'
-import { realpathSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { mkdtempSync, readFileSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { frameworkOf } from '../verify/execution.js'
 import { bunBinary } from '../verify/bun.js'
 import { pythonBinary } from '../verify/python.js'
-import { GO_FRAMEWORK, goBinary } from '../verify/golang.js'
+import { checkLinesByTest, GO_FRAMEWORK, goBinary } from '../verify/golang.js'
 import { MAVEN_FRAMEWORK, mavenBinary, testClassOf } from '../verify/maven.js'
 
 /**
@@ -26,8 +28,36 @@ export type ProbeRunner =
 
 /** vitest and python-unittest print `AssertionError: …` at the start of a line (Seal's default pattern). */
 const ASSERTION_ERROR_LINE = /^\s*(?:error: )?AssertionError\b/m
-/** t.Errorf / t.Fatalf print `    file_test.go:12: message`; build errors have a column and no indent, panics a hex offset. */
-const GO_TEST_FAILURE = /^\s+[\w.-]+_test\.go:\d+: /m
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/**
+ * The Go probe runs only the test functions this file declares, and counts a kill only on a failure line
+ * at one of their check calls: t.Errorf / t.Fatalf print `    file_test.go:12: message`, but so does t.Log,
+ * so the line number must be a line a check call spans. Build errors have a column and no indent. Seal's
+ * mutations rewrite text within a line, never add or remove lines, so the original file's lines hold.
+ */
+export function goProbe(source: string, file: string): { run: string; failure_pattern: RegExp } | { skip: string } {
+  const tests = [...checkLinesByTest(source)].filter(([, lines]) => lines.size > 0)
+  const lines = [...new Set(tests.flatMap(([, l]) => [...l]))].sort((a, b) => a - b)
+  if (tests.length === 0) return { skip: `${file} declares no test function with a check call Orca can see` }
+  return {
+    run: `^(?:${tests.map(([name]) => escape(name)).join('|')})$`,
+    failure_pattern: new RegExp(`^\\s+${escape(file)}:(?:${lines.join('|')}): `, 'm'),
+  }
+}
+
+/**
+ * Python reads a cached .pyc when its recorded size and mtime match the source, and a mutation often keeps
+ * both. -B only stops writes, so the run also gets an empty pycache_prefix that nothing ever writes to
+ * (Python 3.8+, checked here, because an older interpreter ignores the option and would read the cache).
+ */
+function pythonProbeArgs(python: string): string[] {
+  const version = execFileSync(python, ['-I', '-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], { encoding: 'utf8' }).trim()
+  const [major, minor] = version.split('.').map(Number)
+  if (major < 3 || (major === 3 && minor < 8)) throw new Error(`Python ${version} has no pycache_prefix (3.8+ is required)`)
+  const cache = join(mkdtempSync(join(tmpdir(), 'orca-probe-pyc-')), 'empty')
+  return ['-B', '-X', `pycache_prefix=${cache}`]
+}
 /** Surefire prints the assertion's exception class at the start of the failure's stack. */
 const JUNIT_ASSERTION = /^\s*(?:\[ERROR\]\s+)?(?:org\.opentest4j\.AssertionFailedError|java\.lang\.AssertionError|org\.junit\.ComparisonFailure|junit\.framework\.(?:AssertionFailedError|ComparisonFailure))\b/m
 
@@ -48,21 +78,23 @@ export function probeRunner(root: string, testFile: string): ProbeRunner {
       }
       case 'bun':
         return { run_command: [bunBinary(), ['test', rel]], assertion_evidence: 'bun' }
-      case 'python-unittest':
+      case 'python-unittest': {
+        const python = pythonBinary()
         return {
-          // -B: a mutation keeps the file's size and often its mtime second, so a .pyc written by an
-          // earlier run would be taken as current and the mutation would never run.
-          run_command: [pythonBinary(), ['-B', '-m', 'unittest', rel]],
+          run_command: [python, [...pythonProbeArgs(python), '-m', 'unittest', rel]],
           assertion_evidence: 'output-text',
           failure_pattern: ASSERTION_ERROR_LINE,
           timeout_ms: 120_000,
         }
+      }
       case GO_FRAMEWORK: {
         const pkg = dirname(rel)
+        const probe = goProbe(readFileSync(join(root, rel), 'utf8'), basename(rel))
+        if ('skip' in probe) return probe
         return {
-          run_command: [goBinary(), ['test', '-count=1', pkg === '.' ? '.' : `./${pkg.split(sep).join('/')}`]],
+          run_command: [goBinary(), ['test', '-count=1', '-run', probe.run, pkg === '.' ? '.' : `./${pkg.split(sep).join('/')}`]],
           assertion_evidence: 'output-text',
-          failure_pattern: GO_TEST_FAILURE,
+          failure_pattern: probe.failure_pattern,
           timeout_ms: 300_000,
         }
       }

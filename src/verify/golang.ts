@@ -70,6 +70,11 @@ function declaredRanges(source: string): Map<string, Declared[]> {
   return out;
 }
 
+/** Per top-level test function in one _test.go file, the source lines its check calls (t.Error…, assert.…) span. */
+export function checkLinesByTest(source: string): Map<string, Set<number>> {
+  return new Map([...declaredRanges(source)].map(([name, all]) => [name, new Set(all.flatMap(d => [...d.checkLines]))]))
+}
+
 /** Top-level test functions declared in one _test.go file, with their bodies. */
 export function declaredTests(source: string): Map<string, string[]> {
   return new Map([...declaredRanges(source)].map(([name, all]) => [name, all.map(d => d.body)]));

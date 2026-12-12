@@ -178,7 +178,7 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
     })
     const record = redGreenEvidence(root, change)!
     expect(record.red).toMatchObject({ test: `tests/discount.test.js > ${assertionName}`, exit_code: 1 })
-    expect(record.red.output).toBe('AssertionError: expected 8 to be 9 // Object.is equality')
+    expect(record.red.output).toBe('AssertionError at tests/discount.test.js:3')
     expect(record.green).toEqual({ test: record.red.test, exit_code: 0, output: '' })
     expect(await sealRedGreenSupport(record)).toEqual({ ok: true })
 
@@ -194,6 +194,8 @@ describe('gate-code Option B-prime monotonic TW203 enforcement against real bund
       },
     })
     expect(sealInputs[0].evidence.red_green).toEqual(record)
+    // The assertion message quotes the actual and expected values; none of it reaches Seal.
+    expect(JSON.stringify(sealInputs[0])).not.toContain('expected 8 to be 9')
     expect(withoutRecord.blocking_issues.some(i => i.rule_id === 'TW203')).toBe(true)
     expect(withoutRecord.verdict).toBe('REVISE')
     expect(withoutRecord.original_seal_verdict).toBeUndefined()

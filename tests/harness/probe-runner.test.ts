@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkTestPinsBehavior } from 'seal-gate'
-import { probeRunner } from '../../src/harness/probe-runner.ts'
+import { goProbe, probeRunner } from '../../src/harness/probe-runner.ts'
 
 const modules = fileURLToPath(new URL('../../node_modules', import.meta.url))
 const roots: string[] = []
 afterEach(() => { for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true }) })
+
+const GO_CALC_TEST = 'package calc\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) {\n\tt.Log("adding")\n\tif Add(2, 3) != 5 { t.Errorf("wrong sum") }\n}\n'
 
 const has = (cmd: string, args: string[]) => { try { execFileSync(cmd, args, { stdio: 'ignore' }); return true } catch { return false } }
 const hasGo = has('go', ['version'])
@@ -52,11 +54,12 @@ describe('probeRunner picks the configured runner', () => {
     expect(runner.run_command[1]).toEqual(['test', 'tests/a.test.ts'])
   })
 
-  it.runIf(hasGo)('runs go test on the test file\'s package', () => {
-    const root = project('go-test', { 'calc/calc_test.go': '' })
+  it.runIf(hasGo)('runs go test on the test file\'s package, only on the tests that file declares', () => {
+    const root = project('go-test', { 'calc/calc_test.go': GO_CALC_TEST, 'calc/empty_test.go': 'package calc\n' })
     const runner = probeRunner(root, join(root, 'calc/calc_test.go'))
     if ('skip' in runner) throw new Error(runner.skip)
-    expect(runner.run_command[1]).toEqual(['test', '-count=1', './calc'])
+    expect(runner.run_command[1]).toEqual(['test', '-count=1', '-run', '^(?:TestAdd)$', './calc'])
+    expect(probeRunner(root, join(root, 'calc/empty_test.go'))).toEqual({ skip: 'empty_test.go declares no test function with a check call Orca can see' })
   })
 
   it.runIf(hasMaven)('runs mvn test on the test class', () => {
@@ -78,12 +81,16 @@ describe('probeRunner picks the configured runner', () => {
       if ('skip' in runner) return undefined
       return runner.failure_pattern
     }
-    const go = pattern('go-test', 'calc/calc_test.go')
-    if (go) {
-      expect(go.test('--- FAIL: TestAdd (0.00s)\n    calc_test.go:7: got 6, want 5\nFAIL\n')).toBe(true)
-      expect(go.test('# ex/calc [ex/calc.test]\ncalc/calc_test.go:7:3: undefined: ad\nFAIL\tex/calc [build failed]\n')).toBe(false)
-      expect(go.test('--- FAIL: TestAdd (0.00s)\npanic: runtime error [recovered]\n\t/tmp/x/calc/calc_test.go:6 +0x18\n')).toBe(false)
-    }
+    const probe = goProbe(GO_CALC_TEST, 'calc_test.go')
+    if ('skip' in probe) throw new Error(probe.skip)
+    const go = probe.failure_pattern
+    expect(go.test('--- FAIL: TestAdd (0.00s)\n    calc_test.go:7: got 6, want 5\nFAIL\n')).toBe(true)
+    // t.Log prints the same shape, from a line that is not a check call.
+    expect(go.test('--- FAIL: TestAdd (0.00s)\n    calc_test.go:6: adding\nFAIL\n')).toBe(false)
+    // Another file's failure in the same package.
+    expect(go.test('--- FAIL: TestOther (0.00s)\n    other_test.go:7: unrelated\nFAIL\n')).toBe(false)
+    expect(go.test('# ex/calc [ex/calc.test]\ncalc/calc_test.go:7:3: undefined: ad\nFAIL\tex/calc [build failed]\n')).toBe(false)
+    expect(go.test('--- FAIL: TestAdd (0.00s)\npanic: runtime error [recovered]\n\t/tmp/x/calc/calc_test.go:6 +0x18\n')).toBe(false)
     const java = pattern('junit-maven', 'src/test/java/demo/CalcTest.java')
     if (java) {
       expect(java.test('org.opentest4j.AssertionFailedError: expected: <6> but was: <5>\n')).toBe(true)
@@ -133,6 +140,37 @@ describe('Seal mutation probe through the configured runner', () => {
     expect(await probe(root, 'calc/calc_test.go')).toEqual({ pinned: true, survivors: [] })
     expect(await probe(root, 'weak/calc_test.go')).toMatchObject({ pinned: false })
   }, 300000)
+
+  it.runIf(hasGo)('go-test: a logged line or another test\'s failure is never a kill', async () => {
+    const root = project('go-test', {
+      'go.mod': 'module ex\n\ngo 1.21\n',
+      // Flipping true to false fails the test, but the only line it prints is the t.Log.
+      'mix/mix_test.go': 'package mix\n\nimport "testing"\n\nfunc TestWeak(t *testing.T) {\n\tok := true\n\tif !ok {\n\t\tt.Log("state changed")\n\t\tt.Fail()\n\t}\n}\n',
+      // A failing test elsewhere in the package: outside the probe's -run, so the baseline still passes.
+      'mix/other_test.go': 'package mix\n\nimport "testing"\n\nfunc TestOther(t *testing.T) {\n\tt.Errorf("unrelated")\n}\n',
+    })
+    const result = await probe(root, 'mix/mix_test.go')
+    expect(result).toMatchObject({ skipped: true, reason: expect.stringContaining('no mutation run failed with assertion-failure evidence') })
+  }, 300000)
+
+  it.runIf(hasPython)('python-unittest: a stale .pyc with the same size and mtime is never run', () => {
+    const root = project('python-unittest', {
+      'tests/__init__.py': '',
+      'tests/test_calc.py': 'import unittest\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(1, 1)\n',
+    })
+    const file = join(root, 'tests/test_calc.py')
+    execFileSync('python3', ['-m', 'compileall', '-q', join(root, 'tests')])
+    const { atime, mtime } = statSync(file)
+    // The same number of bytes, and the original mtime: the cached bytecode still looks current.
+    writeFileSync(file, 'import unittest\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(1, 2)\n')
+    utimesSync(file, atime, mtime)
+    const runner = probeRunner(root, file)
+    if ('skip' in runner) throw new Error(runner.skip)
+    const stale = (() => { try { execFileSync(runner.run_command[0], ['-B', '-m', 'unittest', 'tests/test_calc.py'], { cwd: root, stdio: 'pipe' }); return 'passed' } catch { return 'failed' } })()
+    const isolated = (() => { try { execFileSync(...runner.run_command, { cwd: root, stdio: 'pipe' }); return 'passed' } catch { return 'failed' } })()
+    expect(stale).toBe('passed') // -B alone reads the old bytecode
+    expect(isolated).toBe('failed')
+  })
 
   it.runIf(hasMaven)('junit-maven: pinned and unpinned', async () => {
     const pom = `<project xmlns="http://maven.apache.org/POM/4.0.0">
