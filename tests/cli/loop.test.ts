@@ -433,3 +433,37 @@ it('loop CLI stops when the code changes while reviewers run, before the gate (#
     expect(verdicts.filter(v => v.task_id === 'T1')).toEqual([]);
   } finally { f.clean(); }
 }, 60000);
+
+it('a passing final gate bound to code the reviewers did not pass leaves no passing evidence (#71)', async () => {
+  const f = await fixture();
+  try {
+    const phases = await import('../../dist/harness/phase-json.js' as string);
+    const p = phases.createPhaseJson(f.dir, 'toy');
+    for (const phase of p.lifecycle.slice(0, p.lifecycle.indexOf('apply'))) p.phases[phase].status = 'complete';
+    phases.writePhaseJson(f.dir, p);
+    execFileSync('git', ['add', '--', join(f.dir, 'phase.json')], { cwd: f.root });
+    execFileSync('git', ['-c', 'user.name=f', '-c', 'user.email=f@example.invalid', 'commit', '-qm', 'track phase state'], { cwd: f.root });
+    const done = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(done.status, done.stdout + done.stderr).toBe(0);
+    expect(phases.readPhaseJson(f.dir).phases['gate-code'].status).toBe('complete');
+    // Simulate the post-run mismatch: the reviewers passed one digest, the code gate binds the live diff.
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: f.root, encoding: 'utf8' }).trim();
+    const input = join(f.dir, '.harness/mismatch-input.json');
+    writeFileSync(input, JSON.stringify({ root: f.root, changeDir: f.dir, selfCheckPath: join(f.dir, '.harness/loop-self-check.md'),
+      expect: { diffSha256: '0'.repeat(64), head } }));
+    const worker = fileURLToPath(new URL('../../dist/loop/gate-worker.js', import.meta.url));
+    const out = spawnSync(process.execPath, [worker, input], { cwd: f.root, encoding: 'utf8', timeout: 60000 });
+    expect(out.status, out.stdout + out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout).verdict).toBe('BLOCK');
+    const latest = execFileSync('ls', [join(f.dir, '.harness/gate-verdicts')], { encoding: 'utf8' }).trim().split('\n')
+      .filter(n => /^\d+\.json$/.test(n)).sort((a, b) => Number(a.slice(0, -5)) - Number(b.slice(0, -5))).at(-1)!;
+    expect(JSON.parse(readFileSync(join(f.dir, '.harness/gate-verdicts', latest), 'utf8'))).toMatchObject({ verdict: 'BLOCK', source: 'orca-loop' });
+    const gateWorker = await import('../../dist/loop/gate-worker.js' as string);
+    expect(() => gateWorker.requireFreshLoopGate(f.root, f.dir)).toThrow(/Final passing code gate required/);
+    const after = phases.readPhaseJson(f.dir);
+    expect(after.gate_code_verdict.verdict).toBe('BLOCK');
+    expect(after.phases['gate-code'].status).not.toBe('complete');
+    const { TransitionGuard } = await import('../../dist/harness/transition-guard.js' as string);
+    expect(() => new TransitionGuard(f.dir).canEnter('finish')).toThrow(/BLOCK/);
+  } finally { f.clean(); }
+}, 90000);

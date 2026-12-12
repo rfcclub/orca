@@ -11,7 +11,7 @@ import { createTaskWorktree, copyTaskFiles } from '../../loop/worktree.js';
 import { readPlanJson } from '../../harness/plan-json.js';
 import { hashBytes } from '../../verify/execution.js';
 import { recordPhaseComplete } from '../../harness/phase-json.js';
-import { requireFreshLoopGate } from '../../loop/gate-worker.js';
+import { invalidateLoopGate, requireFreshLoopGate } from '../../loop/gate-worker.js';
 import { mostSevere, readReviewerVerdict } from '../../loop/routes.js';
 import { reviewedCodeDiff, reviewedCodeHead } from '../../harness/code-diff.js';
 
@@ -93,8 +93,9 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
    * PASS counts only for the exact diff and HEAD the code gate then binds; any drift stops the loop.
    */
   type GateRun = { verdict: string; bound_diff_sha256?: string };
-  const reviewThen = async (taskId: string | undefined, gate: () => Promise<GateRun>) => {
-    if (!config.reviewers.length) return (await gate()).verdict;
+  type Expect = { diffSha256: string; head: string } | undefined;
+  const reviewThen = async (taskId: string | undefined, gate: (expect: Expect) => Promise<GateRun>) => {
+    if (!config.reviewers.length) return (await gate(undefined)).verdict;
     const label = taskId ?? 'change';
     const diffFile = safePath(root, join(dir, `.harness/loop-review-${label}.diff`));
     const reviewed = reviewedCodeDiff(dir), reviewedHead = reviewedCodeHead(dir);
@@ -118,8 +119,12 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     }
     const drift = { verdict: 'BLOCK', detail: 'the reviewed code changed while reviewers ran; rerun the loop to review it again' };
     if (reviewedCodeDiff(dir) !== reviewed || reviewedCodeHead(dir) !== reviewedHead) return drift;
-    const run = await gate();
-    if (run.bound_diff_sha256 !== hashBytes(reviewed) || reviewedCodeHead(dir) !== reviewedHead) return drift;
+    // The gate worker refuses to publish a PASS bound to other code; a HEAD move after it returned is caught here.
+    const run = await gate({ diffSha256: hashBytes(reviewed), head: reviewedHead });
+    if (run.bound_diff_sha256 !== hashBytes(reviewed) || reviewedCodeHead(dir) !== reviewedHead) {
+      invalidateLoopGate(dir, 'the code changed after the reviewers passed it', taskId);
+      return drift;
+    }
     // The code gate's own verdict stands (an unknown one still stops the loop); a reviewer's warning carries over a plain PASS.
     return run.verdict === 'PASS' && worst === 'PASS_WITH_WARNINGS' ? worst : run.verdict;
   };
@@ -156,11 +161,12 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
       const allComplete = plan.tasks.every(t => t.status === 'complete' || t.status === 'skipped');
       // Include newly created production/test files in the exact diff seen by Seal.
       await invoke('git', ['add', '--', ...task.files, task.test], 'stage');
-      return reviewThen(allComplete ? undefined : id, async () => {
+      return reviewThen(allComplete ? undefined : id, async expect => {
         // Apply closes only once every reviewer passed; phase.json is outside the reviewed diff.
         if (allComplete) await orca(['plan-json', 'finish', name], 'finish-apply');
         const selfCheckPath = writeSelfCheck([task]);
-        return runWorker(gateWorker, { root, changeDir: dir, selfCheckPath, ...(allComplete ? {} : { taskId: id }) }, 'gate');
+        return runWorker(gateWorker, { root, changeDir: dir, selfCheckPath, ...(allComplete ? {} : { taskId: id }),
+          ...(expect ? { expect } : {}) }, 'gate');
       });
     },
     suite: async id => {
@@ -179,10 +185,10 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     finalize: async () => {
       // The last open task was skipped after every other task's gate: close Apply and gate the whole change.
       const plan = readPlanJson(dir);
-      return reviewThen(undefined, async () => {
+      return reviewThen(undefined, async expect => {
         await orca(['plan-json', 'finish', name], 'finish-apply');
         const selfCheckPath = writeSelfCheck(plan.tasks.filter(t => t.status === 'complete'));
-        return runWorker(gateWorker, { root, changeDir: dir, selfCheckPath }, 'gate');
+        return runWorker(gateWorker, { root, changeDir: dir, selfCheckPath, ...(expect ? { expect } : {}) }, 'gate');
       });
     },
     verify: async () => {
