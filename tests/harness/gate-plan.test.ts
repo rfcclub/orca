@@ -211,6 +211,43 @@ describe('readLatestVerdicts (SC-017)', () => {
   it('returns nothing when there is no verdict folder', () => {
     expect(readLatestVerdicts(dir)).toEqual({})
   })
+
+  // #40: a task-level REVISE used to count only after a change-level receipt existed.
+  describe('task-level receipts (#40)', () => {
+    const vdir = () => join(dir, '.harness', 'gate-verdicts')
+    const receipt = (name: string, body: Record<string, unknown>) => {
+      mkdirSync(vdir(), { recursive: true })
+      writeFileSync(join(vdir(), name), JSON.stringify(body))
+    }
+
+    it('a task REVISE with no change-level receipt is reported, not dropped', () => {
+      receipt('1000.json', { task_id: 't1', verdict: 'REVISE', trust_score: 60 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('REVISE')
+    })
+
+    it('a task REVISE raises a change-level PASS the same as before', () => {
+      receipt('1000.json', { verdict: 'PASS', trust_score: 90 })
+      receipt('2000.json', { task_id: 't1', verdict: 'REVISE', trust_score: 60 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('REVISE')
+    })
+
+    it('a passing task receipt never stands in for a missing change-level verdict', () => {
+      receipt('1000.json', { task_id: 't1', verdict: 'PASS', trust_score: 90 })
+      expect(readLatestVerdicts(dir).code).toBeUndefined()
+    })
+
+    it('a passing task receipt never lowers a failing change-level verdict', () => {
+      receipt('1000.json', { verdict: 'REVISE', trust_score: 60 })
+      receipt('2000.json', { task_id: 't1', verdict: 'PASS', trust_score: 95 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('REVISE')
+    })
+
+    it('a newer change-level review supersedes an older task REVISE', () => {
+      receipt('1000.json', { task_id: 't1', verdict: 'REVISE', trust_score: 60 })
+      receipt('2000.json', { verdict: 'PASS', trust_score: 90 })
+      expect(readLatestVerdicts(dir).code?.verdict).toBe('PASS')
+    })
+  })
 })
 
 describe('approval-exempt bug intents (#11)', () => {

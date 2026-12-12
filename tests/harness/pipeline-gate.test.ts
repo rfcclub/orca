@@ -35,14 +35,49 @@ describe('runPipelineGate', () => {
     expect(runPipelineGate(verdicts).decision).toBe('ESCALATE_TO_REVIEWER')
   })
 
-  it('SHIP with only 2 REVISE verdicts (not 3)', () => {
+  // #40: REVISE asks for changes, so it never ships. Below three it holds; at three it escalates.
+  it('HOLD with 2 REVISE verdicts and names both changes', () => {
     const verdicts: PipelineVerdictEntry[] = [
       { verdict: 'REVISE', change: 'a' },
       { verdict: 'REVISE', change: 'b' },
       { verdict: 'PASS', change: 'c' },
     ]
-    // Only 2 REVISE — should SHIP (not escalate)
-    expect(runPipelineGate(verdicts).decision).toBe('SHIP')
+    const result = runPipelineGate(verdicts)
+    expect(result.decision).toBe('HOLD')
+    expect(result.blocking).toEqual(['a', 'b'])
+  })
+
+  it('an explicit escalation still escalates when another change has REVISE, and both are named', () => {
+    const result = runPipelineGate([
+      { verdict: 'REVISE', change: 'a' },
+      { verdict: 'ESCALATE_TO_REVIEWER', change: 'b' },
+      { verdict: 'PASS', change: 'c' },
+    ])
+    expect(result.decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.blocking).toEqual(['b', 'a'])
+  })
+
+  it('three REVISE plus an explicit escalation names every affected change', () => {
+    const result = runPipelineGate([
+      { verdict: 'REVISE', change: 'a' },
+      { verdict: 'REVISE', change: 'b' },
+      { verdict: 'REVISE', change: 'c' },
+      { verdict: 'ESCALATE_TO_REVIEWER', change: 'd' },
+    ])
+    expect(result.decision).toBe('ESCALATE_TO_REVIEWER')
+    expect(result.blocking).toEqual(['d', 'a', 'b', 'c'])
+    expect(result.summary).toContain('1 change(s) need an independent reviewer')
+    expect(result.summary).toContain('3 change(s) require revision')
+  })
+
+  it('HOLD with a single REVISE verdict among passing changes', () => {
+    const result = runPipelineGate([
+      { verdict: 'PASS', change: 'a', trust_score: 95 },
+      { verdict: 'REVISE', change: 'b', trust_score: 70 },
+    ])
+    expect(result.decision).toBe('HOLD')
+    expect(result.blocking).toEqual(['b'])
+    expect(result.aggregate_trust_score).toBeUndefined()
   })
 
   it('ESCALATE when any verdict is ESCALATE_TO_REVIEWER', () => {

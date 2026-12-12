@@ -76,19 +76,26 @@ export function runPipelineGate(entries: PipelineVerdictEntry[]): PipelineResult
     .filter(v => v.plan && !v.plan.verdict && !v.plan.required)
     .map(v => `${v.change ?? 'unknown'}: no plan verdict (created before gate-plan existed)`)
 
+  // REVISE means the reviewer asked for changes: it never ships. An explicit escalation always
+  // reaches an independent reviewer, and so do three or more revisions at once; otherwise REVISE holds.
   const revises = verdicts.filter(v => v.verdict === 'REVISE')
-  if (revises.length >= 3) {
+  const escalations = verdicts.filter(v => v.verdict === 'ESCALATE_TO_REVIEWER')
+  if (escalations.length > 0 || revises.length >= 3) {
+    const reasons = [
+      ...(escalations.length > 0 ? [`${escalations.length} change(s) need an independent reviewer`] : []),
+      ...(revises.length > 0 ? [`${revises.length} change(s) require revision`] : []),
+    ]
     return {
       decision: 'ESCALATE_TO_REVIEWER',
-      summary: `ESCALATE: ${revises.length} changes require revision — hand to an independent reviewer`,
+      blocking: [...escalations, ...revises].map(v => v.change ?? 'unknown'),
+      summary: `ESCALATE: ${reasons.join(', ')}`,
     }
   }
-
-  const escalations = verdicts.filter(v => v.verdict === 'ESCALATE_TO_REVIEWER')
-  if (escalations.length > 0) {
+  if (revises.length > 0) {
     return {
-      decision: 'ESCALATE_TO_REVIEWER',
-      summary: `ESCALATE: ${escalations.length} change(s) need an independent reviewer`,
+      decision: 'HOLD',
+      blocking: revises.map(v => v.change ?? 'unknown'),
+      summary: `HOLD: ${revises.length} change(s) have a REVISE verdict — revise and rerun gate-code`,
     }
   }
 
