@@ -15,6 +15,7 @@ import { replayTests } from './replay.js';
 import { bunRunnerIdentity } from './bun.js';
 import { pythonRunnerIdentity } from './python.js';
 import { mavenRunnerIdentity, MAVEN_FRAMEWORK } from './maven.js';
+import { goRunnerIdentity, GO_FRAMEWORK } from './golang.js';
 import { readApprovedSpecSource, type SpecSourceBinding } from './spec-source.js';
 
 const mappingSchema = z.object({
@@ -138,10 +139,11 @@ export function checkChangeEvidence(root: string, changeDir: string, name: strin
       if (frameworkOf(root) !== 'python-unittest' || python.entry !== execution.runner.entry ||
           python.sha256 !== execution.runner.sha256 || python.version !== execution.runner.version ||
           process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
-    } else if (execution.runner.framework === MAVEN_FRAMEWORK) {
-      const maven = mavenRunnerIdentity();
-      if (frameworkOf(root) !== MAVEN_FRAMEWORK || maven.entry !== execution.runner.entry || maven.sha256 !== execution.runner.sha256 ||
-          maven.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
+    } else if (execution.runner.framework === MAVEN_FRAMEWORK || execution.runner.framework === GO_FRAMEWORK) {
+      const framework = execution.runner.framework;
+      const identity = framework === MAVEN_FRAMEWORK ? mavenRunnerIdentity() : goRunnerIdentity();
+      if (frameworkOf(root) !== framework || identity.entry !== execution.runner.entry || identity.sha256 !== execution.runner.sha256 ||
+          identity.version !== execution.runner.version || process.version !== execution.runner.node_version) throw new Error('Runner binding changed');
     } else {
       const packagePath = createRequire(join(root, 'package.json')).resolve('vitest/package.json');
       const runner = realpathSync(join(dirname(packagePath), 'vitest.mjs'));

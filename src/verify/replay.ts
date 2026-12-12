@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
 import { corpusPath } from '../property/corpus-path.js';
 import { MAVEN_FRAMEWORK } from './maven.js';
+import { GO_FRAMEWORK } from './golang.js';
 
 export interface ReplayReceipt {
   version: 1;
@@ -49,17 +50,21 @@ export function replayTests(root: string, base: string, selection: TestSelection
       const file = corpus ? corpusPath(root, path) : selectedFile(root, path);
       return { path, bytes: existsSync(file) ? readFileSync(file) : null };
     });
-  // A Maven project resolves dependencies from the local repository, so the base needs no node_modules link.
-  const maven = frameworkOf(root) === MAVEN_FRAMEWORK;
+  // Maven and Go resolve dependencies from their own caches, so the base needs no node_modules link.
+  const framework = frameworkOf(root);
+  const maven = framework === MAVEN_FRAMEWORK;
+  const go = framework === GO_FRAMEWORK;
+  const node = !maven && !go;
   const harness = [...new Set(harnessPaths)].map(path => {
     const file = selectedFile(root, path);
     const canonical = relative(root, file);
     if (!/^(tests|test|__tests__)\//.test(canonical) && !(maven && /^src\/test\//.test(canonical)) &&
+        !(go && (/_test\.go$/.test(canonical) || /(^|\/)testdata\//.test(canonical))) &&
         !/^(vitest|vite)\.config\.[cm]?[jt]s$/.test(canonical) &&
         !/^tsconfig(?:\.[\w-]+)?\.json$/.test(canonical)) throw new Error(`Replay harness must be test-only: ${path}`);
     return { path: canonical, bytes: readFileSync(file) };
   });
-  const dependency_root = maven ? 'maven-local-repository' : realpathSync(join(root, 'node_modules'));
+  const dependency_root = maven ? 'maven-local-repository' : go ? 'go-module-cache' : realpathSync(join(root, 'node_modules'));
   const lockfiles = Object.fromEntries(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']
     .map(path => [path, existsSync(join(root, path)) ? hashBytes(readFileSync(join(root, path))) : null]));
   const head = executeTests(root, selection);
@@ -86,7 +91,7 @@ export function replayTests(root: string, base: string, selection: TestSelection
         if (existsSync(file)) rmSync(file);
       }
     }
-    if (!maven) {
+    if (node) {
       rmSync(join(checkout, 'node_modules'), { recursive: true, force: true });
       symlinkSync(dependency_root, join(checkout, 'node_modules'), 'dir');
     }
