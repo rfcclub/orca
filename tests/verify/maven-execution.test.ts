@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mavenEvidence, methodCallsAssertion } from '../../src/verify/maven.js';
+import { mavenEvidence, methodCallsAssertion, summarizeSurefire } from '../../src/verify/maven.js';
 
 const hasMaven = (() => {
   try { execFileSync('mvn', ['--version'], { stdio: 'ignore' }); execFileSync('javac', ['-version'], { stdio: 'ignore' }); return true; }
@@ -84,8 +84,9 @@ describe('JAVA-001 assertion scan', () => {
 
 describe('JAVA-002 report reading', () => {
   const nonce = `orca${'a'.repeat(32)}`;
-  const report = (cases: string, totals: string) => JSON.stringify({ nonce, files: { [`TEST-demo.CalcTest-${nonce}.xml`]:
-    `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="demo.CalcTest(${nonce})" ${totals}>\n<properties><property name="a" value="b"/></properties>\n${cases}\n</testsuite>\n` } });
+  const xml = (cases: string, totals: string) =>
+    `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="demo.CalcTest(${nonce})" ${totals}>\n<properties><property name="a" value="b"/></properties>\n${cases}\n</testsuite>\n`;
+  const report = (cases: string, totals: string) => summarizeSurefire({ [`TEST-demo.CalcTest-${nonce}.xml`]: xml(cases, totals) }, nonce);
   const root = () => project({ [TEST]: testClass(ADDS) }, null);
 
   it('refuses a testcase from another invocation', () => {
@@ -122,6 +123,29 @@ describe('JAVA-002 report reading', () => {
     expect(r.outcome, r.reasons.join()).toBe('red');
     expect(r.assertions[0].failures[0]).toBe('AssertionError: org.opentest4j.AssertionFailedError: expected: <5>');
   });
+  it('keeps report metadata and captured output out of the saved report', () => {
+    const secret = 'synthetic-private-value-7f3a';
+    const raw = xml(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"><system-out><![CDATA[token=${secret}]]></system-out></testcase>`,
+      'tests="1" failures="0" errors="0" skipped="0"').replace('<property name="a" value="b"/>', `<property name="db.password" value="${secret}"/>`);
+    expect(raw).toContain(secret);
+    const saved = summarizeSurefire({ [`TEST-demo.CalcTest-${nonce}.xml`]: raw }, nonce);
+    expect(saved).not.toContain(secret);
+    const r = mavenEvidence(root(), [{ id: 'CALC-001', test: TEST }], saved, 0);
+    expect(r.outcome, r.reasons.join()).toBe('green');
+  });
+
+  it('bounds a long failure message', () => {
+    const saved = report(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"><failure type="org.opentest4j.AssertionFailedError" message="${'x'.repeat(10000)}"/></testcase>`,
+      'tests="1" failures="1" errors="0" skipped="0"');
+    expect(saved.length).toBeLessThan(3000);
+    expect(mavenEvidence(root(), [{ id: 'CALC-001', test: TEST }], saved, 1).assertions[0].failures[0]).toMatch(/\[truncated\]$/);
+  });
+
+  it('labels a pass as method-pass evidence, not a seen assertion', () => {
+    const r = mavenEvidence(root(), [{ id: 'CALC-001', test: TEST }],
+      report(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"/>`, 'tests="1" failures="0" errors="0" skipped="0"'), 0);
+    expect(r.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'CALC_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
+  });
 });
 
 describe.skipIf(!hasMaven)('junit-maven runner', () => {
@@ -131,7 +155,7 @@ describe.skipIf(!hasMaven)('junit-maven runner', () => {
     expect(receipt.outcome, JSON.stringify(receipt.reasons) + receipt.command.stdout.slice(-2000)).toBe('green');
     expect(receipt.runner.framework).toBe('junit-maven');
     expect(receipt.runner.version).toMatch(/Apache Maven/);
-    expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'CALC_001_adds', status: 'passed', failures: [] }]);
+    expect(receipt.assertions).toEqual([{ id: 'CALC-001', test: TEST, name: 'CALC_001_adds', status: 'passed', failures: [], evidence: 'method-pass' }]);
     expect(receipt.command.args).toContain('-Dtest=demo.CalcTest,demo.CalcTest$*');
     expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
     expect(readdirSync(join(root, 'target/surefire-reports')).filter(f => f.includes('orca'))).toEqual([]);
@@ -191,6 +215,21 @@ describe.skipIf(!hasMaven)('junit-maven runner', () => {
     expect(replay.setup.dependency_root).toBe('maven-local-repository');
     expect(existsSync(join(root, 'node_modules'))).toBe(false);
   }, 300000);
+
+  it('[JAVA-009] saves no Surefire metadata and labels a pass whose assertion never ran as method-pass', async () => {
+    const secret = 'synthetic-private-value-91c2';
+    const root = project({
+      'pom.xml': POM.replace('<version>3.5.2</version></plugin>',
+        `<version>3.5.2</version><configuration><systemPropertyVariables><orca.private>${secret}</orca.private></systemPropertyVariables></configuration></plugin>`),
+      // The assertion is in the body, so the scan sees it, but the branch never runs.
+      [TEST]: testClass(`  @Test void CALC_001_adds() { if (Calc.add(2, 3) == 99) { assertEquals(1, 2); } }`),
+    });
+    const receipt = await run(root, [{ id: 'CALC-001', test: TEST }]);
+    expect(receipt.outcome, JSON.stringify(receipt.reasons)).toBe('green');
+    expect(receipt.assertions[0].evidence).toBe('method-pass');
+    expect(JSON.stringify(receipt)).not.toContain(secret);
+    expect((await execution()).validateExecutionReceipt(root, receipt)).toBe(true);
+  }, 180000);
 
   it('[JAVA-008] orca verify writes a Maven receipt that checkChangeEvidence accepts', async () => {
     const { checkChangeEvidence } = await import('../../src/verify/change.js');
