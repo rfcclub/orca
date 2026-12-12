@@ -106,20 +106,34 @@ evidence. `plan-json finish` and the loop accept `skipped` as a final state, but
 `orca verify` still needs evidence for every required scenario, so skipping a task whose
 test was the only evidence for a requirement fails final verification.
 
-## Slice 2 (next): run ready tasks in parallel
+## Slice 2: run ready tasks in parallel
 
-- `orca loop --parallel N` runs up to N ready tasks at once. Each gets its own git
-  worktree and branch (`<work-branch>--<task-id>`) created from the work branch after
-  its predecessors merged, and a worker that only writes there.
-- File scope (slice 1) guarantees parallel tasks never edit the same file, so merging
-  their branches back is conflict-free by construction. If a merge still conflicts (a
-  generated file, a lockfile), the loop stops and names the files rather than resolving
-  them itself.
+Built:
+
+- `orca loop <change> --parallel N` (graph plans only) takes up to N ready tasks that have
+  not reached GREEN yet, within the task budget, and runs them as one batch. RED for each
+  is recorded first, one at a time, in the main worktree.
+- Only the model attempts run at the same time. Each task gets its own worktree under the
+  git directory (`.git/orca-worktrees/<task>`) on branch `<work-branch>--<task>`, created
+  from a snapshot of the main worktree as the loop sees it, so earlier tasks' uncommitted
+  output is there. The worker writes only there and validates RED against the main
+  worktree. A retry reuses the task's worktree, so it keeps the previous attempt's writes.
+- At GREEN, the task's declared production files are copied back into the main worktree
+  and the worktree and branch are removed. File scope (slice 1) means parallel tasks never
+  share a file, so the copy cannot overwrite another task's work. GREEN receipts, gates
+  and every plan.json write then run one task at a time in the main worktree, exactly as
+  without `--parallel`, so a task whose test only passed because of its own worktree
+  still fails there.
+- The loop waits for the whole batch before stopping on a failed attempt; tasks that
+  reached GREEN keep that stage and finish first on resume.
+
+Next:
+
 - A task can be marked `"kind": "join"`. Its gate runs the project's full suite through a
   configured command in `loop.config.json` (`"suite": ["./mvnw", "test"]` for forge,
   `["pnpm", "exec", "vitest", "run"]` for Orca), so non-JavaScript repositories work.
-- plan.json writes (RED, GREEN receipts) stay serialized in the controller process; a
-  worker reports results and never writes plan.json.
+- RED/GREEN evidence itself still runs only vitest or bun; a Java project needs #21 before
+  `orca loop` can drive it.
 
 ## Slice 3: verdict routing and reviewer fan-out
 

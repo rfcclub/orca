@@ -230,6 +230,7 @@ Harness commands:
   loop <name>            Drive an approved plan through bounded Pilotfish, gates and verify
                           --config <json> --max-tasks --max-attempts --wall-ms
                           --token-budget --max-tokens (driver-enforced per-attempt cap)
+                          --parallel N runs up to N ready tasks of a graph plan at once
   loop-watch             Poll local ready files (--once | --max-polls, --interval-ms)
                           --max-changes defaults to 1; same loop options apply
   self-check <name>       Scaffold self-check.md (claims, evidence, limitations)

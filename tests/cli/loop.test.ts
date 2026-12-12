@@ -215,3 +215,33 @@ it('loop CLI finalizes the change when the last open task is an optional one ski
     expect(JSON.parse(readFileSync(join(f.dir, '.orca-verify.json'), 'utf8')).execution_verified).toBe(true);
   } finally { f.clean(); }
 }, 60000);
+
+it('loop CLI --parallel runs independent tasks in their own worktrees at once and cleans them up (#17 slice 2)', async () => {
+  const f = await fixture();
+  const log = mkdtempSync(join(tmpdir(), 'orca-loop-parallel-log-'));
+  try {
+    const path = join(f.dir, 'plan.json'), plan = JSON.parse(readFileSync(path, 'utf8'));
+    plan.execution = 'dag';
+    writeFileSync(path, JSON.stringify(plan, null, 2) + '\n');
+    const gate = await import(gateModule); expect((await gate.runGatePlan({ changeDir: f.dir })).verdict).toBe('PASS');
+    // The driver records when each call starts and ends, outside the project, and holds each call for a while.
+    const driver = join(f.root, 'driver.cjs');
+    writeFileSync(driver, `const fs=require('fs'),p=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
+const t=p.call.task,n=t.id==='T1'?2:3,log=${JSON.stringify(join(log, 'calls'))};
+fs.appendFileSync(log,'start '+t.id+'\\n');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1500);
+fs.appendFileSync(log,'end '+t.id+'\\n');
+console.log(JSON.stringify({files:{[t.files[0]]:'export const value='+n+';'}}));`);
+    execFileSync('git', ['add', 'driver.cjs'], { cwd: f.root });
+    execFileSync('git', ['-c', 'user.name=f', '-c', 'user.email=f@example.invalid', 'commit', '-qm', 'slow driver'], { cwd: f.root });
+    const result = f.run(['loop', 'toy', '--config', f.configPath, '--parallel', '2']);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8')).status).toBe('complete');
+    const calls = readFileSync(join(log, 'calls'), 'utf8').trim().split('\n');
+    expect(calls.slice(0, 2).sort()).toEqual(['start T1', 'start T2']);
+    expect(readFileSync(join(f.root, 'a.js'), 'utf8')).toBe('export const value=2;');
+    expect(readFileSync(join(f.root, 'b.js'), 'utf8')).toBe('export const value=3;');
+    expect(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: f.root, encoding: 'utf8' }).match(/^worktree /gm)).toHaveLength(1);
+    expect(execFileSync('git', ['branch', '--list', 'work/toy--*'], { cwd: f.root, encoding: 'utf8' }).trim()).toBe('');
+    expect(JSON.parse(readFileSync(join(f.dir, '.orca-verify.json'), 'utf8')).execution_verified).toBe(true);
+  } finally { f.clean(); rmSync(log, { recursive: true, force: true }); }
+}, 60000);
