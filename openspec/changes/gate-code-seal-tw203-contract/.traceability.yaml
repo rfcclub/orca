@@ -1,7 +1,7 @@
 scenarios:
   - scenario: monotonic-strictness-preserves-all-seal-findings-and-verdicts-change-1-option-b-prime-valid-live-replay-leaves-seal-revise-or-block-unchanged
     test: tests/harness/gate-code-seal-tw203-red.test.ts
-    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate valid-replay-leaves-seal-revise-unchanged"
+    assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate valid-replay-refused-by-seal-keeps-tw203-and-says-why"
   - scenario: monotonic-strictness-preserves-all-seal-findings-and-verdicts-change-1-option-b-prime-valid-live-replay-with-an-independent-blocker-preserves-seal-verdict-and-blocker
     test: tests/harness/gate-code-seal-tw203-red.test.ts
     assertion: "gate-code Option B-prime monotonic TW203 enforcement against real bundled seal-gate valid-replay-with-independent-blocker-preserves-seal-verdict"

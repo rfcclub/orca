@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
@@ -50,6 +50,25 @@ export function testProjectOf(root: string, test: string): string {
     if (projects.length === 1) return relative(base, join(dir, projects[0])).split('\\').join('/');
     if (dir === base) throw new Error(`no .csproj at or above ${test}`);
   }
+}
+
+/**
+ * The target frameworks MSBuild itself evaluates for the test project, read with `dotnet msbuild -getProperty`
+ * before anything builds, so a framework list from an imported file, the SDK, the environment or a custom
+ * artifacts layout counts as much as one in the .csproj. Each framework's run would write the same TRX file and the
+ * last would hide the others, so exactly one framework is accepted: `TargetFramework`, or a `TargetFrameworks`
+ * with a single entry.
+ */
+export function evaluatedFrameworks(output: string): string[] {
+  const data = JSON.parse(output) as { Properties?: { TargetFramework?: unknown; TargetFrameworks?: unknown } };
+  const list = (value: unknown) => (typeof value === 'string' ? value : '').split(';').map(v => v.trim()).filter(Boolean);
+  const plural = list(data.Properties?.TargetFrameworks);
+  return plural.length ? plural : list(data.Properties?.TargetFramework);
+}
+
+/** True when the file declares a partial type, whose test methods may live in another file the adapters report alike. */
+export function declaresPartialType(source: string): boolean {
+  return /\bpartial\s+(?:class|struct|record)\b/.test(codeOnly(source));
 }
 
 /** Strip comments and string and char literals (verbatim, raw and interpolated too) so only code is read. */
@@ -307,8 +326,13 @@ export function dotnetEvidence(root: string, selection: TestSelection[], report:
         (totals.failed ?? 0) + (totals.error ?? 0) + (totals.timeout ?? 0) + (totals.aborted ?? 0) !== failedTotal + erroredTotal) {
       reasons.push('Reporter assertion totals are inconsistent');
     }
+    const identities: string[] = [];
     for (const selected of selection) {
       const source = readFileSync(selectedFile(root, selected.test), 'utf8');
+      if (declaresPartialType(source)) {
+        reasons.push(`${selected.test} declares a partial type, so Orca cannot bind its results to this file`);
+        continue;
+      }
       const classes = new Set(declaredClasses(source).map(c => c.split('+')[0]));
       const token = idToken(selected.id);
       const matches = cases.filter(c => classes.has(c.className))
@@ -318,6 +342,7 @@ export function dotnetEvidence(root: string, selection: TestSelection[], report:
         continue;
       }
       const [match] = matches;
+      identities.push(`${match.className}\0${match.fullName}`);
       if (match.status === 'passed' && !methodCallsAssertion(source, match.fullName.split(' > ').pop() ?? '')) {
         reasons.push(`${selected.id} passed but its test method calls no assertion Orca can see`);
       }
@@ -325,7 +350,7 @@ export function dotnetEvidence(root: string, selection: TestSelection[], report:
       assertions.push({ id: selected.id, test: selected.test, name: match.fullName, status: match.status, failures: match.failures,
         ...(match.status === 'passed' ? { evidence: 'method-pass' as const } : {}) });
     }
-    if (new Set(assertions.map(a => `${a.test}\0${a.name}`)).size !== assertions.length) {
+    if (new Set(identities).size !== identities.length) {
       reasons.push('An executed assertion was reused for multiple required IDs');
     }
     green = exitCode === 0 && failedTotal === 0 && erroredTotal === 0 && assertions.length === selection.length &&
@@ -353,6 +378,8 @@ export function executeDotnetTests(root: string, selection: TestSelection[]): Ex
   if (selection.some(s => s.property)) throw new Error('property receipts are not supported for tdd.framework dotnet-test');
   const projects = [...new Set(selection.map(s => testProjectOf(root, s.test)))];
   if (projects.length !== 1) throw new Error(`dotnet-test runs one test project at a time; the selection spans ${projects.join(', ')}`);
+  const partial = selection.filter(s => declaresPartialType(readFileSync(selectedFile(root, s.test), 'utf8'))).map(s => s.test);
+  if (partial.length) throw new Error(`dotnet-test cannot bind results to one file: ${partial.join(', ')} declares a partial type`);
   const classes = selection.flatMap(s => declaredClasses(readFileSync(selectedFile(root, s.test), 'utf8')).filter(c => !c.includes('+')));
   if (classes.length === 0) throw new Error('the selected .cs files declare no class');
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
@@ -361,16 +388,29 @@ export function executeDotnetTests(root: string, selection: TestSelection[]): Ex
   const source = sourceBinding(root);
   const temp = mkdtempSync(join(tmpdir(), 'orca-dotnet-'));
   const results = join(temp, 'results');
-  // Build output goes to a temporary --artifacts-path, so the run writes no bin/ or obj/ into the project.
-  const args = ['test', projects[0], '--nologo', '--artifacts-path', join(temp, 'artifacts'), '--results-directory', results,
-    '--logger', `trx;LogFileName=${TRX_NAME}`, '--filter', dotnetFilter(classes)];
+  const artifacts = join(temp, 'artifacts');
   const started_at = new Date().toISOString();
   try {
+    // The query sees the same artifacts path the run will use, and the run is then pinned to the one framework it
+    // found with --framework, so a condition that evaluates differently during the test build cannot add another.
+    const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', projects[0], '-nologo', `-property:ArtifactsPath=${artifacts}`,
+      '-getProperty:TargetFramework', '-getProperty:TargetFrameworks'],
+    { cwd: root, encoding: 'utf8', env: dotnetEnv(), stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 }));
+    if (frameworks.length !== 1) {
+      throw new Error(`dotnet-test needs a test project that MSBuild evaluates to one target framework; ${projects[0]} evaluates to ${
+        frameworks.length ? frameworks.join(', ') : 'none'}`);
+    }
+    // Build output goes to a temporary --artifacts-path, so the run writes no bin/ or obj/ into the project.
+    const args = ['test', projects[0], '--nologo', '--framework', frameworks[0], '--artifacts-path', artifacts,
+      '--results-directory', results, '--logger', `trx;LogFileName=${TRX_NAME}`, '--filter', dotnetFilter(classes)];
     const run = spawnSync(entry, args, { cwd: root, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024, env: dotnetEnv() });
     const trx = join(results, TRX_NAME);
     const report = summarizeTrx(existsSync(trx) ? readFileSync(trx, 'utf8') : null);
     const reasons: string[] = [];
     if (run.error) reasons.push(`Runner failed: ${run.error.message}`);
+    // A second check after the run: more than one framework folder under the artifacts path means more than one ran.
+    const output = join(artifacts, 'bin', basename(projects[0], '.csproj'));
+    if (existsSync(output) && readdirSync(output).length > 1) reasons.push('The test project built for more than one target framework');
     const evidence = dotnetEvidence(root, selection, report, run.status);
     reasons.push(...evidence.reasons);
     if (JSON.stringify(sourceBinding(root)) !== JSON.stringify(source) ||

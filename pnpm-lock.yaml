@@ -18,8 +18,8 @@ importers:
         specifier: 4.10.2
         version: 4.10.2
       seal-gate:
-        specifier: file:vendor/seal-gate-0.6.0-beta.2.tgz
-        version: file:vendor/seal-gate-0.6.0-beta.2.tgz
+        specifier: file:vendor/seal-gate-0.6.0-beta.2-951e4e4.tgz
+        version: file:vendor/seal-gate-0.6.0-beta.2-951e4e4.tgz
       yaml:
         specifier: ^2.8.3
         version: 2.9.0
@@ -353,8 +353,8 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
 
-  seal-gate@file:vendor/seal-gate-0.6.0-beta.2.tgz:
-    resolution: {integrity: sha512-QqE9cD/YE8ThZuQuj8zcgzcTw1Zdju69+fUhZEHMvqK+N63x/xfZoibrU6+T38+8u72FogCi2psFSnnKRRTKAw==, tarball: file:vendor/seal-gate-0.6.0-beta.2.tgz}
+  seal-gate@file:vendor/seal-gate-0.6.0-beta.2-951e4e4.tgz:
+    resolution: {integrity: sha512-GdanznGSurnM6b2Uo8QqBjNRNhbO8uKXA8bXoTfdfnDZKHcIh4qXe/1+tBWP1cIOfSpHhf5GHIHN5HamPES/jQ==, tarball: file:vendor/seal-gate-0.6.0-beta.2-951e4e4.tgz}
     version: 0.6.0-beta.2
     engines: {node: '>=22.5.0'}
     hasBin: true
@@ -722,7 +722,7 @@ snapshots:
       '@rolldown/binding-win32-arm64-msvc': 1.2.3
       '@rolldown/binding-win32-x64-msvc': 1.2.3
 
-  seal-gate@file:vendor/seal-gate-0.6.0-beta.2.tgz: {}
+  seal-gate@file:vendor/seal-gate-0.6.0-beta.2-951e4e4.tgz: {}
 
   siginfo@2.0.0: {}
 

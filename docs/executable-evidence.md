@@ -321,6 +321,20 @@ into `_` (`CALC-001` is `CALC_001`). Exactly one result must match, so a
 parameterized test (`[Theory]`, `[TestCase]`, `[DataRow]`) with more than one row
 is inconclusive; select a single test.
 
+The test project must build for one target framework: every framework's run
+writes the same TRX file, so the last would hide the others. Before anything
+builds, Orca asks MSBuild itself (`dotnet msbuild <project> -getProperty:TargetFramework
+-getProperty:TargetFrameworks`), so a list from an imported file, the SDK or the
+environment counts as much as one in the `.csproj`; a project that evaluates to
+anything but one framework is refused. The query sees the same artifacts path as
+the run, and `dotnet test` then gets that framework as `--framework`, which the
+receipt's command records, so a condition that evaluates differently during the
+test build cannot add a second one. A run whose build output still holds more
+than one framework folder is inconclusive. A selected file that declares a `partial` type is refused too,
+since the adapters report a method by class and name and the method that ran
+could be another part's. Two required IDs may not map to the same reported
+class and method.
+
 RED comes only from an assertion failure. xUnit and NUnit report any other
 exception as `Full.TypeName : message`, and MSTest as `Test method … threw
 exception:`, so those are errors, not RED; MSTest's assertion failures read
@@ -393,6 +407,38 @@ The base uses the current local dependency installation. Its location and
 lockfile hashes are recorded as setup evidence; this is not a historical
 dependency reconstruction. Production modules cannot be declared as harness
 overlays. A base import/setup failure is inconclusive and never RED.
+
+### What gate-code hands to Seal (TW203)
+
+`orca gate-code` runs the same replay against Git HEAD for the change's mapped
+tests. When HEAD fails by assertion and the current tree passes, Seal receives
+`evidence.red_green`, the record its TW203 rule reads:
+
+```json
+{
+  "red":   { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 1, "output": "AssertionError at tests/discount.test.js:3" },
+  "green": { "test": "tests/discount.test.js > [discount-correct] applies one-unit discount", "exit_code": 0, "output": "" }
+}
+```
+
+`test` is the test file and the executed assertion's name. `exit_code` is the
+runner's exit at HEAD and on the current tree. `output` names, for each failure
+of that test at HEAD, its error class and the test file line it failed at. The
+failure message is never sent: an assertion message quotes the actual and
+expected values, which can be any data the test touched. Only a failure whose
+class is an assertion class (AssertionError, AssertionFailedError,
+ComparisonFailure and the like) makes a record; a crash makes none, because a
+test path such as `tests/expected.test.js` could otherwise read as assertion
+text. A valid record lets Seal clear TW203. Without a valid replay no record
+is sent, and Orca's own B-prime rule keeps TW203 blocking whatever the test log
+says.
+
+Before sending the record, gate-code asks the installed Seal's
+`assessRegressionEvidence` whether it accepts it. A Seal without that function,
+or one that refuses the record, gets no record, and the verdict carries an
+advisory note that names the reason. The verdict file records
+`regression_evidence` (a valid replay) and `red_green_evidence` (the record was
+sent).
 
 ## Receipt consumption and compatibility
 
