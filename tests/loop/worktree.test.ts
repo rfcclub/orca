@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -42,19 +42,28 @@ describe('task worktrees', () => {
     } finally { r.clean(); }
   });
 
-  it('sees a same-size edit made in the same second as the commit, even when the snapshot starts a second later', async () => {
-    // Git skips re-reading a file whose stat matches its index entry unless the entry is "racy" (not older than
-    // the index file itself). A copied index with a fresh mtime made such an edit invisible to `git add -u`.
-    while (Date.now() % 1000 > 300) await new Promise(r => setTimeout(r, 20));
-    const r = repo();
+  it('sees a same-size edit whose stat matches its racy index entry (fixed timestamps)', async () => {
+    // Git skips re-reading a file whose stat matches its index entry unless the entry is "racy" (its mtime is not
+    // older than the index file's). Fixed timestamps make the main index racy for src/a.js; a copied index that
+    // got a fresh mtime made the edit invisible to `git add -u`. ctime is not settable, so the fixture repo ignores it.
+    const T = new Date(1_700_000_000_000);
+    const root = mkdtempSync(join(tmpdir(), 'orca-worktree-racy-'));
     try {
+      git(root, 'init', '-q', '-b', 'work/toy'); git(root, 'config', 'core.trustctime', 'false');
+      mkdirSync(join(root, 'src'));
+      const file = join(root, 'src/a.js'), index = join(root, '.git/index');
+      writeFileSync(file, 'export const a = 0;'); utimesSync(file, T, T);
+      git(root, 'add', '.'); git(root, '-c', 'user.name=f', '-c', 'user.email=f@example.invalid', 'commit', '-qm', 'base');
+      writeFileSync(file, 'export const a = 1;'); utimesSync(file, T, T);   // same size, same mtime as its entry
+      utimesSync(index, T, T);
+      expect(statSync(file).mtimeMs).toBe(T.getTime());
+      expect(statSync(index).mtimeMs).toBe(T.getTime());                  // entry mtime >= index mtime: racy
+      expect(git(root, 'ls-files', '--debug', 'src/a.js')).toMatch(new RegExp(`mtime: ${T.getTime() / 1000}:0[\\s\\S]*size: 19\\b`));
       const { createTaskWorktree } = await import(worktreePath);
-      writeFileSync(join(r.root, 'src/a.js'), 'export const a = 1;');          // same size as the committed text
-      await new Promise(done => setTimeout(done, 1100));
-      const wt = createTaskWorktree(r.root, 'toy', 'T1', owner());
+      const wt = createTaskWorktree(root, 'toy', 'T1', owner());
       expect(readFileSync(join(wt.path, 'src/a.js'), 'utf8')).toBe('export const a = 1;');
       wt.remove();
-    } finally { r.clean(); }
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('refuses, and keeps, a pre-existing branch it did not make', async () => {
