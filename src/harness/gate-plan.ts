@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
-import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict } from './types.js'
+import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict, type PlanJson } from './types.js'
+import { validatePlanGraph } from './plan-graph.js'
 import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-source.js'
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
 
@@ -117,6 +118,15 @@ export async function runGatePlan(opts: {
     throw new GatePlanError('plan artifact missing — the change needs plan.json or tasks.md')
   }
   const artifactText = readFileSync(join(opts.changeDir, artifact), 'utf-8')
+  if (artifact === 'plan.json') {
+    // A broken task graph never reaches the reviewer (#17): IDs, edges, cycles and file scope.
+    let parsed: unknown
+    try { parsed = JSON.parse(artifactText) } catch { parsed = undefined }
+    if (parsed && typeof parsed === 'object' && Array.isArray((parsed as PlanJson).tasks)) {
+      const graphErrors = validatePlanGraph(parsed as PlanJson)
+      if (graphErrors.length) throw new GatePlanError(`plan.json task graph is invalid: ${graphErrors.join('; ')}`)
+    }
+  }
 
   // Always regenerated from the approved intent; never read back as input.
   const harnessDir = join(opts.changeDir, '.harness')
