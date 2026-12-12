@@ -8,6 +8,8 @@ import { bunBinary } from '../verify/bun.js'
 import { pythonBinary } from '../verify/python.js'
 import { checkLinesByTest, GO_FRAMEWORK, goBinary } from '../verify/golang.js'
 import { MAVEN_FRAMEWORK, mavenBinary, testClassOf } from '../verify/maven.js'
+import { declaredClasses, declaresPartialType, DOTNET_FRAMEWORK, dotnetFilter, dotnetRunnerIdentity, evaluatedFrameworks,
+  testProjectOf } from '../verify/dotnet.js'
 
 /**
  * How Seal's mutation probe runs one task's test for this project's tdd.framework.
@@ -61,6 +63,39 @@ function pythonProbeArgs(python: string): string[] {
 /** Surefire prints the assertion's exception class at the start of the failure's stack. */
 const JUNIT_ASSERTION = /^\s*(?:\[ERROR\]\s+)?(?:org\.opentest4j\.AssertionFailedError|java\.lang\.AssertionError|org\.junit\.ComparisonFailure|junit\.framework\.(?:AssertionFailedError|ComparisonFailure))\b/m
 
+/**
+ * `dotnet test` prints each failed test's message under `Error Message:`. The adapters' own assertion failures
+ * start `Assert.Equal() Failure` (xUnit), `Expected: …` (NUnit) or `Assert.AreEqual failed.` (MSTest); an
+ * exception starts with its type (`System.InvalidOperationException : …`, or MSTest's `Test method … threw
+ * exception:`), and a compile error prints no `Error Message:` at all.
+ */
+export const DOTNET_ASSERTION = /^\s+Error Message:\r?\n\s+(?:Assert\.\w+\(\) Failure\b|(?:Assert|CollectionAssert|StringAssert)\.\w+ failed\.|Expected: )/m
+
+/**
+ * The .NET probe runs the classes the test file declares, in its test project, pinned to the one target framework
+ * MSBuild evaluates (a second framework's run could kill a mutation the first one missed), with build output in a
+ * temporary folder so nothing lands in the project's bin/ or obj/.
+ */
+function dotnetProbe(root: string, rel: string): ProbeRunner {
+  const source = readFileSync(join(root, rel), 'utf8')
+  if (declaresPartialType(source)) return { skip: `${basename(rel)} declares a partial type, so its tests could be another file's` }
+  const classes = declaredClasses(source).filter(c => !c.includes('+'))
+  if (classes.length === 0) return { skip: `${basename(rel)} declares no class` }
+  const project = testProjectOf(root, rel)
+  const { entry } = dotnetRunnerIdentity(root)
+  const env = { ...process.env, DOTNET_CLI_TELEMETRY_OPTOUT: '1', DOTNET_NOLOGO: '1', MSBUILDDISABLENODEREUSE: '1' }
+  const artifacts = join(mkdtempSync(join(tmpdir(), 'orca-probe-dotnet-')), 'artifacts')
+  const frameworks = evaluatedFrameworks(execFileSync(entry, ['msbuild', project, '-nologo', `-property:ArtifactsPath=${artifacts}`,
+    '-getProperty:TargetFramework', '-getProperty:TargetFrameworks'], { cwd: root, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000 }))
+  if (frameworks.length !== 1) return { skip: `${project} evaluates to ${frameworks.length ? frameworks.join(', ') : 'no'} target frameworks, not one` }
+  return {
+    run_command: [entry, ['test', project, '--nologo', '--framework', frameworks[0], '--artifacts-path', artifacts, '--filter', dotnetFilter(classes)]],
+    assertion_evidence: 'output-text',
+    failure_pattern: DOTNET_ASSERTION,
+    timeout_ms: 600_000,
+  }
+}
+
 export function probeRunner(root: string, testFile: string): ProbeRunner {
   const framework = frameworkOf(root)
   const rel = relative(realpathSync(root), realpathSync(testFile))
@@ -105,6 +140,8 @@ export function probeRunner(root: string, testFile: string): ProbeRunner {
           failure_pattern: JUNIT_ASSERTION,
           timeout_ms: 600_000,
         }
+      case DOTNET_FRAMEWORK:
+        return dotnetProbe(root, rel)
       default:
         return { skip: `tdd.framework ${framework} has no mutation-probe runner yet` }
     }
