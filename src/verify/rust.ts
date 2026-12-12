@@ -257,6 +257,7 @@ function casesOf(output: string, target: string): { cases: RustCase[]; result: T
   // has `Error: …` there, from std's Termination report, and no panic of its own.
   const returnedErr = new Set<string>();
   let section: string | null = null;
+  const sections = new Set<string>();
   let inBlock = false;
   let blocks = 0;
   const lines = output.split('\n');
@@ -280,9 +281,17 @@ function casesOf(output: string, target: string): { cases: RustCase[]; result: T
       cases.push({ target, name: status[1], status: status[2] === 'ok' ? 'passed' : status[2] === 'FAILED' ? 'failed' : 'ignored', failures: [] });
       continue;
     }
+    // Each failed test's output is printed once, after every status line. A header that names a test that did not
+    // fail, or one already printed, comes from test code, which could use it to move std's Err report elsewhere.
     const header = /^---- (\S+) stdout ----$/.exec(line);
-    if (header) { section = header[1]; continue; }
-    if (line === 'failures:') { section = null; continue; }
+    if (header) {
+      if (!cases.some(c => c.name === header[1] && c.status === 'failed') || sections.has(header[1])) {
+        throw new Error(`libtest's output section for ${header[1]} is not the one it prints for a failed test`);
+      }
+      sections.add(header[1]);
+      section = header[1];
+      continue;
+    }
     if (section !== null && line.startsWith('Error: ')) returnedErr.add(section);
     const panic = /^thread '([^']+)'(?: \(\d+\))? panicked at (\S+):$/.exec(line);
     if (panic) {
