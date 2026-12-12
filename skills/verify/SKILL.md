@@ -21,6 +21,8 @@ Check that all SHALL/MUST scenarios have passing tests, run the test suite, and 
 1. Map every SHALL/MUST scenario to a local test file in `.traceability.yaml`.
    Name the Vitest assertion with `[scenario-id]` or provide its exact full
    name through `assertion`. A physical assertion cannot cover multiple IDs.
+   Run `orca check-contract <name>` to see every obligation, its selected
+   test and all authoring diagnostics at once. It runs nothing and proves nothing.
 2. Run the full project tests and build and retain their real reporter output.
 3. Run `orca verify <name>`. The CLI executes the mapped assertions itself and
    writes `.orca-verify.json`; never write or alter that receipt by hand.
