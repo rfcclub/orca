@@ -16,7 +16,7 @@ interface ResolvedSpecSource extends SpecSourceBinding {
 const ISSUE_SOURCE = /^github:([\w.-]+\/[\w.-]+)#([1-9]\d*)$/;
 const LOCAL = 'local:spec.md';
 const heading = /^##[ \t]+Acceptance Criteria[ \t]*\r?$/;
-const criterion = /^- (AC-[1-9]\d*): WHEN (\S.*) THEN (\S.*)$/;
+const criterion = /^ {0,3}- (AC-[1-9]\d*): WHEN (\S.*) THEN (\S.*)$/;
 
 /** Preserve line positions, but let only Markdown outside literals define headings and metadata. */
 function visibleLines(lines: string[], keepCommentPrefix = false): string[] {
@@ -30,19 +30,40 @@ function visibleLines(lines: string[], keepCommentPrefix = false): string[] {
       }
       return '';
     }
+    if (!comment && keepCommentPrefix && line.includes('<!--') && line.slice(0, line.indexOf('<!--')).trim()) {
+      // An inline comment after visible text: keep the text on both sides of each closed comment.
+      let visible = '';
+      let rest = line;
+      for (let open = rest.indexOf('<!--'); open !== -1; open = rest.indexOf('<!--')) {
+        visible += rest.slice(0, open);
+        const close = rest.indexOf('-->', open + 4);
+        if (close === -1) {
+          comment = true;
+          return unindent(visible);
+        }
+        rest = rest.slice(close + 3);
+      }
+      return unindent(visible + rest);
+    }
     if (comment || line.includes('<!--')) {
+      // A line that opens with, or continues, a comment shows no metadata.
       const prefix = !comment && keepCommentPrefix ? line.slice(0, line.indexOf('<!--')) : '';
       const opened = line.lastIndexOf('<!--');
       const closed = line.lastIndexOf('-->');
       comment = opened > closed || (comment && opened === -1 && closed === -1);
-      return prefix;
+      return unindent(prefix);
     }
     if (mark) {
       fence = mark[1];
       return '';
     }
-    return line;
+    return unindent(line);
   });
+}
+
+/** CommonMark: up to three leading spaces keep a line ordinary Markdown; four make it code. */
+function unindent(line: string): string {
+  return line.replace(/^ {1,3}(?=\S)/, '');
 }
 
 function approvalSection(intent: string): string[] {
