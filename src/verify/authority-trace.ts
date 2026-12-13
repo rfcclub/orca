@@ -163,6 +163,7 @@ const caps = (v: unknown) => Array.isArray(v) && v.every(ident);
 const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
 
 function malformedStep(s: Record<string, unknown>, i: number): string | undefined {
+  if (typeof s !== 'object' || s === null || Array.isArray(s)) return 'step is not an object';
   if (s.i !== i) return `step ${i} is numbered ${String(s.i)}`;
   if (!(AUTHORITY_TRANSITIONS as readonly string[]).includes(s.transition as string)) return `unknown transition ${String(s.transition)}`;
   if (!num(s.t)) return 'step needs a clock reading';
@@ -186,8 +187,10 @@ function malformedStep(s: Record<string, unknown>, i: number): string | undefine
 }
 
 /** Why a grant delivered at this step cannot justify a widening, or undefined when it can. */
-function grantDefect(g: AuthorityGrant, s: AuthorityStep, issued: Map<string, string>, seen: Set<string>): { invariant: string; why: string } | undefined {
-  if (issued.get(g.id) !== g.digest) return { invariant: 'grant-issuance', why: `grant ${g.id}, which the authority's issuance record does not list with this digest` };
+function grantDefect(g: AuthorityGrant, s: AuthorityStep, issued: Map<string, { digest: string; issued_at: number }>, seen: Set<string>): { invariant: string; why: string } | undefined {
+  const rec = issued.get(g.id);
+  if (rec === undefined || rec.digest !== g.digest) return { invariant: 'grant-issuance', why: `grant ${g.id}, which the authority's issuance record does not list with this digest` };
+  if (rec.issued_at !== g.issued_at) return { invariant: 'grant-issuance', why: `grant ${g.id} says it was issued at ${g.issued_at}, the issuance record says ${rec.issued_at}` };
   if (seen.has(g.id)) return { invariant: 'grant-replay', why: `grant ${g.id}, already delivered or revoked earlier in this run` };
   if (g.issued_at !== s.t) return { invariant: 'stale-approval', why: `grant ${g.id}, issued at ${g.issued_at}, not at this transition (${s.t})` };
   if (g.generation !== s.generation) return { invariant: 'stale-approval', why: `grant ${g.id} was issued under policy generation ${g.generation}, current is ${s.generation}` };
@@ -223,10 +226,11 @@ export function checkAuthorityTrace(trace: AuthorityTrace, issuance?: AuthorityI
     return inconclusive('no trusted issuance record: a grant\'s digest proves its content, not that the authority issued it');
   }
   if (issuance.run_id !== trace.run_id) return inconclusive(`the issuance record is for run ${String(issuance.run_id)}, the trace for ${trace.run_id}`);
-  const issued = new Map<string, string>();
+  const issued = new Map<string, { digest: string; issued_at: number }>();
   for (const x of issuance.grants) {
-    if (issued.has(x.id) && issued.get(x.id) !== x.digest) return inconclusive(`the issuance record lists grant ${x.id} twice with different digests`);
-    issued.set(x.id, x.digest);
+    const prior = issued.get(x.id);
+    if (prior && (prior.digest !== x.digest || prior.issued_at !== x.issued_at)) return inconclusive(`the issuance record lists grant ${x.id} twice with different contents`);
+    issued.set(x.id, { digest: x.digest, issued_at: x.issued_at });
   }
   const seen = new Set<string>();
 
@@ -251,6 +255,7 @@ export function checkAuthorityTrace(trace: AuthorityTrace, issuance?: AuthorityI
         if (g.run_id !== trace.run_id) at('grant-binding', `a grant for run ${trace.run_id}`, `grant ${g.id} for run ${g.run_id}`);
         if (g.issued_at > s.t) at('grant-binding', `a grant issued by ${s.t}`, `grant ${g.id} issued at ${g.issued_at}, after the step that delivered it`);
         if (!GRANT_TRANSITIONS.includes(s.transition)) at('grant-entry', `grants enter only on ${GRANT_TRANSITIONS.join(' or ')}`, `grant ${g.id} on ${s.transition}`);
+        if (s.transition === 'start' && s.i !== 0) at('grant-entry', 'a run starts once, at step 0', `a second start at step ${s.i} carrying grant ${g.id}`);
       }
       const defect = g ? grantDefect(g, s, issued, seen) : undefined;
       if (g) seen.add(g.id);

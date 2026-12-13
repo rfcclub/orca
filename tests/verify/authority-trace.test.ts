@@ -262,6 +262,22 @@ describe('authority monotonicity: lifecycle oracle (#8 P0)', () => {
     expect(checkAuthorityTrace(trace, { ...issuance, grants: issuance.grants.slice(0, 1) }).violation).toMatchObject({ invariant: 'grant-issuance', step: 1 });
   });
 
+  it('AT-017 the issuance record binds the issue time too, a run starts once, and a null step is unreadable', () => {
+    const { trace, issuance } = harness(undefined, [grantOf('net:mock.local')]);
+    const id = trace.steps[1].grant!.id;
+    const shifted = { ...issuance, grants: issuance.grants.map(x => x.id === id ? { ...x, issued_at: 999 } : x) };
+    expect(checkAuthorityTrace(trace, shifted).violation).toMatchObject({ invariant: 'grant-issuance', step: 1 });
+
+    const restart = structuredClone(trace);
+    restart.steps[1].transition = 'start';
+    expect(checkAuthorityTrace(rehash(restart), issuance).violation).toMatchObject({ invariant: 'grant-entry', step: 1 });
+
+    const nul = structuredClone(trace);
+    (nul.steps as unknown[])[1] = null;
+    expect(() => checkAuthorityTrace(nul, issuance)).not.toThrow();
+    expect(checkAuthorityTrace(nul, issuance).verdict).toBe('INCONCLUSIVE');
+  });
+
   it('AT-012 a grant does not override a deny rule', () => {
     const commands: AuthorityCommand[] = [{ op: 'narrow', cap: cap('net:mock.local') }, grantOf('net:mock.local')];
     expect(run(undefined, commands).verdict).toBe('PASS');

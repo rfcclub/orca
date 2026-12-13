@@ -222,6 +222,17 @@ describe('reviewer input manifests (#8 P1)', () => {
     expect(['INCONCLUSIVE', 'BLOCKED']).toContain(checkReviewManifest(nul.manifest, nul.expect).verdict);
   });
 
+  it('RM-014 item ids are looked up as own keys only, and contents must be bytes', () => {
+    const proto = fixture();
+    item(proto.manifest, 'i1').id = '__proto__';
+    expect(() => checkReviewManifest(proto.manifest, proto.expect)).not.toThrow();
+    expect(checkReviewManifest(proto.manifest, proto.expect).gaps).toContainEqual(expect.objectContaining({ check: 'undelivered', item: '__proto__' }));
+
+    const notBytes = fixture();
+    (notBytes.expect.contents as Record<string, unknown>).i1 = 42;
+    expect(checkReviewManifest(notBytes.manifest, notBytes.expect).failures).toContainEqual(expect.objectContaining({ check: 'content-binding', item: 'i1' }));
+  });
+
   it('RM-009 an output the policy does not care about may be left out', () => {
     const { manifest, expect: e } = fixture();
     manifest.items = manifest.items.filter(i => i.id !== 'i1');

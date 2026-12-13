@@ -22,8 +22,8 @@ A grant may enter only on a `start` or `grant` step (`GRANT_TRANSITIONS`), must 
 |---|---|
 | `evidence-binding` | a step's `before` or `after` hash does not recompute |
 | `grant-binding` | a grant's digest does not match, it is for another run, or it claims to be issued after the step |
-| `grant-entry` | a grant appears on a step that is not `start` or `grant` |
-| `grant-issuance` | the grant is not in the issuance record, or the record holds a different digest or issue time |
+| `grant-entry` | a grant appears on a step that is not `start` or `grant`, or a second `start` appears after step 0 |
+| `grant-issuance` | the grant is not in the issuance record, or the record holds a different digest or a different issue time |
 | `grant-replay` | a grant id is delivered a second time, or after its revoke |
 | `snapshot-binding` | a restore hands back bytes no checkpoint in this run took |
 | `deny-wins` | a denied capability lands, by probe or by effect |

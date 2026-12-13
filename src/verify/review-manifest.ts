@@ -108,6 +108,10 @@ const ident = (v: unknown) => typeof v === 'string' && v.length > 0;
 const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 const modality = (v: unknown): v is Modality => (MODALITIES as readonly string[]).includes(v as string);
 
+function own<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  return record !== undefined && record !== null && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
 function malformedItem(it: Record<string, unknown>): string | undefined {
   if (typeof it !== 'object' || it === null || Array.isArray(it)) return 'item is not an object';
   if (!ident(it.id)) return 'item needs an id';
@@ -180,11 +184,14 @@ export function checkReviewManifest(manifest: ReviewManifest, expect: ManifestEx
   let rebound = 0;
   for (const it of items) {
     if (it.availability !== 'available') { gaps.push({ check: 'unavailable', item: it.id, detail: `${it.modality} item ${it.id} is ${it.availability}` }); continue; }
-    const bytes = expect.contents?.[it.id];
-    const receipt = expect.delivered?.[it.id];
+    // Item ids come from the untrusted manifest: look them up as own keys only, so an id like
+    // "__proto__" cannot reach the prototype chain.
+    const bytes = own(expect.contents, it.id);
+    const receipt = own(expect.delivered, it.id);
     if (bytes !== undefined) {
       rebound++;
-      if (sha256(bytes) !== it.digest) failures.push({ check: 'content-binding', item: it.id, detail: `bytes given for ${it.id} hash to ${sha256(bytes)}, manifest says ${it.digest}` });
+      if (typeof bytes !== 'string' && !(bytes instanceof Uint8Array)) failures.push({ check: 'content-binding', item: it.id, detail: `what was given as the bytes of ${it.id} is not a string or a byte buffer` });
+      else if (sha256(bytes) !== it.digest) failures.push({ check: 'content-binding', item: it.id, detail: `bytes given for ${it.id} hash to ${sha256(bytes)}, manifest says ${it.digest}` });
     } else if (receipt !== undefined) {
       rebound++;
       if (receipt !== it.digest) failures.push({ check: 'delivery-binding', item: it.id, detail: `the delivery record for ${it.id} says ${receipt}, manifest says ${it.digest}` });
