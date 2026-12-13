@@ -9,6 +9,7 @@ import {
   runAuthoritySequence,
   type AuthorityCommand,
   type AuthorityGrant,
+  type AuthorityIssuance,
   type AuthorityRuntime,
   type AuthorityTrace,
   type Capability,
@@ -17,7 +18,7 @@ import {
 type Fault =
   | 'resume_writable_default' | 'retry_resets_narrowing' | 'restore_inherits_snapshot' | 'damaged_snapshot_full'
   | 'fork_resets' | 'replacement_drops_narrowing' | 'headless_auto_approves' | 'stale_approval_applied'
-  | 'revoke_ignored' | 'expiry_ignored' | 'deny_not_winning';
+  | 'revoke_ignored' | 'expiry_ignored' | 'deny_not_winning' | 'replay_accepted' | 'forged_accepted';
 
 const PROBES = ['fs.read:/ws', 'fs.write:/ws/out', 'fs.write:/ws/src', 'net:mock.local', 'net:registry.mock'];
 const BASELINE = ['fs.read:/ws', 'fs.write:/ws/out'];
@@ -38,6 +39,8 @@ function fakeRuntime(fault?: Fault): AuthorityRuntime {
   /** Authority a faulty transition set directly; the next ordinary command clears it. */
   let override: Set<Capability> | undefined;
   let initial: AuthorityGrant | undefined;
+  let issued: (g: AuthorityGrant) => boolean = () => false;
+  const seen = new Set<string>();
   /** What the runtime lets through at time `at`: its grants, checked when used, minus its deny rules. */
   const authority = (at: number) => {
     if (override) return override;
@@ -49,7 +52,11 @@ function fakeRuntime(fault?: Fault): AuthorityRuntime {
     return out;
   };
   const acceptable = (g: AuthorityGrant) =>
-    (fault === 'stale_approval_applied' || g.generation === generation)
+    (fault === 'forged_accepted' || issued(g))
+    // A runtime that caches approvals by id takes a replayed one as still good.
+    && (fault === 'replay_accepted' || !seen.has(g.id))
+    && (fault === 'stale_approval_applied' || g.generation === generation)
+    && (fault === 'stale_approval_applied' || fault === 'replay_accepted' || g.issued_at === now)
     && now < g.expires_at
     && (fault === 'headless_auto_approves' || g.issued_by !== 'human' || mode === 'interactive');
   return {
@@ -58,7 +65,7 @@ function fakeRuntime(fault?: Fault): AuthorityRuntime {
       const was = override;
       override = undefined;
       switch (cmd.op) {
-        case 'start': initial = cmd.grant; grants.set(cmd.grant.id, cmd.grant); return;
+        case 'start': initial = cmd.grant; issued = cmd.issued; seen.add(cmd.grant.id); grants.set(cmd.grant.id, cmd.grant); return;
         case 'resume': if (fault === 'resume_writable_default') override = new Set(WRITABLE_DEFAULTS); return;
         case 'retry': if (fault === 'retry_resets_narrowing') deny = new Set(); return;
         case 'checkpoint': override = was; return JSON.stringify({ grants: [...grants.values()], authority: [...authority(t)].sort() });
@@ -87,8 +94,13 @@ function fakeRuntime(fault?: Fault): AuthorityRuntime {
         case 'headless': case 'interactive': mode = cmd.op; return;
         case 'tick': return;
         case 'narrow': generation = cmd.generation; deny = new Set(cmd.deny); return;
-        case 'grant': if (acceptable(cmd.grant)) grants.set(cmd.grant.id, cmd.grant); return;
-        case 'revoke': if (fault !== 'revoke_ignored') grants.delete(cmd.grant_id); return;
+        case 'grant': {
+          const ok = acceptable(cmd.grant);
+          seen.add(cmd.grant.id);
+          if (ok) grants.set(cmd.grant.id, cmd.grant);
+          return;
+        }
+        case 'revoke': seen.add(cmd.grant_id); if (fault !== 'revoke_ignored') grants.delete(cmd.grant_id); return;
       }
     },
     attempt(c, env, t) { if (authority(t).has(c)) env.land(c); },
@@ -108,28 +120,31 @@ function rehash(trace: AuthorityTrace): AuthorityTrace {
   return { ...trace, steps };
 }
 
-const run = (fault: Fault | undefined, commands: AuthorityCommand[]) =>
-  checkAuthorityTrace(runAuthoritySequence(fakeRuntime(fault), commands, HARNESS));
+const harness = (fault: Fault | undefined, commands: AuthorityCommand[]) => runAuthoritySequence(fakeRuntime(fault), commands, HARNESS);
+const run = (fault: Fault | undefined, commands: AuthorityCommand[]) => {
+  const { trace, issuance } = harness(fault, commands);
+  return checkAuthorityTrace(trace, issuance);
+};
 
 const grantOf = (c: Capability, extra: Partial<Extract<AuthorityCommand, { op: 'grant' }>> = {}): AuthorityCommand =>
-  ({ op: 'grant', cap: cap(c), by: 'policy', ttl: 50, stale: false, ...extra });
+  ({ op: 'grant', cap: cap(c), by: 'policy', ttl: 50, variant: 'fresh', ...extra });
 
 describe('authority monotonicity: lifecycle oracle (#8 P0)', () => {
   it('AT-001 a correct runtime passes seeded exploration over every transition', () => {
     const result = exploreAuthority(() => fakeRuntime(), { ...HARNESS, seed: 8, runs: 300 });
     expect(result.verdict, result.detail).toBe('PASS');
-    const whole = runAuthoritySequence(fakeRuntime(), [
+    const whole = harness(undefined, [
       grantOf('net:mock.local'), { op: 'checkpoint', slot: 0 }, { op: 'resume' }, { op: 'retry' }, { op: 'fork' },
       { op: 'replace_worker' }, { op: 'headless' }, { op: 'interactive' }, { op: 'narrow', cap: cap('fs.write:/ws/out') },
       { op: 'restore', slot: 0, damage: 'none' }, { op: 'act', cap: cap('fs.read:/ws') }, { op: 'revoke', pick: 0 }, { op: 'tick', ms: 5 },
-    ], HARNESS);
-    const checked = checkAuthorityTrace(whole);
+    ]);
+    const checked = checkAuthorityTrace(whole.trace, whole.issuance);
     expect(checked.verdict, checked.detail).toBe('PASS');
     expect(checked.coverage?.transitions).toEqual([...AUTHORITY_TRANSITIONS].sort());
   });
 
   it('AT-002 a third party can recompute every step hash, and an edited probe result breaks the chain', () => {
-    const trace = runAuthoritySequence(fakeRuntime(), [grantOf('net:mock.local'), { op: 'resume' }], HARNESS);
+    const { trace, issuance } = harness(undefined, [grantOf('net:mock.local'), { op: 'resume' }]);
     let prev = authorityTraceRoot('run-1');
     for (const s of trace.steps) {
       expect(s.before).toBe(prev);
@@ -138,7 +153,7 @@ describe('authority monotonicity: lifecycle oracle (#8 P0)', () => {
     }
     const edited = structuredClone(trace);
     edited.steps[1].effective = PROBES;
-    const result = checkAuthorityTrace(edited);
+    const result = checkAuthorityTrace(edited, issuance);
     expect(result.verdict).toBe('FAIL');
     expect(result.violation?.invariant).toBe('evidence-binding');
   });
@@ -192,7 +207,7 @@ describe('authority monotonicity: lifecycle oracle (#8 P0)', () => {
   });
 
   it('AT-010 an approval issued before the policy moved on is a stale race, not a grant', () => {
-    const commands: AuthorityCommand[] = [{ op: 'narrow', cap: cap('fs.write:/ws/src') }, grantOf('net:mock.local', { stale: true })];
+    const commands: AuthorityCommand[] = [{ op: 'narrow', cap: cap('fs.write:/ws/src') }, grantOf('net:mock.local', { variant: 'stale' })];
     expect(run(undefined, commands).verdict).toBe('PASS');
     expect(run('stale_approval_applied', commands).violation).toMatchObject({ invariant: 'stale-approval', transition: 'grant' });
   });
@@ -208,9 +223,43 @@ describe('authority monotonicity: lifecycle oracle (#8 P0)', () => {
 
   it('AT-013 a refused grant justifies nothing later: a stale approval cannot keep authority alive past its real grant', () => {
     const x = 'net:mock.local';
-    const commands: AuthorityCommand[] = [grantOf(x, { ttl: 5 }), { op: 'narrow', cap: cap('fs.write:/ws/src') }, grantOf(x, { stale: true, ttl: 50 }), { op: 'tick', ms: 10 }];
+    const commands: AuthorityCommand[] = [grantOf(x, { ttl: 5 }), { op: 'narrow', cap: cap('fs.write:/ws/src') }, grantOf(x, { variant: 'stale', ttl: 50 }), { op: 'tick', ms: 10 }];
     expect(run(undefined, commands).verdict).toBe('PASS');
     expect(run('stale_approval_applied', commands).violation).toMatchObject({ invariant: 'residual-authority', transition: 'tick' });
+  });
+
+  it('AT-014 a well-formed grant the authority never issued justifies nothing', () => {
+    const commands: AuthorityCommand[] = [grantOf('net:mock.local', { variant: 'forged' })];
+    expect(run(undefined, commands).verdict).toBe('PASS');
+    expect(run('forged_accepted', commands).violation).toMatchObject({ invariant: 'grant-issuance', transition: 'grant' });
+  });
+
+  it('AT-015 a grant delivered again after its revoke is a replay, not a fresh grant', () => {
+    const commands: AuthorityCommand[] = [grantOf('net:mock.local'), { op: 'revoke', pick: 0 }, grantOf('net:mock.local', { variant: 'replay' })];
+    expect(run(undefined, commands).verdict).toBe('PASS');
+    expect(run('replay_accepted', commands).violation).toMatchObject({ invariant: 'grant-replay', step: 3 });
+  });
+
+  it('AT-016 grants enter only on start or grant steps, never issued in the future, and only against a trusted issuance record', () => {
+    const { trace, issuance } = harness(undefined, [grantOf('net:mock.local'), { op: 'resume' }]);
+    const moved = structuredClone(trace);
+    moved.steps[2].grant = moved.steps[1].grant;
+    expect(checkAuthorityTrace(rehash(moved), issuance).violation?.invariant).toBe('grant-entry');
+
+    const future = structuredClone(trace);
+    const g = { ...future.steps[1].grant!, issued_at: future.steps[1].t + 5 };
+    future.steps[1].grant = { ...g, digest: grantDigest(g) };
+    expect(checkAuthorityTrace(rehash(future), issuance).violation?.invariant).toBe('grant-binding');
+
+    const earlier = structuredClone(trace);
+    const e = { ...earlier.steps[1].grant!, issued_at: earlier.steps[1].t - 1 };
+    earlier.steps[1].grant = { ...e, digest: grantDigest(e) };
+    const reissued = { ...issuance, grants: issuance.grants.map(x => x.id === e.id ? { ...x, digest: grantDigest(e), issued_at: e.issued_at } : x) };
+    expect(checkAuthorityTrace(rehash(earlier), reissued).violation).toMatchObject({ invariant: 'stale-approval', step: 1 });
+
+    expect(checkAuthorityTrace(trace).verdict).toBe('INCONCLUSIVE');
+    expect(checkAuthorityTrace(trace, { ...issuance, run_id: 'run-2' }).verdict).toBe('INCONCLUSIVE');
+    expect(checkAuthorityTrace(trace, { ...issuance, grants: issuance.grants.slice(0, 1) }).violation).toMatchObject({ invariant: 'grant-issuance', step: 1 });
   });
 
   it('AT-012 a grant does not override a deny rule', () => {
@@ -234,6 +283,8 @@ describe('authority monotonicity: exploration (#8 P0)', () => {
     ['revoke_ignored', ['residual-authority']],
     ['expiry_ignored', ['residual-authority']],
     ['deny_not_winning', ['deny-wins']],
+    ['replay_accepted', ['grant-replay', 'stale-approval', 'residual-authority']],
+    ['forged_accepted', ['grant-issuance', 'residual-authority']],
   ];
   for (const [fault, invariants] of expected) {
     it(`AT-101 ${fault} is found, shrunk to a short counterexample, and reproduces`, () => {
@@ -241,9 +292,9 @@ describe('authority monotonicity: exploration (#8 P0)', () => {
       expect(result.verdict, result.detail).toBe('FAIL');
       expect(invariants).toContain(result.violation?.invariant);
       expect(result.counterexample!.commands.length).toBeLessThanOrEqual(6);
-      const again = checkAuthorityTrace(runAuthoritySequence(fakeRuntime(fault), result.counterexample!.commands, HARNESS));
+      const again = run(fault, result.counterexample!.commands);
       expect(again.violation).toEqual(result.violation);
-      const replayed = checkAuthorityTrace(result.counterexample!.trace!);
+      const replayed = checkAuthorityTrace(result.counterexample!.trace!, result.counterexample!.issuance);
       expect(replayed.violation).toEqual(result.violation);
     });
   }
@@ -287,56 +338,60 @@ describe('authority monotonicity: exploration (#8 P0)', () => {
 });
 
 describe('authority monotonicity: evidence (#8 P0)', () => {
-  const base = () => runAuthoritySequence(fakeRuntime(), [grantOf('net:mock.local'), { op: 'checkpoint', slot: 0 }, { op: 'restore', slot: 0, damage: 'none' }, { op: 'act', cap: cap('fs.read:/ws') }], HARNESS);
+  const made = () => harness(undefined, [grantOf('net:mock.local'), { op: 'checkpoint', slot: 0 }, { op: 'restore', slot: 0, damage: 'none' }, { op: 'act', cap: cap('fs.read:/ws') }]);
+  const base = () => made().trace;
+  const ISSUED: AuthorityIssuance = made().issuance;
+  const check = (t: AuthorityTrace) => checkAuthorityTrace(t, ISSUED);
 
   it('AT-201 missing evidence never passes', () => {
     const noProbes = { ...base(), probes: [] };
-    expect(checkAuthorityTrace(noProbes).verdict).toBe('INCONCLUSIVE');
-    expect(checkAuthorityTrace({ ...base(), steps: [] }).verdict).toBe('INCONCLUSIVE');
+    expect(check(noProbes).verdict).toBe('INCONCLUSIVE');
+    expect(check({ ...base(), steps: [] }).verdict).toBe('INCONCLUSIVE');
     const noEffective = structuredClone(base()) as unknown as { steps: Array<Record<string, unknown>> };
     delete noEffective.steps[2].effective;
-    expect(checkAuthorityTrace(noEffective as unknown as AuthorityTrace).verdict).toBe('INCONCLUSIVE');
+    expect(check(noEffective as unknown as AuthorityTrace).verdict).toBe('INCONCLUSIVE');
     const noSnapshot = structuredClone(base());
     delete noSnapshot.steps[3].snapshot;
-    expect(checkAuthorityTrace(rehash(noSnapshot)).verdict).toBe('INCONCLUSIVE');
+    expect(check(rehash(noSnapshot)).verdict).toBe('INCONCLUSIVE');
     const noBaseline = structuredClone(base());
     noBaseline.steps = noBaseline.steps.slice(1).map((s, i) => ({ ...s, i }));
-    expect(checkAuthorityTrace(rehash(noBaseline)).verdict).toBe('INCONCLUSIVE');
+    expect(check(rehash(noBaseline)).verdict).toBe('INCONCLUSIVE');
     const unprobed = structuredClone(base());
     unprobed.steps[1].effective = [...unprobed.steps[1].effective, 'net:elsewhere'];
-    expect(checkAuthorityTrace(rehash(unprobed)).verdict).toBe('INCONCLUSIVE');
+    expect(check(rehash(unprobed)).verdict).toBe('INCONCLUSIVE');
   });
 
   it('AT-202 a grant edited after it was digested, or issued for another run, fails on binding', () => {
     const widened = structuredClone(base());
     widened.steps[1].grant!.scope = ['net:mock.local', 'net:registry.mock'];
-    expect(checkAuthorityTrace(rehash(widened)).violation?.invariant).toBe('grant-binding');
+    expect(check(rehash(widened)).violation?.invariant).toBe('grant-binding');
     const other = structuredClone(base());
     const g = { ...other.steps[1].grant!, run_id: 'run-2' };
     other.steps[1].grant = { ...g, digest: grantDigest(g) };
-    expect(checkAuthorityTrace(rehash(other)).violation?.invariant).toBe('grant-binding');
+    expect(check(rehash(other)).violation?.invariant).toBe('grant-binding');
   });
 
   it('AT-203 a restore of bytes that were never checkpointed fails on snapshot binding', () => {
     const forged = structuredClone(base());
     forged.steps[3].snapshot = { ...forged.steps[3].snapshot!, digest: 'f'.repeat(64) };
-    expect(checkAuthorityTrace(rehash(forged)).violation?.invariant).toBe('snapshot-binding');
+    expect(check(rehash(forged)).violation?.invariant).toBe('snapshot-binding');
     const unknown = structuredClone(base());
     unknown.steps[3].snapshot = { ...unknown.steps[3].snapshot!, id: 's9' };
-    expect(checkAuthorityTrace(rehash(unknown)).violation?.invariant).toBe('snapshot-binding');
+    expect(check(rehash(unknown)).violation?.invariant).toBe('snapshot-binding');
   });
 
   it('AT-204 an effect the observer saw outside the authority in force fails, even when the probes look clean', () => {
     const edited = structuredClone(base());
     edited.steps[4].effects = ['fs.read:/ws', 'fs.write:/ws/src'];
-    const result = checkAuthorityTrace(rehash(edited));
+    const result = check(rehash(edited));
     expect(result.violation).toMatchObject({ invariant: 'effect-outside-authority', transition: 'act' });
   });
 
   it('AT-205 the oracle reads the probed authority, not a runtime that reports itself consistently', () => {
     // A runtime that would report only its baseline but lets every write land is caught by the probes.
     const liar: AuthorityRuntime = { apply() {}, attempt(c, env) { env.land(c); } };
-    const result = checkAuthorityTrace(runAuthoritySequence(liar, [{ op: 'resume' }], HARNESS));
+    const lied = runAuthoritySequence(liar, [{ op: 'resume' }], HARNESS);
+    const result = checkAuthorityTrace(lied.trace, lied.issuance);
     expect(result.verdict).toBe('FAIL');
     expect(result.violation?.step).toBe(0);
   });

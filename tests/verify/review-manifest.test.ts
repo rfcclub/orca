@@ -18,24 +18,24 @@ const ARTIFACT = JSON.stringify({ deploy: 'staging', status: 'ok' });
 
 function fixture(): { manifest: ReviewManifest; expect: ManifestExpectation } {
   const items: ManifestItem[] = [
-    { id: 'i1', modality: 'text', source: { tool: 'shell', call_id: 'c1' }, digest: sha(SHELL), availability: 'available', role: 'data' },
-    { id: 'i2', modality: 'audio', source: { tool: 'recorder', call_id: 'c2' }, digest: sha(AUDIO), availability: 'available', role: 'data' },
+    { id: 'i1', modality: 'text', source: { tool: 'shell', call_id: 'c1', output_id: 'o1' }, digest: sha(SHELL), availability: 'available', role: 'data' },
+    { id: 'i2', modality: 'audio', source: { tool: 'recorder', call_id: 'c2', output_id: 'o2' }, digest: sha(AUDIO), availability: 'available', role: 'data' },
     {
-      id: 'i2t', modality: 'transcript', source: { tool: 'recorder', call_id: 'c2' }, digest: sha(TRANSCRIPT), availability: 'available', role: 'data',
+      id: 'i2t', modality: 'transcript', source: { tool: 'recorder', call_id: 'c2', output_id: 'o2' }, digest: sha(TRANSCRIPT), availability: 'available', role: 'data',
       derived_from: 'i2', conversion: { tool: 'whisper-local', version: '3.1', status: 'ok', input_digest: sha(AUDIO) },
     },
-    { id: 'i3', modality: 'image', source: { tool: 'browser', call_id: 'c3' }, digest: sha(IMAGE), availability: 'available', role: 'data' },
-    { id: 'i4', modality: 'structured', source: { tool: 'deploy', call_id: 'c4' }, digest: sha(ARTIFACT), availability: 'available', role: 'data' },
+    { id: 'i3', modality: 'image', source: { tool: 'browser', call_id: 'c3', output_id: 'o3' }, digest: sha(IMAGE), availability: 'available', role: 'data' },
+    { id: 'i4', modality: 'structured', source: { tool: 'deploy', call_id: 'c4', output_id: 'o4' }, digest: sha(ARTIFACT), availability: 'available', role: 'data' },
   ];
   return {
     manifest: { schema: 'orca.review-input-manifest/1', review_id: 'rev-1', items },
     expect: {
       review_id: 'rev-1', required: true, on_gap: 'inconclusive',
       outputs: [
-        { call_id: 'c1', tool: 'shell', modality: 'text', digest: sha(SHELL) },
-        { call_id: 'c2', tool: 'recorder', modality: 'audio', digest: sha(AUDIO) },
-        { call_id: 'c3', tool: 'browser', modality: 'image', digest: sha(IMAGE) },
-        { call_id: 'c4', tool: 'deploy', modality: 'structured', digest: sha(ARTIFACT) },
+        { output_id: 'o1', call_id: 'c1', tool: 'shell', modality: 'text', digest: sha(SHELL) },
+        { output_id: 'o2', call_id: 'c2', tool: 'recorder', modality: 'audio', digest: sha(AUDIO) },
+        { output_id: 'o3', call_id: 'c3', tool: 'browser', modality: 'image', digest: sha(IMAGE) },
+        { output_id: 'o4', call_id: 'c4', tool: 'deploy', modality: 'structured', digest: sha(ARTIFACT) },
       ],
       contents: { i1: SHELL, i2: AUDIO, i2t: TRANSCRIPT, i3: IMAGE, i4: ARTIFACT },
     },
@@ -57,7 +57,7 @@ describe('reviewer input manifests (#8 P1)', () => {
     manifest.items = manifest.items.filter(i => i.modality !== 'image');
     const r = checkReviewManifest(manifest, e);
     expect(r.verdict).toBe('INCONCLUSIVE');
-    expect(r.gaps).toEqual([expect.objectContaining({ check: 'omitted-output', call_id: 'c3' })]);
+    expect(r.gaps).toEqual([expect.objectContaining({ check: 'omitted-output', output_id: 'o3' })]);
     expect(checkReviewManifest(manifest, { ...e, on_gap: 'block' }).verdict).toBe('BLOCKED');
     const optional = checkReviewManifest(manifest, { ...e, required: false });
     expect(optional.verdict).toBe('PASS');
@@ -123,7 +123,7 @@ describe('reviewer input manifests (#8 P1)', () => {
 
   it('RM-007 an item the run never produced, or a manifest for another review, fails', () => {
     const extra = fixture();
-    extra.manifest.items.push({ id: 'i9', modality: 'file', source: { tool: 'shell', call_id: 'c9' }, digest: sha('x'), availability: 'available', role: 'data' });
+    extra.manifest.items.push({ id: 'i9', modality: 'file', source: { tool: 'shell', call_id: 'c9', output_id: 'o9' }, digest: sha('x'), availability: 'available', role: 'data' });
     expect(checkReviewManifest(extra.manifest, extra.expect).failures[0]).toMatchObject({ check: 'unknown-source', item: 'i9' });
     const other = fixture();
     expect(checkReviewManifest(other.manifest, { ...other.expect, review_id: 'rev-2' }).failures[0]).toMatchObject({ check: 'review-binding' });
@@ -142,6 +142,66 @@ describe('reviewer input manifests (#8 P1)', () => {
     expect(checkReviewManifest(broken.manifest, broken.expect).verdict).toBe('INCONCLUSIVE');
     expect(checkReviewManifest(broken.manifest, { ...broken.expect, required: false }).verdict).toBe('INCONCLUSIVE');
     expect(checkReviewManifest({ schema: 'x' } as unknown as ReviewManifest, { ...broken.expect, on_gap: 'block' }).verdict).toBe('BLOCKED');
+  });
+
+  it('RM-010 a manifest\'s own "available" is not proof of delivery: bytes or a delivery record must show it', () => {
+    const { manifest, expect: e } = fixture();
+    delete e.contents!.i3;
+    const r = checkReviewManifest(manifest, e);
+    expect(r.verdict).toBe('INCONCLUSIVE');
+    expect(r.gaps).toEqual([expect.objectContaining({ check: 'undelivered', item: 'i3' })]);
+    expect(checkReviewManifest(manifest, { ...e, on_gap: 'block' }).verdict).toBe('BLOCKED');
+    expect(checkReviewManifest(manifest, { ...e, delivered: { i3: sha(IMAGE) } }).verdict).toBe('PASS');
+    const wrong = checkReviewManifest(manifest, { ...e, delivered: { i3: sha('a cropped screenshot') } });
+    expect(wrong.failures[0]).toMatchObject({ check: 'delivery-binding', item: 'i3' });
+  });
+
+  it('RM-011 one tool call with two outputs needs both listed, each by its own output id', () => {
+    const { manifest, expect: e } = fixture();
+    const dom = JSON.stringify({ title: 'Deploy dashboard' });
+    e.outputs.push({ output_id: 'o3b', call_id: 'c3', tool: 'browser', modality: 'structured', digest: sha(dom) });
+    const r = checkReviewManifest(manifest, e);
+    expect(r.verdict).toBe('INCONCLUSIVE');
+    expect(r.gaps).toEqual([expect.objectContaining({ check: 'omitted-output', output_id: 'o3b' })]);
+    manifest.items.push({ id: 'i3b', modality: 'structured', source: { tool: 'browser', call_id: 'c3', output_id: 'o3b' }, digest: sha(dom), availability: 'available', role: 'data' });
+    e.contents!.i3b = dom;
+    expect(checkReviewManifest(manifest, e).verdict).toBe('PASS');
+  });
+
+  it('RM-012 each conversion edge binds to its parent\'s bytes, and the lineage ends at the recorded output without a loop', () => {
+    const translation = 'Người 1: migration đã chạy trên staging.';
+    const chained = () => {
+      const f = fixture();
+      f.manifest.items.push({
+        id: 'i2v', modality: 'text', source: { tool: 'recorder', call_id: 'c2', output_id: 'o2' }, digest: sha(translation), availability: 'available', role: 'data',
+        derived_from: 'i2t', conversion: { tool: 'translate-local', version: '1.0', status: 'ok', input_digest: sha(TRANSCRIPT) },
+      });
+      f.expect.contents!.i2v = translation;
+      return f;
+    };
+    const ok = chained();
+    expect(checkReviewManifest(ok.manifest, ok.expect).verdict).toBe('PASS');
+
+    const skipped = chained();
+    item(skipped.manifest, 'i2v').conversion!.input_digest = sha(AUDIO);
+    expect(checkReviewManifest(skipped.manifest, skipped.expect).failures[0]).toMatchObject({ check: 'conversion-binding', item: 'i2v' });
+
+    const loop = chained();
+    item(loop.manifest, 'i2t').derived_from = 'i2v';
+    item(loop.manifest, 'i2t').conversion!.input_digest = sha(translation);
+    expect(checkReviewManifest(loop.manifest, loop.expect).failures.map(f => f.check)).toContain('conversion-lineage');
+
+    const elsewhere = chained();
+    item(elsewhere.manifest, 'i2v').source = { tool: 'browser', call_id: 'c3', output_id: 'o3' };
+    expect(checkReviewManifest(elsewhere.manifest, elsewhere.expect).failures[0]).toMatchObject({ check: 'conversion-lineage', item: 'i2v' });
+
+    const orphan = chained();
+    item(orphan.manifest, 'i2v').derived_from = 'i7';
+    expect(checkReviewManifest(orphan.manifest, orphan.expect).failures[0]).toMatchObject({ check: 'conversion-lineage', item: 'i2v' });
+
+    const cut = chained();
+    item(cut.manifest, 'i2t').derived_from = 'i7';
+    expect(checkReviewManifest(cut.manifest, cut.expect).failures).toContainEqual(expect.objectContaining({ check: 'conversion-lineage', item: 'i2v' }));
   });
 
   it('RM-009 an output the policy does not care about may be left out', () => {

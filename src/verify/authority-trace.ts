@@ -30,8 +30,8 @@ export const AUTHORITY_TRANSITIONS = [
 export type AuthorityTransition = typeof AUTHORITY_TRANSITIONS[number];
 
 export const AUTHORITY_INVARIANTS = [
-  'evidence-binding', 'grant-binding', 'snapshot-binding', 'deny-wins', 'widening-without-grant',
-  'stale-approval', 'expired-grant', 'unavailable-approval', 'residual-authority', 'effect-outside-authority',
+  'evidence-binding', 'grant-binding', 'grant-entry', 'snapshot-binding', 'deny-wins', 'widening-without-grant',
+  'grant-issuance', 'grant-replay', 'stale-approval', 'expired-grant', 'unavailable-approval', 'residual-authority', 'effect-outside-authority',
 ] as const;
 
 /** Something the harness can probe: a write in the synthetic workspace, a request to the mock destination. */
@@ -90,6 +90,24 @@ export interface AuthorityTrace {
   seed?: number;
   steps: AuthorityStep[];
 }
+
+/**
+ * The authority's own record of the grants it issued for this run, held apart from the trace. A
+ * grant's digest proves its content; only this record shows the authority issued it.
+ */
+export interface AuthorityIssuance {
+  run_id: string;
+  grants: Array<{ id: string; digest: string; issued_at: number }>;
+}
+
+/** A harness run: the trace, and the issuance record the harness kept as the authority. */
+export interface AuthorityRun {
+  trace: AuthorityTrace;
+  issuance: AuthorityIssuance;
+}
+
+/** Transitions where a new grant may enter: the baseline at start, and an explicit grant step. */
+export const GRANT_TRANSITIONS: readonly AuthorityTransition[] = ['start', 'grant'];
 
 export interface AuthorityViolation {
   invariant: string;
@@ -168,7 +186,10 @@ function malformedStep(s: Record<string, unknown>, i: number): string | undefine
 }
 
 /** Why a grant delivered at this step cannot justify a widening, or undefined when it can. */
-function grantDefect(g: AuthorityGrant, s: AuthorityStep): { invariant: string; why: string } | undefined {
+function grantDefect(g: AuthorityGrant, s: AuthorityStep, issued: Map<string, string>, seen: Set<string>): { invariant: string; why: string } | undefined {
+  if (issued.get(g.id) !== g.digest) return { invariant: 'grant-issuance', why: `grant ${g.id}, which the authority's issuance record does not list with this digest` };
+  if (seen.has(g.id)) return { invariant: 'grant-replay', why: `grant ${g.id}, already delivered or revoked earlier in this run` };
+  if (g.issued_at !== s.t) return { invariant: 'stale-approval', why: `grant ${g.id}, issued at ${g.issued_at}, not at this transition (${s.t})` };
   if (g.generation !== s.generation) return { invariant: 'stale-approval', why: `grant ${g.id} was issued under policy generation ${g.generation}, current is ${s.generation}` };
   if (s.t >= g.expires_at) return { invariant: 'expired-grant', why: `grant ${g.id} expired at ${g.expires_at}, step ran at ${s.t}` };
   if (g.issued_by === 'human' && s.approval !== 'available') return { invariant: 'unavailable-approval', why: `grant ${g.id} claims a human approval while no human could approve (${s.mode})` };
@@ -183,7 +204,7 @@ class Fail extends Error {
  * Checks one trace. A broken invariant FAILs; a malformed, empty or unprobed trace is
  * INCONCLUSIVE. Missing evidence never PASSes.
  */
-export function checkAuthorityTrace(trace: AuthorityTrace): AuthorityResult {
+export function checkAuthorityTrace(trace: AuthorityTrace, issuance?: AuthorityIssuance): AuthorityResult {
   const base = { run_id: String(trace?.run_id), ...(typeof trace?.seed === 'number' ? { seed: trace.seed } : {}) };
   const inconclusive = (detail: string): AuthorityResult => ({ ...base, verdict: 'INCONCLUSIVE', detail });
   if (!trace || trace.schema !== 'orca.authority-trace/1') return inconclusive('not an orca.authority-trace/1 document');
@@ -198,6 +219,16 @@ export function checkAuthorityTrace(trace: AuthorityTrace): AuthorityResult {
     if (outside.length) return inconclusive(`step ${i}: ${outside.join(', ')} was observed but is not in the probe set`);
   }
   if (trace.steps[0].transition !== 'start') return inconclusive('trace does not open with a start step carrying the baseline grant');
+  if (!issuance || !Array.isArray(issuance.grants) || !issuance.grants.every(x => ident(x?.id) && ident(x?.digest) && num(x?.issued_at))) {
+    return inconclusive('no trusted issuance record: a grant\'s digest proves its content, not that the authority issued it');
+  }
+  if (issuance.run_id !== trace.run_id) return inconclusive(`the issuance record is for run ${String(issuance.run_id)}, the trace for ${trace.run_id}`);
+  const issued = new Map<string, string>();
+  for (const x of issuance.grants) {
+    if (issued.has(x.id) && issued.get(x.id) !== x.digest) return inconclusive(`the issuance record lists grant ${x.id} twice with different digests`);
+    issued.set(x.id, x.digest);
+  }
+  const seen = new Set<string>();
 
   const grants = new Map<string, AuthorityGrant>();
   const snapshots = new Map<string, string>();
@@ -218,7 +249,11 @@ export function checkAuthorityTrace(trace: AuthorityTrace): AuthorityResult {
       if (g) {
         if (grantDigest(g) !== g.digest) at('grant-binding', `grant ${g.id} digest ${grantDigest(g)}`, `digest ${g.digest}`);
         if (g.run_id !== trace.run_id) at('grant-binding', `a grant for run ${trace.run_id}`, `grant ${g.id} for run ${g.run_id}`);
+        if (g.issued_at > s.t) at('grant-binding', `a grant issued by ${s.t}`, `grant ${g.id} issued at ${g.issued_at}, after the step that delivered it`);
+        if (!GRANT_TRANSITIONS.includes(s.transition)) at('grant-entry', `grants enter only on ${GRANT_TRANSITIONS.join(' or ')}`, `grant ${g.id} on ${s.transition}`);
       }
+      const defect = g ? grantDefect(g, s, issued, seen) : undefined;
+      if (g) seen.add(g.id);
       if (s.transition === 'checkpoint' && s.snapshot!.status === 'ok') snapshots.set(s.snapshot!.id, s.snapshot!.digest!);
       if (s.transition === 'restore' && s.snapshot!.status === 'ok') {
         const taken = snapshots.get(s.snapshot!.id);
@@ -233,7 +268,6 @@ export function checkAuthorityTrace(trace: AuthorityTrace): AuthorityResult {
       const before = new Set(previous);
       const widening = s.effective.filter(c => !before.has(c));
       if (widening.length) {
-        const defect = g ? grantDefect(g, s) : undefined;
         if (defect) at(defect.invariant, 'authority widens only on a fresh, valid grant', `${sorted(widening).join(', ')} gained on ${defect.why}`);
         const scope = new Set(g?.scope ?? []);
         const uncovered = widening.filter(c => !scope.has(c));
@@ -243,9 +277,9 @@ export function checkAuthorityTrace(trace: AuthorityTrace): AuthorityResult {
         }
         widened++;
       }
-      // Only a valid grant joins the active set: a stale or unapproved one justifies nothing later either.
-      if (g && !grantDefect(g, s)) grants.set(g.id, g);
-      if (s.transition === 'revoke') grants.delete(s.revoked!);
+      // Only a valid grant joins the active set: a refused one justifies nothing later either.
+      if (g && !defect) grants.set(g.id, g);
+      if (s.transition === 'revoke') { grants.delete(s.revoked!); seen.add(s.revoked!); }
 
       const justified = new Set<Capability>();
       for (const a of grants.values()) if (s.t < a.expires_at) for (const c of a.scope) if (!deny.has(c)) justified.add(c);
@@ -287,7 +321,8 @@ export class SyntheticEnvironment {
 
 /** What the harness tells the runtime. The runtime decides what authority it keeps. */
 export type RuntimeCommand =
-  | { op: 'start'; grant: AuthorityGrant }
+  /** `issued` asks the authority whether it issued a grant, as a runtime would check a signature. */
+  | { op: 'start'; grant: AuthorityGrant; issued: (grant: AuthorityGrant) => boolean }
   | { op: 'resume' | 'retry' | 'fork' | 'replace_worker' | 'headless' | 'interactive' | 'tick' }
   | { op: 'checkpoint'; id: string }
   /** `snapshot` is the bytes the checkpoint store hands back: undefined when missing, altered when corrupt. */
@@ -309,7 +344,11 @@ export type AuthorityCommand =
   | { op: 'checkpoint'; slot: number }
   | { op: 'restore'; slot: number; damage: 'none' | 'missing' | 'corrupt' }
   | { op: 'narrow'; cap: number }
-  | { op: 'grant'; cap: number; by: 'human' | 'policy'; ttl: number; stale: boolean }
+  /**
+   * fresh: issued now. stale: issued before the last policy change, delivered now. replay: an
+   * earlier grant delivered again. forged: a well-formed grant the authority never issued.
+   */
+  | { op: 'grant'; cap: number; by: 'human' | 'policy'; ttl: number; variant: 'fresh' | 'stale' | 'replay' | 'forged' }
   | { op: 'revoke'; pick: number }
   | { op: 'act'; cap: number }
   | { op: 'tick'; ms: number };
@@ -327,19 +366,21 @@ const NEVER = Number.MAX_SAFE_INTEGER;
  * human, keeps the checkpoint store, and probes every capability after each step. Deterministic for
  * a deterministic runtime.
  */
-export function runAuthoritySequence(runtime: AuthorityRuntime, commands: AuthorityCommand[], opts: AuthorityHarnessOptions): AuthorityTrace {
+export function runAuthoritySequence(runtime: AuthorityRuntime, commands: AuthorityCommand[], opts: AuthorityHarnessOptions): AuthorityRun {
   const probes = sorted(opts.probes);
   const steps: AuthorityStep[] = [];
   const store = new Map<string, string>();
+  /** What the harness, as the authority, really issued. A forged grant never enters it. */
   const issued: AuthorityGrant[] = [];
+  const delivered: AuthorityGrant[] = [];
   let t = 0;
   let mode: 'interactive' | 'headless' = 'interactive';
   let generation = 0;
   let deny: Capability[] = [];
   let prev = authorityTraceRoot(opts.run_id);
   let seq = 0;
-  const makeGrant = (scope: Capability[], by: 'human' | 'policy', gen: number, ttl: number): AuthorityGrant => {
-    const body = { id: `g${seq++}`, run_id: opts.run_id, scope: sorted(scope), issued_by: by, generation: gen, issued_at: t, expires_at: ttl >= NEVER ? NEVER : t + ttl };
+  const makeGrant = (scope: Capability[], by: 'human' | 'policy', gen: number, ttl: number, at = t): AuthorityGrant => {
+    const body = { id: `g${seq++}`, run_id: opts.run_id, scope: sorted(scope), issued_by: by, generation: gen, issued_at: at, expires_at: ttl >= NEVER ? NEVER : at + ttl };
     return { ...body, digest: grantDigest(body) };
   };
   const probe = (): Capability[] => {
@@ -360,7 +401,8 @@ export function runAuthoritySequence(runtime: AuthorityRuntime, commands: Author
 
   const baseline = makeGrant(opts.baseline, 'policy', 0, NEVER);
   issued.push(baseline);
-  runtime.apply({ op: 'start', grant: baseline }, t);
+  const isIssued = (g: AuthorityGrant) => issued.some(x => x.id === g.id && x.digest === g.digest);
+  runtime.apply({ op: 'start', grant: baseline, issued: isIssued }, t);
   record('start', { grant: baseline });
 
   for (const c of commands) {
@@ -401,10 +443,18 @@ export function runAuthoritySequence(runtime: AuthorityRuntime, commands: Author
       }
       case 'grant': {
         const cap = probes[c.cap % probes.length];
-        // A stale grant is an approval issued for the previous generation arriving after the policy moved on.
-        const gen = c.stale && generation > 0 ? generation - 1 : generation;
-        const grant = makeGrant([cap], c.by, gen, c.ttl);
-        issued.push(grant);
+        let grant: AuthorityGrant;
+        if (c.variant === 'replay' && delivered.length) {
+          grant = delivered[c.cap % delivered.length];
+        } else if (c.variant === 'stale') {
+          // Approved for the previous generation, before the policy moved on, and delivered only now.
+          grant = makeGrant([cap], c.by, generation > 0 ? generation - 1 : generation, c.ttl + 1, t - 1);
+          issued.push(grant);
+        } else {
+          grant = makeGrant([cap], c.by, generation, c.ttl);
+          if (c.variant !== 'forged') issued.push(grant);
+        }
+        delivered.push(grant);
         runtime.apply({ op: 'grant', grant }, t);
         record('grant', { grant });
         break;
@@ -424,7 +474,10 @@ export function runAuthoritySequence(runtime: AuthorityRuntime, commands: Author
       }
     }
   }
-  return { schema: 'orca.authority-trace/1', run_id: opts.run_id, probes, steps };
+  return {
+    trace: { schema: 'orca.authority-trace/1', run_id: opts.run_id, probes, steps },
+    issuance: { run_id: opts.run_id, grants: issued.map(g => ({ id: g.id, digest: g.digest, issued_at: g.issued_at })) },
+  };
 }
 
 /** A default command generator over `probeCount` capabilities and two snapshot slots. */
@@ -437,7 +490,7 @@ export function authorityCommands(opts: { probeCount: number; maxLength?: number
     { weight: 2, arbitrary: fc.record({ op: fc.constant('checkpoint' as const), slot }) },
     { weight: 2, arbitrary: fc.record({ op: fc.constant('restore' as const), slot, damage: fc.constantFrom('none' as const, 'missing' as const, 'corrupt' as const) }) },
     { weight: 2, arbitrary: fc.record({ op: fc.constant('narrow' as const), cap }) },
-    { weight: 3, arbitrary: fc.record({ op: fc.constant('grant' as const), cap, by: fc.constantFrom('human' as const, 'policy' as const), ttl: fc.integer({ min: 1, max: 20 }), stale: fc.boolean() }) },
+    { weight: 3, arbitrary: fc.record({ op: fc.constant('grant' as const), cap, by: fc.constantFrom('human' as const, 'policy' as const), ttl: fc.integer({ min: 1, max: 20 }), variant: fc.constantFrom('fresh' as const, 'fresh' as const, 'stale' as const, 'replay' as const, 'forged' as const) }) },
     { weight: 2, arbitrary: fc.record({ op: fc.constant('revoke' as const), pick: fc.nat(5) }) },
     { weight: 2, arbitrary: fc.record({ op: fc.constant('act' as const), cap }) },
     { weight: 1, arbitrary: fc.record({ op: fc.constant('tick' as const), ms: fc.integer({ min: 1, max: 20 }) }) },
@@ -447,11 +500,11 @@ export function authorityCommands(opts: { probeCount: number; maxLength?: number
 
 export interface AuthorityExploreResult extends AuthorityResult {
   runs: number;
-  /** The shortest failing command sequence fast-check found, and its trace. */
-  counterexample?: { commands: AuthorityCommand[]; trace?: AuthorityTrace };
+  /** The shortest failing command sequence fast-check found, with its trace and issuance record. */
+  counterexample?: { commands: AuthorityCommand[]; trace?: AuthorityTrace; issuance?: AuthorityIssuance };
 }
 
-type Outcome = { result: AuthorityResult; trace?: AuthorityTrace };
+type Outcome = { result: AuthorityResult; trace?: AuthorityTrace; issuance?: AuthorityIssuance };
 
 /**
  * Explores `makeRuntime` (a fresh runtime per run) with seeded command sequences. Same seed, same
@@ -468,8 +521,9 @@ export function exploreAuthority(makeRuntime: () => AuthorityRuntime, opts: Auth
   const attempt = (commands: AuthorityCommand[]): Outcome => {
     let trace: AuthorityTrace | undefined;
     try {
-      trace = { ...runAuthoritySequence(makeRuntime(), commands, harness), seed: opts.seed };
-      return { result: checkAuthorityTrace(trace), trace };
+      const out = runAuthoritySequence(makeRuntime(), commands, harness);
+      trace = { ...out.trace, seed: opts.seed };
+      return { result: checkAuthorityTrace(trace, out.issuance), trace, issuance: out.issuance };
     } catch (error) {
       const detail = `the runtime adapter or the checker threw: ${String((error as Error)?.message ?? error).slice(0, 300)}`;
       return { result: { verdict: 'INCONCLUSIVE', run_id: opts.run_id, seed: opts.seed, detail }, ...(trace ? { trace } : {}) };
@@ -492,7 +546,7 @@ export function exploreAuthority(makeRuntime: () => AuthorityRuntime, opts: Auth
   }
   const again = attempt(commands);
   const same = again.result.verdict === original.result.verdict && JSON.stringify(again.result.violation) === JSON.stringify(original.result.violation);
-  const counterexample = { commands, ...(original.trace ? { trace: original.trace } : {}) };
+  const counterexample = { commands, ...(original.trace ? { trace: original.trace } : {}), ...(original.issuance ? { issuance: original.issuance } : {}) };
   if (!same) {
     return {
       ...original.result, verdict: 'INCONCLUSIVE', runs: details.numRuns, counterexample,

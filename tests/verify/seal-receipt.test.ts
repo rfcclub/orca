@@ -231,7 +231,8 @@ describe('Seal receipt verification: spec seeds (#8)', () => {
   it('SR-010 the expectation is trusted input and is read strictly', () => {
     expect(readExpectation({ intent_id: 'T', policy_version: '1', head_hash: 'h' })).toEqual({ intent_id: 'T', policy_version: '1', head_hash: 'h' });
     for (const bad of [null, {}, { intent_id: 'T' }, { intent_id: 'T', policy_version: '' }, { intent_id: 'T', policy_version: '1', verified: true },
-      { intent_id: 'T', policy_version: '1', agent: {} }, { intent_id: 'T', policy_version: '1', observed_actions: ['a', 3] }]) {
+      { intent_id: 'T', policy_version: '1', agent: {} }, { intent_id: 'T', policy_version: '1', observed_actions: ['a', 3] },
+      { intent_id: 'T', policy_version: '1', agent: { agent_id: 'a', instanceId: 'typo' } }]) {
       expect(() => readExpectation(bad), JSON.stringify(bad)).toThrow();
     }
   });
@@ -300,6 +301,15 @@ describe('Seal receipt verification: containment regression corpus (#8)', () => 
     const f = await verifySealReceipt(forged, { intent_id: TASK, policy_version: '3' });
     expect(f.verdict).toBe('FAILED');
     expect(f.findings.find(x => x.check === 'consistency')?.detail).toMatch(/rolled back but the close records no capability state/);
+    // A rollback with the capability state rewritten to NO_ROLLBACK contradicts itself.
+    const relabeled = forge(r, entries => {
+      const done = claimDone(entries, []);
+      ((done[done.length - 1].body as Record<string, unknown>).capability_state as Record<string, unknown>).state = 'NO_ROLLBACK';
+      return done;
+    });
+    const n = await verifySealReceipt(relabeled, { intent_id: TASK, policy_version: '3' });
+    expect(n.verdict).toBe('FAILED');
+    expect(n.findings.find(x => x.check === 'consistency')?.detail).toMatch(/capability state is NO_ROLLBACK after rollback/);
   });
 
   it('SR-109 tool implementation changed during the run (capability escalation) stays incomplete', async () => {

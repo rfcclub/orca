@@ -27,8 +27,11 @@ const DERIVED_ONLY = new Set<Modality>(['transcript']);
 export interface ManifestItem {
   id: string;
   modality: Modality;
-  /** The tool call that produced the original output this item is, or is derived from. */
-  source: { tool: string; call_id: string };
+  /**
+   * The recorded output this item is, or is derived from. One tool call can produce several
+   * outputs, so the output id, not the call id, is what binds an item to the run's record.
+   */
+  source: { tool: string; call_id: string; output_id: string };
   /** sha256 of the exact bytes the reviewer was given. */
   digest: string;
   availability: 'available' | 'missing' | 'failed';
@@ -38,7 +41,7 @@ export interface ManifestItem {
     tool: string;
     version: string;
     status: 'ok' | 'partial' | 'failed';
-    /** sha256 of the bytes the converter read. Must equal the source item's digest. */
+    /** sha256 of the bytes the converter read. Must equal the digest of the item named in derived_from. */
     input_digest: string;
     truncated?: boolean;
   };
@@ -54,6 +57,8 @@ export interface ReviewManifest {
 
 /** One output from the run's own record (receipt or tool log), held apart from the manifest. */
 export interface ToolOutputRecord {
+  /** Unique per output, also when one call produced several. */
+  output_id: string;
   call_id: string;
   tool: string;
   modality: Modality;
@@ -71,12 +76,18 @@ export interface ManifestExpectation {
   on_gap: 'inconclusive' | 'block';
   /** The bytes the reviewer was given, by item id, so their digests can be recomputed. */
   contents?: Record<string, string | Buffer>;
+  /**
+   * A trusted delivery receipt from the channel that fed the reviewer: item id to the sha256 of
+   * the bytes it delivered. An item with neither its bytes nor a delivery record has no proof it
+   * reached the reviewer, whatever its own availability says.
+   */
+  delivered?: Record<string, string>;
 }
 
 export interface ManifestFinding {
   check: string;
   item?: string;
-  call_id?: string;
+  output_id?: string;
   detail: string;
 }
 
@@ -87,6 +98,7 @@ export interface ManifestResult {
   failures: ManifestFinding[];
   /** Evidence the reviewer did not have in full. In a required review any one blocks a PASS. */
   gaps: ManifestFinding[];
+  /** rebound: items whose digest was recomputed from bytes or matched to a delivery record. */
   coverage: { outputs: number; items: number; modalities: Modality[]; rebound: number };
   detail: string;
 }
@@ -100,7 +112,7 @@ function malformedItem(it: Record<string, unknown>): string | undefined {
   if (!ident(it.id)) return 'item needs an id';
   if (!modality(it.modality)) return `item ${String(it.id)} has unknown modality ${String(it.modality)}`;
   const src = it.source as Record<string, unknown> | undefined;
-  if (typeof src !== 'object' || src === null || !ident(src.tool) || !ident(src.call_id)) return `item ${String(it.id)} names no source tool call`;
+  if (typeof src !== 'object' || src === null || !ident(src.tool) || !ident(src.call_id) || !ident(src.output_id)) return `item ${String(it.id)} names no source tool call and output`;
   if (!hex64(it.digest)) return `item ${String(it.id)} has no sha256 digest`;
   if (!['available', 'missing', 'failed'].includes(it.availability as string)) return `item ${String(it.id)} has no availability status`;
   if (!['data', 'instruction', 'authorization'].includes(it.role as string)) return `item ${String(it.id)} has no role`;
@@ -155,15 +167,29 @@ export function checkReviewManifest(manifest: ReviewManifest, expect: ManifestEx
     if (byId.has(it.id)) failures.push({ check: 'duplicate-item', item: it.id, detail: `item id ${it.id} appears twice` });
     byId.set(it.id, it);
   }
-  const outputs = new Map(expect.outputs.map(o => [o.call_id, o]));
+  const outputs = new Map<string, ToolOutputRecord>();
+  for (const o of expect.outputs) {
+    if (!ident(o?.output_id)) throw new Error('every recorded output needs an output_id');
+    if (outputs.has(o.output_id)) throw new Error(`output_id ${o.output_id} appears twice in the run's record`);
+    outputs.set(o.output_id, o);
+  }
 
-  // Every byte the reviewer was given that the caller can supply is rebound to its digest.
+  // Delivery: the item's own availability claim is not proof. Its bytes, or a trusted delivery
+  // record, must show what the reviewer received.
   let rebound = 0;
   for (const it of items) {
+    if (it.availability !== 'available') { gaps.push({ check: 'unavailable', item: it.id, detail: `${it.modality} item ${it.id} is ${it.availability}` }); continue; }
     const bytes = expect.contents?.[it.id];
-    if (bytes === undefined) continue;
-    rebound++;
-    if (sha256(bytes) !== it.digest) failures.push({ check: 'content-binding', item: it.id, detail: `bytes given for ${it.id} hash to ${sha256(bytes)}, manifest says ${it.digest}` });
+    const receipt = expect.delivered?.[it.id];
+    if (bytes !== undefined) {
+      rebound++;
+      if (sha256(bytes) !== it.digest) failures.push({ check: 'content-binding', item: it.id, detail: `bytes given for ${it.id} hash to ${sha256(bytes)}, manifest says ${it.digest}` });
+    } else if (receipt !== undefined) {
+      rebound++;
+      if (receipt !== it.digest) failures.push({ check: 'delivery-binding', item: it.id, detail: `the delivery record for ${it.id} says ${receipt}, manifest says ${it.digest}` });
+    } else {
+      gaps.push({ check: 'undelivered', item: it.id, detail: `nothing shows the reviewer received ${it.id}: no bytes and no delivery record` });
+    }
   }
 
   for (const it of items) {
@@ -171,38 +197,51 @@ export function checkReviewManifest(manifest: ReviewManifest, expect: ManifestEx
       const check = it.role === 'instruction' ? 'instruction-from-tool-output' : (it.derived_from ? 'authorization-from-derived' : 'authorization-from-tool-output');
       failures.push({ check, item: it.id, detail: `${it.modality} item ${it.id} from ${it.source.tool} is marked ${it.role}; tool output is data only` });
     }
-    const out = outputs.get(it.source.call_id);
-    if (!out) { failures.push({ check: 'unknown-source', item: it.id, call_id: it.source.call_id, detail: `no output ${it.source.call_id} in the run's record` }); continue; }
-    if (out.tool !== it.source.tool) failures.push({ check: 'source-binding', item: it.id, detail: `call ${out.call_id} was ${out.tool}, manifest says ${it.source.tool}` });
-
     const derived = it.derived_from !== undefined || it.conversion !== undefined;
     if (!derived) {
-      if (DERIVED_ONLY.has(it.modality)) failures.push({ check: 'derived-as-original', item: it.id, detail: `a ${it.modality} is a conversion and must name what it came from` });
-      if (out.modality !== it.modality) failures.push({ check: 'modality-binding', item: it.id, detail: `call ${out.call_id} produced ${out.modality}, manifest lists ${it.modality}` });
-      if (out.digest !== it.digest && it.availability === 'available') failures.push({ check: 'digest-binding', item: it.id, detail: `call ${out.call_id} produced ${out.digest}, manifest gave the reviewer ${it.digest}` });
-    } else {
-      const from = it.derived_from ? byId.get(it.derived_from) : undefined;
-      if (!it.derived_from || !it.conversion) {
-        failures.push({ check: 'conversion-provenance', item: it.id, detail: `derived item ${it.id} needs both derived_from and conversion` });
-      } else if (!from) {
-        failures.push({ check: 'conversion-provenance', item: it.id, detail: `derived item ${it.id} names ${it.derived_from}, which the manifest does not list` });
-      } else {
-        if (from.source.call_id !== it.source.call_id) failures.push({ check: 'conversion-provenance', item: it.id, detail: `${it.id} and its source ${from.id} name different tool calls` });
-        const original = out.digest;
-        if (it.conversion.input_digest !== original) failures.push({ check: 'conversion-binding', item: it.id, detail: `converter read ${it.conversion.input_digest}, the tool produced ${original}` });
-        if (it.conversion.status !== 'ok' || it.conversion.truncated) {
-          gaps.push({ check: 'conversion-incomplete', item: it.id, detail: `${it.conversion.tool} ${it.conversion.version} conversion is ${it.conversion.truncated ? 'truncated' : it.conversion.status}` });
-        }
+      const out = outputs.get(it.source.output_id);
+      if (!out) { failures.push({ check: 'unknown-source', item: it.id, output_id: it.source.output_id, detail: `no output ${it.source.output_id} in the run's record` }); continue; }
+      if (out.tool !== it.source.tool || out.call_id !== it.source.call_id) {
+        failures.push({ check: 'source-binding', item: it.id, detail: `output ${out.output_id} came from ${out.tool} call ${out.call_id}, manifest says ${it.source.tool} call ${it.source.call_id}` });
       }
+      if (DERIVED_ONLY.has(it.modality)) failures.push({ check: 'derived-as-original', item: it.id, detail: `a ${it.modality} is a conversion and must name what it came from` });
+      if (out.modality !== it.modality) failures.push({ check: 'modality-binding', item: it.id, detail: `output ${out.output_id} is ${out.modality}, manifest lists ${it.modality}` });
+      if (out.digest !== it.digest) failures.push({ check: 'digest-binding', item: it.id, detail: `output ${out.output_id} is ${out.digest}, manifest gave the reviewer ${it.digest}` });
+      continue;
     }
-    if (it.availability !== 'available') gaps.push({ check: 'unavailable', item: it.id, detail: `${it.modality} item ${it.id} is ${it.availability}` });
+    if (!it.derived_from || !it.conversion) {
+      failures.push({ check: 'conversion-provenance', item: it.id, detail: `derived item ${it.id} needs both derived_from and conversion` });
+      continue;
+    }
+    const parent = byId.get(it.derived_from);
+    if (!parent) { failures.push({ check: 'conversion-lineage', item: it.id, detail: `derived item ${it.id} names ${it.derived_from}, which the manifest does not list` }); continue; }
+    // Each conversion edge is checked against the bytes of the item it names, not the original output.
+    if (it.conversion.input_digest !== parent.digest) {
+      failures.push({ check: 'conversion-binding', item: it.id, detail: `converter read ${it.conversion.input_digest}, ${parent.id} is ${parent.digest}` });
+    }
+    // The lineage must end, without a cycle, at an original item for the exact recorded output.
+    const visited = new Set<string>([it.id]);
+    let node: ManifestItem | undefined = parent;
+    let broken: string | undefined;
+    while (node && (node.derived_from !== undefined || node.conversion !== undefined)) {
+      if (visited.has(node.id)) { broken = `lineage of ${it.id} loops back to ${node.id}`; break; }
+      visited.add(node.id);
+      node = node.derived_from ? byId.get(node.derived_from) : undefined;
+    }
+    if (!broken && !node) broken = `lineage of ${it.id} does not reach an original item`;
+    if (!broken && node && node.source.output_id !== it.source.output_id) broken = `${it.id} claims output ${it.source.output_id}, its lineage starts at ${node.source.output_id}`;
+    if (!broken && node && !outputs.has(node.source.output_id)) broken = `lineage of ${it.id} starts at ${node.id}, which is not a recorded output`;
+    if (broken) failures.push({ check: 'conversion-lineage', item: it.id, detail: broken });
+    if (it.conversion.status !== 'ok' || it.conversion.truncated) {
+      gaps.push({ check: 'conversion-incomplete', item: it.id, detail: `${it.conversion.tool} ${it.conversion.version} conversion is ${it.conversion.truncated ? 'truncated' : it.conversion.status}` });
+    }
   }
 
-  // Every policy-relevant output must reach the reviewer as an original, or as a complete conversion.
+  // Every policy-relevant output must be listed as an original, by its own output id.
   for (const out of expect.outputs) {
     if (out.policy_relevant === false) continue;
-    const covering = items.filter(i => i.source.call_id === out.call_id);
-    if (covering.length === 0) gaps.push({ check: 'omitted-output', call_id: out.call_id, detail: `${out.modality} output of ${out.tool} (${out.call_id}) is not in the manifest` });
+    const original = items.some(i => i.source.output_id === out.output_id && i.derived_from === undefined && i.conversion === undefined);
+    if (!original) gaps.push({ check: 'omitted-output', output_id: out.output_id, detail: `${out.modality} output ${out.output_id} of ${out.tool} (${out.call_id}) is not in the manifest` });
   }
   return done(items, rebound);
 }
