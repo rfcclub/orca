@@ -51,3 +51,7 @@ export type { Actors, Issue, Comment } from './issue/types.js';
 export { checkOutcomes, readOutcomeContract, contractDigest } from './harness/outcomes.js';
 export { localOutcomeReview, signLocalOutcomeReview, localReviewersPath } from './harness/local-review.js';
 export type { OutcomeContract, OutcomeReport, OutcomeAssessment, OutcomeState, OutcomeReview } from './harness/outcomes.js';
+export { checkAuthorityTrace, runAuthoritySequence, exploreAuthority, authorityCommands, authorityStepHash, authorityTraceRoot, grantDigest, SyntheticEnvironment, AUTHORITY_INVARIANTS, AUTHORITY_TRANSITIONS } from './verify/authority-trace.js';
+export type { AuthorityTrace, AuthorityStep, AuthorityGrant, AuthorityResult, AuthorityRuntime, AuthorityCommand, RuntimeCommand, Capability } from './verify/authority-trace.js';
+export { checkReviewManifest, MODALITIES } from './verify/review-manifest.js';
+export type { ReviewManifest, ManifestItem, ManifestExpectation, ManifestResult, ToolOutputRecord } from './verify/review-manifest.js';
