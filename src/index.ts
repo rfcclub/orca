@@ -11,6 +11,9 @@ export type { ScenarioMapping, CoverageResult } from './tdd/traceability.js';
 
 export { verify } from './verify/verify.js';
 export type { VerifyInput, VerifyResult } from './verify/verify.js';
+// Resource-governance trace oracle and seeded explorer (#32): evidence only, calls no governor.
+export { checkGovernanceTrace, exploreGovernance, governanceCommands, GOVERNANCE_VERDICTS, CAPACITY_AUTHORITY } from './verify/governance-trace.js';
+export type { GovernanceTrace, GovernanceEvent, GovernanceResult, GovernanceViolation, GovernanceVerdict, GovernanceCommand, LedgerObservation, ExploreResult } from './verify/governance-trace.js';
 
 export { canArchive, createArchiveMetadata } from './archive/archive.js';
 export type { ArchiveMetadata, ForceOptions } from './archive/archive.js';
