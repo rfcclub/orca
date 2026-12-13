@@ -51,3 +51,9 @@ export type { Actors, Issue, Comment } from './issue/types.js';
 export { checkOutcomes, readOutcomeContract, contractDigest } from './harness/outcomes.js';
 export { localOutcomeReview, signLocalOutcomeReview, localReviewersPath } from './harness/local-review.js';
 export type { OutcomeContract, OutcomeReport, OutcomeAssessment, OutcomeState, OutcomeReview } from './harness/outcomes.js';
+
+// Seal agent-execution receipt verification (#8): evidence only, grants no authority.
+export { verifySealReceipt, readExpectation, RECEIPT_VERDICTS } from './verify/seal-receipt.js';
+export type { ReceiptExpectation, ReceiptVerification, ReceiptVerdict, ReceiptFinding, ReceiptSummary } from './verify/seal-receipt.js';
+export { replaySealReceipt, EVIDENCE_KINDS } from './verify/seal-replay.js';
+export type { ReplayResult, ReplayedAction, ReplayStatus, EvidenceKind } from './verify/seal-replay.js';
