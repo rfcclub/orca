@@ -154,6 +154,8 @@ pnpm build    # TypeScript compile
 pnpm test     # Run 65+ tests
 ```
 
+Releases follow GitHub milestones: close the milestone named after the version to release it. See [Releasing](./docs/releasing.md).
+
 ## Ecosystem
 
 Orca is part of a larger harness pipeline — see

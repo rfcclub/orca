@@ -34,6 +34,9 @@ jobs:
           tar -xzf gut.tar.gz -C gut --strip-components=1
           echo "ORCA_GODOT=$dir/Godot_v4.8-stable_linux.x86_64" >> "$GITHUB_ENV"
           echo "ORCA_TEST_GUT=$dir/gut/addons/gut" >> "$GITHUB_ENV"
+      # The milestone release steps (scripts/release-milestone.sh) against a fake GitHub API.
+      - run: bash scripts/test-release-milestone.sh
+      - run: bash scripts/test-check-vendor-releases.sh
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm exec vitest run --maxWorkers=2

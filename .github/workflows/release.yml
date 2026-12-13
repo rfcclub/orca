@@ -1,24 +1,80 @@
 name: Release
 
+# A release is a closed milestone. Close the milestone named after the version in
+# package.json (for example v1.7.0-beta.3) and this workflow releases the commit that was
+# at the tip of master when the milestone closed: it tests that commit, tags it and
+# publishes a GitHub Release. The steps live in scripts/release-milestone.sh
+# and every one can be rerun. This repo releases in a train with orca, seal, hammerhead
+# and pilotfish: see docs/releasing.md.
 on:
-  push:
-    branches: [master]
-  workflow_dispatch: {}
+  milestone:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      milestone:
+        description: Title of a closed milestone, for example v1.7.0-beta.3
+        required: true
+      sha:
+        description: Full commit SHA on master to release (to resume a release, the commit its tag points to)
+        required: true
 
 permissions:
   contents: write
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # For a milestone event, github.sha is the tip of master when the milestone closed,
+      # fixed when the event fired, so commits pushed later are not released under it.
+      - name: Pick the commit to release
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          if [ "$EVENT" = "milestone" ]; then SHA=$EVENT_SHA; else SHA=$INPUT_SHA; fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Releasing commit $SHA"
+
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pick.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check the milestone and the commit
+        id: vars
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ steps.pick.outputs.sha }}
+          MILESTONE_NUMBER: ${{ github.event.milestone.number }}
+          MILESTONE_TITLE: ${{ inputs.milestone }}
+        run: bash scripts/release-milestone.sh check
+
+      # Orca releases last in its train: every tarball it bundles from vendor/ must be the
+      # one attached to a GitHub Release of its repo, with the same sha256. A tarball
+      # built from a commit, or from a repo that has not released yet, stops the release.
+      - name: Check vendored packages are released
+        if: steps.vars.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check-vendor-releases.sh
 
       - uses: pnpm/action-setup@v4
+        if: steps.vars.outputs.release == 'true'
         with:
           version: 10
 
       - uses: actions/setup-node@v4
+        if: steps.vars.outputs.release == 'true'
         with:
           node-version: 22
           cache: pnpm
@@ -26,72 +82,46 @@ jobs:
 
       # The test suite runs Bun receipts, as in verify.yml; without Bun the bun tests fail and no release happens.
       - uses: oven-sh/setup-bun@v2
+        if: steps.vars.outputs.release == 'true'
         with:
           bun-version: 1.3.14
 
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test
+      - if: steps.vars.outputs.release == 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.vars.outputs.release == 'true'
+        run: pnpm build
+      - if: steps.vars.outputs.release == 'true'
+        run: pnpm test
 
-      - name: Read version + dependency versions from package.json
-        id: vars
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          HAMMERHEAD_VERSION=$(node -p "require('./package.json').dependencies['@gotako/hammerhead-debug'] || 'n/a'")
-          SEALGATE_VERSION=$(node -p "require('./package.json').dependencies['seal-gate'] || 'n/a'")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "hammerhead_version=$HAMMERHEAD_VERSION" >> "$GITHUB_OUTPUT"
-          echo "sealgate_version=$SEALGATE_VERSION" >> "$GITHUB_OUTPUT"
-          # Prerelease semver (e.g. 1.6.0-beta.1) publishes to npm's `beta`
-          # dist-tag and marks the GitHub Release as a prerelease — matches
-          # the manual beta releases already on both, so CI stays consistent
-          # with how they were done by hand.
-          if [[ "$VERSION" == *-* ]]; then
-            echo "npm_tag=beta" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "npm_tag=latest" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Check whether this version was already released
-        id: check
+      - name: Write release notes from the milestone
+        if: steps.vars.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "v${{ steps.vars.outputs.version }}" --repo ${{ github.repository }} >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          REPO: ${{ github.repository }}
+          SHA: ${{ steps.pick.outputs.sha }}
+          MILESTONE_NUMBER: ${{ steps.vars.outputs.milestone }}
+          TAG: ${{ steps.vars.outputs.tag }}
+          NOTES_FILE: release-notes.md
+          NOTES_EXTRA: ''
+        run: bash scripts/release-milestone.sh notes
 
-      # Skips cleanly (not a failure) on every push that doesn't bump the
-      # version — the old workflow tried `npm publish` unconditionally on
-      # every push to master and failed every single run as a result
-      # (10/10 failed before this fix, confirmed via `gh run list`).
-      # RELEASE DISABLED (owner, 2026-10-04: "do not release to npm yet, comment that step out").
-      # Publishing and the tag/GitHub Release below are commented out together because the release
-      # notes announce an npm install that would not exist. Restore both to release.
+      # Pushes the tag (or reuses it if it already points to this commit), fills a draft
+      # release, then publishes it. A failed run can be rerun.
+      - name: Tag and publish the GitHub Release
+        if: steps.vars.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ steps.pick.outputs.sha }}
+          TAG: ${{ steps.vars.outputs.tag }}
+          PRERELEASE: ${{ steps.vars.outputs.prerelease }}
+          NOTES_FILE: release-notes.md
+        run: bash scripts/release-milestone.sh publish
+
+      # NPM PUBLISH DISABLED (owner, 2026-10-04: "do not release to npm yet, comment that step out").
+      # Publishing to npm stays off until the owner says yes.
       # - name: Publish to npm
-      #   if: steps.check.outputs.exists == 'false'
-      #   run: npm publish --tag ${{ steps.vars.outputs.npm_tag }}
+      #   if: steps.vars.outputs.release == 'true'
+      #   run: npm publish --tag ${{ steps.vars.outputs.prerelease == 'true' && 'beta' || 'latest' }}
       #   env:
       #     NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      #
-      # - name: Tag and create GitHub Release
-      #   if: steps.check.outputs.exists == 'false'
-      #   env:
-      #     GH_TOKEN: ${{ github.token }}
-      #   run: |
-      #     git tag "v${{ steps.vars.outputs.version }}"
-      #     git push origin "v${{ steps.vars.outputs.version }}"
-      #     gh release create "v${{ steps.vars.outputs.version }}" \
-      #       --repo "${{ github.repository }}" \
-      #       --title "v${{ steps.vars.outputs.version }}" \
-      #       --notes "npm: \`npm install @gotako/orca@${{ steps.vars.outputs.version }}\` (dist-tag: \`${{ steps.vars.outputs.npm_tag }}\`)
-      #
-      #     Dependencies:
-      #     - \`@gotako/hammerhead-debug@${{ steps.vars.outputs.hammerhead_version }}\`
-      #     - \`seal-gate@${{ steps.vars.outputs.sealgate_version }}\`" \
-      #       $([ "${{ steps.vars.outputs.prerelease }}" = "true" ] && echo --prerelease)
-      #
