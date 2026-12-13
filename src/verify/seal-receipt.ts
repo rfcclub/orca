@@ -129,6 +129,8 @@ export function readExpectation(raw: unknown): ReceiptExpectation {
   if (raw.agent !== undefined) {
     const a = raw.agent;
     if (!isObj(a) || typeof a.agent_id !== 'string' || !a.agent_id.trim()) throw new Error('expectation.agent.agent_id must be a non-empty string');
+    const strange = Object.keys(a).filter(k => !['agent_id', 'instance_id', 'runtime'].includes(k));
+    if (strange.length) throw new Error(`expectation.agent has unknown field(s): ${strange.join(', ')}`);
     for (const k of ['instance_id', 'runtime']) {
       if (a[k] !== undefined && (typeof a[k] !== 'string' || !(a[k] as string).trim())) throw new Error(`expectation.agent.${k} must be a non-empty string`);
     }
@@ -322,7 +324,9 @@ export async function verifySealReceipt(
   for (const k of CLOSE_BLOCKERS) if (close[k] !== undefined) problems.push(`close lists ${k}`);
   const capability = isObj(close.capability_state) ? str(close.capability_state.state) : undefined;
   if (rollback && capability === undefined) problems.push('the run rolled back but the close records no capability state');
-  if (capability !== undefined && !OK_CAPABILITY_STATES.has(capability)) problems.push(`capability state is ${capability} after rollback`);
+  // After a rollback only a restore that also revoked every capability is complete; NO_ROLLBACK contradicts it.
+  if (rollback && capability !== undefined && capability !== 'RESTORED_AND_REVOKED') problems.push(`capability state is ${capability} after rollback`);
+  else if (!rollback && capability !== undefined && !OK_CAPABILITY_STATES.has(capability)) problems.push(`capability state is ${capability}`);
   const supervision = str(close.supervision_state);
   if (supervision && HALTED_SUPERVISION.has(supervision)) problems.push(`supervision is ${supervision}`);
   if (criticalAt !== undefined && !stoppedAfterCritical) problems.push('a critical monitor event has no confirmed stop after it');

@@ -60,3 +60,9 @@ export { verifySealReceipt, readExpectation, RECEIPT_VERDICTS } from './verify/s
 export type { ReceiptExpectation, ReceiptVerification, ReceiptVerdict, ReceiptFinding, ReceiptSummary } from './verify/seal-receipt.js';
 export { replaySealReceipt, EVIDENCE_KINDS } from './verify/seal-replay.js';
 export type { ReplayResult, ReplayedAction, ReplayStatus, EvidenceKind } from './verify/seal-replay.js';
+
+// Authority monotonicity and reviewer input manifests (#8 follow-ups).
+export { checkAuthorityTrace, runAuthoritySequence, exploreAuthority, authorityCommands, authorityStepHash, authorityTraceRoot, grantDigest, SyntheticEnvironment, AUTHORITY_INVARIANTS, AUTHORITY_TRANSITIONS, GRANT_TRANSITIONS } from './verify/authority-trace.js';
+export type { AuthorityTrace, AuthorityStep, AuthorityGrant, AuthorityResult, AuthorityRuntime, AuthorityCommand, RuntimeCommand, Capability, AuthorityIssuance, AuthorityRun } from './verify/authority-trace.js';
+export { checkReviewManifest, MODALITIES } from './verify/review-manifest.js';
+export type { ReviewManifest, ManifestItem, ManifestExpectation, ManifestResult, ToolOutputRecord } from './verify/review-manifest.js';
