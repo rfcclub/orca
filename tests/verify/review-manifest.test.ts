@@ -228,6 +228,23 @@ describe('reviewer input manifests (#8 P1)', () => {
     expect(() => checkReviewManifest(proto.manifest, proto.expect)).not.toThrow();
     expect(checkReviewManifest(proto.manifest, proto.expect).gaps).toContainEqual(expect.objectContaining({ check: 'undelivered', item: '__proto__' }));
 
+    const emptyDelivered = fixture();
+    item(emptyDelivered.manifest, 'i1').id = '__proto__';
+    emptyDelivered.expect.contents = {};
+    emptyDelivered.expect.delivered = {};
+    const r = checkReviewManifest(emptyDelivered.manifest, emptyDelivered.expect);
+    expect(r.failures.filter(f => f.item === '__proto__')).toEqual([]);
+    expect(r.gaps).toContainEqual(expect.objectContaining({ check: 'undelivered', item: '__proto__' }));
+
+    const ownProto = fixture();
+    const shell = ownProto.expect.contents!.i1;
+    item(ownProto.manifest, 'i1').id = '__proto__';
+    ownProto.expect.contents = JSON.parse(JSON.stringify({ ...ownProto.expect.contents, i1: undefined }).replace('{', `{"__proto__":${JSON.stringify(String(shell))},`));
+    expect(Object.prototype.hasOwnProperty.call(ownProto.expect.contents, '__proto__')).toBe(true);
+    const ownResult = checkReviewManifest(ownProto.manifest, ownProto.expect);
+    expect(ownResult.failures.filter(f => f.item === '__proto__')).toEqual([]);
+    expect(ownResult.gaps.filter(g => g.item === '__proto__')).toEqual([]);
+
     const notBytes = fixture();
     (notBytes.expect.contents as Record<string, unknown>).i1 = 42;
     expect(checkReviewManifest(notBytes.manifest, notBytes.expect).failures).toContainEqual(expect.objectContaining({ check: 'content-binding', item: 'i1' }));
