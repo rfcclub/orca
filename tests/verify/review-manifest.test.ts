@@ -204,6 +204,24 @@ describe('reviewer input manifests (#8 P1)', () => {
     expect(checkReviewManifest(cut.manifest, cut.expect).failures).toContainEqual(expect.objectContaining({ check: 'conversion-lineage', item: 'i2v' }));
   });
 
+  it('RM-013 a transcript that names itself as its source cannot stand in for the missing audio, and a null item is unreadable', () => {
+    const self = fixture();
+    const aud = self.manifest.items.find(i => i.modality === 'audio')!;
+    const tr = item(self.manifest, 'i2t');
+    self.manifest.items = self.manifest.items.filter(i => i !== aud);
+    tr.derived_from = 'i2t';
+    tr.conversion!.input_digest = aud.digest;
+    const r = checkReviewManifest(self.manifest, self.expect);
+    expect(r.verdict).not.toBe('PASS');
+    expect(r.failures).toContainEqual(expect.objectContaining({ check: 'conversion-lineage', item: 'i2t' }));
+    expect(r.gaps).toContainEqual(expect.objectContaining({ check: 'omitted-output' }));
+
+    const nul = fixture();
+    (nul.manifest.items as unknown[]).push(null);
+    expect(() => checkReviewManifest(nul.manifest, nul.expect)).not.toThrow();
+    expect(['INCONCLUSIVE', 'BLOCKED']).toContain(checkReviewManifest(nul.manifest, nul.expect).verdict);
+  });
+
   it('RM-009 an output the policy does not care about may be left out', () => {
     const { manifest, expect: e } = fixture();
     manifest.items = manifest.items.filter(i => i.id !== 'i1');

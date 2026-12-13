@@ -109,6 +109,7 @@ const hex64 = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 const modality = (v: unknown): v is Modality => (MODALITIES as readonly string[]).includes(v as string);
 
 function malformedItem(it: Record<string, unknown>): string | undefined {
+  if (typeof it !== 'object' || it === null || Array.isArray(it)) return 'item is not an object';
   if (!ident(it.id)) return 'item needs an id';
   if (!modality(it.modality)) return `item ${String(it.id)} has unknown modality ${String(it.modality)}`;
   const src = it.source as Record<string, unknown> | undefined;
