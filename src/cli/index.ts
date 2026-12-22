@@ -159,8 +159,12 @@ switch (command) {
     {
       const llmIdx = args.indexOf('--llm')
       const llm = llmIdx >= 0 ? (args[llmIdx + 1] && !args[llmIdx + 1].startsWith('-') ? args[llmIdx + 1] : '') : undefined
-      const formal = argumentValue(args, '--formal') as ('off' | 'auto' | 'required' | undefined)
-      await cmdGateCode(args[0], { skip: process.argv.includes('--skip-state-check'), llm, formal })
+      const formalRaw = argumentValue(args, '--formal')
+      if (formalRaw !== undefined && formalRaw !== 'off' && formalRaw !== 'auto' && formalRaw !== 'required') {
+        console.error(`Invalid --formal mode "${formalRaw}" (expected off, auto, or required)`)
+        process.exit(1)
+      }
+      await cmdGateCode(args[0], { skip: process.argv.includes('--skip-state-check'), llm, formal: formalRaw as ('off' | 'auto' | 'required' | undefined) })
     }
     break;
   case 'check':

@@ -73,7 +73,18 @@ const GDP_LAW_LINE = /^\s*(?:\/\/|\/\*+|#|--)\s*gdp:\s*(?:law|step|two runs|lead
 const TEST_OR_DOC_PATH = /(?:^|\/)(?:tests?|__tests__|specs?|docs?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|\.md$/i
 const STATEFUL_RULE_PATTERN = /\b(?:budget|quota|cap|rateLimit|rate_limit|allowance|stateMachine|transition|entitlement|permission|cooldown|balance|maxAttempts)\b/i
 
-const shaJson = (v: unknown): string => createHash('sha256').update(JSON.stringify(v)).digest('hex')
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  const obj = value as Record<string, unknown>
+  return `{${Object.keys(obj)
+    .sort()
+    .filter(k => obj[k] !== undefined)
+    .map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`)
+    .join(',')}}`
+}
+
+const shaJson = (v: unknown): string => createHash('sha256').update(canonicalJson(v)).digest('hex')
 const shaBytes = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
 
 export function extractGdpLawNames(source: string): string[] {
@@ -321,12 +332,17 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
     )
     reports.push(report)
 
+    let groupIssueCount = 0
     for (const r of ev.results) {
       laws_checked++
-      if (r.status === 'PROVEN_CHECKED') {
+      const verifiedInReport = report.properties.some(
+        pv => pv.property_id === r.property_id && pv.outcome === 'proven' && pv.status === 'PROVEN_CHECKED',
+      )
+      if (r.status === 'PROVEN_CHECKED' && r.checker?.accepted === true && verifiedInReport) {
         proven++
       } else if (r.status === 'COUNTEREXAMPLE_CONFIRMED') {
         refuted++
+        groupIssueCount++
         blocking_issues.push({
           type: 'LOGIC_BUG',
           severity: 'CRITICAL',
@@ -334,17 +350,19 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
           evidence: `gdp-wired broke law "${r.property_id}"${r.detail ? `: ${r.detail}` : ''}`,
         })
         raiseFloor('BLOCK')
-      } else if (r.status === 'INVALID_EVIDENCE') {
+      } else if (r.status === 'INVALID_EVIDENCE' || r.status === 'PROVEN_CHECKED') {
         unverified++
+        groupIssueCount++
         blocking_issues.push({
           type: 'COMPATIBILITY_RISK',
           severity: 'CRITICAL',
           rule_id: 'FM-003',
-          evidence: `gdp-wired-check rejected certificate for law "${r.property_id}"${r.detail ? `: ${r.detail}` : ''}`,
+          evidence: `gdp-wired-check rejected or did not attest certificate for law "${r.property_id}"${r.detail ? `: ${r.detail}` : ''}`,
         })
         raiseFloor('BLOCK')
       } else {
         unverified++
+        groupIssueCount++
         blocking_issues.push({
           type: 'COMPATIBILITY_RISK',
           severity: 'HIGH',
@@ -354,10 +372,35 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
         raiseFloor(mode === 'required' ? 'BLOCK' : 'REQUEST_REVIEWERS')
       }
     }
+
+    if (report.verdict !== 'PASS' && groupIssueCount === 0) {
+      const reasons = [
+        ...report.properties.flatMap(p => p.reasons),
+        ...report.rejected_evidence.map(e => e.reason),
+      ].filter(Boolean)
+      unverified += Math.max(1, properties.length - proven)
+      blocking_issues.push({
+        type: 'COMPATIBILITY_RISK',
+        severity: 'HIGH',
+        rule_id: 'FM-004',
+        evidence: `gdp-wired formal evaluation did not pass (${report.verdict}${reasons.length ? `: ${reasons.join('; ')}` : ''})`,
+      })
+      raiseFloor(mode === 'required' ? 'BLOCK' : 'REQUEST_REVIEWERS')
+    }
   }
 
-  if (proven > 0 && refuted === 0 && unverified === 0) {
+  if (proven > 0 && refuted === 0 && unverified === 0 && blocking_issues.length === 0) {
     advisory_notes.push(`gdp-wired (${version}) proved and kernel-checked ${proven} law(s) across ${checkedFiles.join(', ')}`)
+  }
+
+  if (blocking_issues.length === 0 && !unavailable && checkedFiles.length > 0 && proven === 0) {
+    blocking_issues.push({
+      type: 'COMPATIBILITY_RISK',
+      severity: 'HIGH',
+      rule_id: 'FM-004',
+      evidence: `gdp-wired produced zero verified proofs across ${checkedFiles.join(', ')}`,
+    })
+    raiseFloor(mode === 'required' ? 'BLOCK' : 'REQUEST_REVIEWERS')
   }
 
   const status: FormalGateResult['status'] =

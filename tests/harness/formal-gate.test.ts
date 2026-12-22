@@ -156,4 +156,42 @@ describe('formal-gate (gdp-wired@0.73.0 integration)', () => {
     expect(() => g.canEnter('finish', true, { strict: true })).toThrow(/strict/i)
     expect(() => g.canEnter('finish', false, { strict: true })).toThrow(/phase\.json not found/i)
   })
+
+  it('never returns FAILED without blocking_issues and verdict_floor when checker omits law claims', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-fg-empty-claims-')))
+    cleanupDirs.push(dir)
+    writeFileSync(join(dir, 'limiter.ts'), '// gdp: law cap holds: used <= cap\nexport const cap = 5\n')
+
+    const baseIO = makeFormalIO('proven')
+    const emptyClaimsIO: VerifierIO = {
+      ...baseIO,
+      exec: async (command, args, opts) => {
+        if (command === 'gdp-wired-check' && args.length > 0) {
+          return {
+            command,
+            args,
+            exit_code: 0,
+            stdout: JSON.stringify([{
+              file: args[args.length - 1],
+              report: { kind: 'laws', accepted: true, claims: [] },
+            }]),
+            stderr: '',
+            timed_out: false,
+            duration_ms: 4,
+          }
+        }
+        return baseIO.exec(command, args, opts)
+      },
+    }
+
+    const res = await runFormalGate({
+      mode: 'required',
+      projectRoot: dir,
+      files: ['limiter.ts'],
+      io: emptyClaimsIO,
+    })
+    expect(res.status).toBe('FAILED')
+    expect(res.blocking_issues.length).toBeGreaterThan(0)
+    expect(res.verdict_floor).toBe('BLOCK')
+  })
 })

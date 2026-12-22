@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
 import { parseActors } from '../issue/approval.js'
 import type { FormalGateMode } from './formal-gate.js'
@@ -10,6 +10,7 @@ export type WorkspaceIsolationKind =
   | 'apfs-cow'
   | 'worktree'
   | 'isolated-branch'
+  | 'unverified-hint'
   | 'ovnfs-legacy'
   | 'shared-main'
   | 'unknown'
@@ -17,6 +18,7 @@ export type WorkspaceIsolationKind =
 export interface WorkspaceIsolationReport {
   kind: WorkspaceIsolationKind
   isolated: boolean
+  verified_cow?: boolean
   branch?: string
   dirty: boolean
   detail: string
@@ -26,7 +28,7 @@ export interface ColonyActorReport {
   actor: string
   allowed: boolean
   sisters_only: boolean
-  source: 'roster' | 'actors.yaml' | 'sisters.json' | 'unrecognized' | 'missing'
+  source: 'roster' | 'trusted-roster' | 'actors.yaml' | 'sisters.json' | 'mismatched' | 'unrecognized' | 'missing'
 }
 
 export interface OrcaDynamicProfileSummary {
@@ -91,6 +93,17 @@ function runGitShort(args: string[], cwd: string): { ok: boolean; out: string } 
   return { ok: (res.status ?? 1) === 0, out: (res.stdout ?? '').trim() }
 }
 
+function verifyApfsFilesystem(absRoot: string): boolean {
+  if (process.platform === 'darwin') {
+    const res = spawnSync('df', ['-T', 'apfs', absRoot], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    return res.status === 0 && (res.stdout ?? '').trim().length > 0
+  }
+  return false
+}
+
 export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolationReport {
   const absRoot = resolve(projectRoot)
   const gitDirRes = runGitShort(['rev-parse', '--git-dir'], absRoot)
@@ -110,6 +123,7 @@ export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolatio
   const branch = branchRes.ok ? branchRes.out : undefined
   const statusRes = runGitShort(['status', '--porcelain'], absRoot)
   const dirty = statusRes.ok && statusRes.out.length > 0
+  const isNonMainBranch = Boolean(branch && branch !== 'master' && branch !== 'main')
 
   if (absRoot.includes('/checkouts/') || absRoot.includes('/ovnfs') || absRoot.endsWith('/checkouts')) {
     return {
@@ -117,17 +131,36 @@ export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolatio
       isolated: false,
       ...(branch ? { branch } : {}),
       dirty,
-      detail: 'Legacy ovnfs checkout path detected; prefer /Users/thoor/scripts/apfs-checkout APFS CoW clones',
+      detail: 'Legacy ovnfs checkout path detected; use an APFS CoW checkout helper (apfs-checkout) instead',
     }
   }
 
   if (absRoot.includes('/apfs-checkouts/')) {
+    let standaloneGitDir = false
+    try {
+      standaloneGitDir = absGitDir === absCommonDir && lstatSync(absGitDir).isDirectory()
+    } catch {
+      standaloneGitDir = false
+    }
+    const apfsFs = verifyApfsFilesystem(absRoot)
+    const verifiedCow = standaloneGitDir && apfsFs && isNonMainBranch
+    if (verifiedCow) {
+      return {
+        kind: 'apfs-cow',
+        isolated: true,
+        verified_cow: true,
+        ...(branch ? { branch } : {}),
+        dirty,
+        detail: `Verified APFS standalone CoW clone on ${branch === 'HEAD' ? 'detached HEAD' : branch} (${basename(absRoot)})`,
+      }
+    }
     return {
-      kind: 'apfs-cow',
-      isolated: true,
+      kind: 'unverified-hint',
+      isolated: false,
+      verified_cow: false,
       ...(branch ? { branch } : {}),
       dirty,
-      detail: `APFS CoW clone isolation verified (${basename(absRoot)})`,
+      detail: `Path hints apfs-checkouts (${basename(absRoot)}) but lacks full isolation proof (standalone .git dir, verified APFS volume, non-main branch)`,
     }
   }
 
@@ -141,7 +174,7 @@ export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolatio
     }
   }
 
-  if (branch && branch !== 'master' && branch !== 'main') {
+  if (isNonMainBranch && branch) {
     return {
       kind: 'isolated-branch',
       isolated: true,
@@ -158,7 +191,7 @@ export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolatio
     isolated: false,
     ...(branch ? { branch } : {}),
     dirty,
-    detail: `Running directly on shared ${branch ?? 'main'} checkout; create an APFS CoW clone (/Users/thoor/scripts/apfs-checkout) or feature branch`,
+    detail: `Running directly on shared ${branch ?? 'main'} checkout; use an isolated apfs-checkout clone or task branch`,
   }
 }
 
@@ -195,27 +228,71 @@ export function checkColonyActor(
   options: { actor?: string; sistersOnly?: boolean } = {},
 ): ColonyActorReport {
   const sistersOnly = options.sistersOnly === true
-  const gitAuthor = runGitShort(['config', 'user.name'], projectRoot)
-  const rawActor = (
-    options.actor?.trim() ||
+  const envActor = (
     process.env.ORCA_ACTOR?.trim() ||
     process.env.ANIMA_AGENT?.trim() ||
     process.env.AGENT_ID?.trim() ||
-    (gitAuthor.ok ? gitAuthor.out : '')
+    ''
   ).trim()
+  const gitAuthor = runGitShort(['config', 'user.name'], projectRoot)
+  const trustedHostActor = (envActor || (gitAuthor.ok ? gitAuthor.out : '')).trim()
+  const actorHint = options.actor?.trim() ?? ''
 
-  if (!rawActor) {
+  // Under --sisters-only, do not allow a caller CLI flag to spoof or override a different host identity,
+  // and require host-sourced identity when no matching trusted identity exists.
+  if (sistersOnly) {
+    if (!trustedHostActor) {
+      return {
+        actor: actorHint,
+        allowed: false,
+        sisters_only: true,
+        source: 'missing',
+      }
+    }
+    if (actorHint && actorHint.toLowerCase() !== trustedHostActor.toLowerCase()) {
+      return {
+        actor: `${actorHint} != ${trustedHostActor}`,
+        allowed: false,
+        sisters_only: true,
+        source: 'mismatched',
+      }
+    }
+    const normalized = trustedHostActor.toLowerCase()
+    if (matchesSisterIdentity(normalized)) {
+      return { actor: trustedHostActor, allowed: true, sisters_only: true, source: 'roster' }
+    }
+    // Check optional host-provided roster outside candidate repo only (never candidate .orca/sisters.json).
+    const trustedRosterPath = process.env.ORCA_TRUSTED_ROSTER_PATH?.trim()
+    if (trustedRosterPath && existsSync(trustedRosterPath)) {
+      try {
+        const parsed = parseActors(readFileSync(trustedRosterPath, 'utf8'))
+        const known = [
+          ...parsed.agents.map(a => a.toLowerCase()),
+          ...parsed.reviewers.map(r => r.login.toLowerCase()),
+        ]
+        if (known.includes(normalized) || known.includes(stripBotSuffix(normalized))) {
+          return { actor: trustedHostActor, allowed: true, sisters_only: true, source: 'trusted-roster' }
+        }
+      } catch {
+        // fail closed
+      }
+    }
     return {
-      actor: '',
-      allowed: !sistersOnly,
-      sisters_only: sistersOnly,
-      source: 'missing',
+      actor: trustedHostActor,
+      allowed: false,
+      sisters_only: true,
+      source: 'unrecognized',
     }
   }
 
+  // Non-enforced advisory mode accepts --actor as an identity hint alongside repo rosters.
+  const rawActor = actorHint || trustedHostActor
+  if (!rawActor) {
+    return { actor: '', allowed: true, sisters_only: false, source: 'missing' }
+  }
   const normalized = rawActor.toLowerCase()
   if (matchesSisterIdentity(normalized)) {
-    return { actor: rawActor, allowed: true, sisters_only: sistersOnly, source: 'roster' }
+    return { actor: rawActor, allowed: true, sisters_only: false, source: 'roster' }
   }
 
   const actorsPath = join(projectRoot, 'openspec', 'actors.yaml')
@@ -227,10 +304,10 @@ export function checkColonyActor(
         ...parsed.reviewers.map(r => r.login.toLowerCase()),
       ]
       if (known.includes(normalized) || known.includes(stripBotSuffix(normalized))) {
-        return { actor: rawActor, allowed: true, sisters_only: sistersOnly, source: 'actors.yaml' }
+        return { actor: rawActor, allowed: true, sisters_only: false, source: 'actors.yaml' }
       }
     } catch {
-      // Ignore malformed optional actors.yaml here; issue/workflow commands validate it explicitly.
+      // Ignore malformed optional actors.yaml
     }
   }
 
@@ -247,19 +324,14 @@ export function checkColonyActor(
         list.filter((x): x is string => typeof x === 'string').map(x => x.trim().toLowerCase()),
       )
       if (normalizedSet.has(normalized)) {
-        return { actor: rawActor, allowed: true, sisters_only: sistersOnly, source: 'sisters.json' }
+        return { actor: rawActor, allowed: true, sisters_only: false, source: 'sisters.json' }
       }
     } catch {
-      // Fail closed if custom sisters.json is invalid
+      // Ignore malformed optional file in advisory mode
     }
   }
 
-  return {
-    actor: rawActor,
-    allowed: !sistersOnly,
-    sisters_only: sistersOnly,
-    source: 'unrecognized',
-  }
+  return { actor: rawActor, allowed: true, sisters_only: false, source: 'unrecognized' }
 }
 
 export function resolveOrcaDynamicProfile(params: {

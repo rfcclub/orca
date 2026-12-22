@@ -17,7 +17,11 @@ import {
   type OrcaProfileMode,
   type WorkspaceIsolationReport,
 } from './colony-workflow.js'
-import type { GateVerdict } from './types.js'
+import {
+  GATE_VERDICTS,
+  normalizeGateVerdict,
+  type GateVerdict,
+} from './types.js'
 import type { GdpWiredOptions, VerifierIO } from 'seal-gate/dist/formal/index.js'
 
 export type IssueCheckDecision = 'SHIP' | 'HOLD' | 'REQUEST_REVIEWERS'
@@ -90,6 +94,7 @@ export interface IssueCheckReceipt {
   workspace_isolation: WorkspaceIsolationReport
   colony_actor: ColonyActorReport
   seal_verdict: GateVerdict
+  seal_profile_honored?: boolean
   trust_score: number
   blocking_issues: Array<{ type: string; severity: string; rule_id?: string; evidence: string }>
   advisory_notes: string[]
@@ -97,10 +102,28 @@ export interface IssueCheckReceipt {
 }
 
 const ISSUE_REF = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/
-const ZERO_TEST_PATTERN = /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|no\s+tests?\s+(?:found|run|executed|matched)|collected\s+0\s+items|0\s+passing|(?<!\d)0\s+pass(?:ed)?)\b/i
+const ZERO_TEST_PATTERN = /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|no\s+tests?\s+(?:found|run|executed|matched)|collected\s+0\s+items|0\s+passing|(?<!\d)0\s+pass(?:ed)?)\b|^\s*1\.\.0(?:\s|#|$)/im
 const FILTERED_CMD_PATTERN = /(?:--grep\b|--test-name-pattern\b|--filter\b|(?:vitest|jest|pytest|bun\s+test)\b[^\n]*\s(?:-t|-k)\s)/i
-const ONLY_TEST_DIFF_PATTERN = /^\+.*\.(?:only)\s*\(|^\+.*\b(?:fdescribe|fit)\s*\(/m
-const FAIL_LOG_PATTERN = /\b(?:command\s+not\s+found|exit\s+code\s+[1-9]\d*|ERR!|FAILED|FAILURE)\b|(?:^|[\s:✓✗×-])FAIL\b/i
+const ONLY_TEST_CALL_PATTERN = /(?:^|\W)(?:it|test|describe|context|suite)\.only\s*\(|\b(?:fdescribe|fit)\s*\(/
+const TEST_FILE_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec)\/|(?:\.test|\.spec)\.[^./]+$/i
+const ZERO_FAIL_OK_PATTERN = /\b0\s+fail(?:ed|ures?|ing)?\b/gi
+const FAIL_LOG_PATTERN = /\b(?:command\s+not\s+found|exit\s+code\s+[1-9]\d*|ERR!|[1-9]\d*\s+fail(?:ed|ures?|ing)?|fail(?:ed|ures?)?\s*[:=]\s*[1-9]\d*|Tests?:\s+[^\n]*[1-9]\d*\s+failed)\b|^\s*(?:\(fail\)|---\s*FAIL\b|FAIL[:\s]|✗\s|×\s|FAILED\b)/im
+
+function hasAddedOnlyInTestFiles(diffOutput: string): boolean {
+  let currentFile = ''
+  for (const line of diffOutput.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const m = /^diff --git a\/.+ b\/(.+)$/.exec(line)
+      currentFile = m ? m[1]! : ''
+      continue
+    }
+    if (!line.startsWith('+') || line.startsWith('+++')) continue
+    if (!currentFile || !TEST_FILE_PATH_RE.test(currentFile)) continue
+    const code = line.slice(1)
+    if (ONLY_TEST_CALL_PATTERN.test(code)) return true
+  }
+  return false
+}
 
 const sha256Text = (s: string) => createHash('sha256').update(s).digest('hex')
 
@@ -138,6 +161,7 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
   headSha: string
   diffOutput: string
   reviewedFiles: string[]
+  statusOutput: string
 } {
   const headRes = runGit(['rev-parse', '--verify', 'HEAD'], root, maxBytes)
   if (headRes.status !== 0) {
@@ -155,21 +179,22 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
 
   const pickRef = (): string => {
     if (explicitBase) return explicitBase
-    const wt = runGit(['diff', '--quiet', 'HEAD'], root, maxBytes)
-    const cached = runGit(['diff', '--cached', '--quiet', 'HEAD'], root, maxBytes)
-    if (wt.status !== 0 || cached.status !== 0) return 'HEAD'
+    // Diff from merge-base against upstream so both committed branch edits and
+    // uncommitted working-tree/staged edits remain included together.
     for (const candidate of ['origin/master', 'origin/main', 'master', 'main']) {
-      if (runGit(['rev-parse', '--verify', candidate], root, maxBytes).status === 0) {
-        return `${candidate}...HEAD`
+      if (runGit(['rev-parse', '--verify', candidate], root, maxBytes).status !== 0) continue
+      const mbRes = runGit(['merge-base', candidate, 'HEAD'], root, maxBytes)
+      const mb = mbRes.stdout.trim()
+      if (mbRes.status === 0 && mb && mb !== headSha) {
+        return mb
       }
+      break
     }
     return 'HEAD'
   }
 
   const baseRef = pickRef()
-  const args = baseRef.includes('...')
-    ? ['diff', baseRef]
-    : ['diff', baseRef]
+  const args = ['diff', baseRef]
 
   const diffRes = runGit(args, root, maxBytes)
   if (diffRes.error?.code === 'ENOBUFS') {
@@ -208,11 +233,25 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
     })
   }
 
+  const statusRes = runGit(['status', '--porcelain'], root, maxBytes)
+  if (statusRes.status !== 0) {
+    throw new DiffCollectionError('git_failed', `git status --porcelain failed: ${boundDiagnostic(statusRes.stderr)}`, {
+      command: 'git status --porcelain',
+      status: statusRes.status,
+      signal: null,
+      errorCode: statusRes.error?.code ?? null,
+      stderr: boundDiagnostic(statusRes.stderr),
+      partialBytes: 0,
+      maxBytes,
+    })
+  }
+
   return {
     baseRef,
     headSha,
     diffOutput: diffRes.stdout,
     reviewedFiles: filesRes.stdout.split('\0').filter(Boolean),
+    statusOutput: statusRes.stdout,
   }
 }
 
@@ -284,7 +323,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
       type: 'SECURITY_RISK',
       severity: 'CRITICAL',
       rule_id: 'COLONY-ACTOR-REJECTED',
-      evidence: `--sisters-only refused unrecognized actor "${colonyActor.actor || '(empty)'}" (add to openspec/actors.yaml or .orca/sisters.json)`,
+      evidence: `--sisters-only refused identity "${colonyActor.actor || '(empty)'}" (${colonyActor.source}; requires host identity matching Colony sisters roster or ORCA_TRUSTED_ROSTER_PATH)`,
     })
   }
 
@@ -301,12 +340,12 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     }
   }
 
-  if (ONLY_TEST_DIFF_PATTERN.test(initialDiff.diffOutput)) {
+  if (hasAddedOnlyInTestFiles(initialDiff.diffOutput)) {
     blocking.push({
       type: 'TEST_GAP',
       severity: 'CRITICAL',
       rule_id: 'TW206',
-      evidence: 'Diff adds focused test modifier (.only / fit / fdescribe); full suite cannot pass cleanly',
+      evidence: 'Diff adds focused test modifier (.only / fit / fdescribe) in a test file; full suite cannot pass cleanly',
     })
   }
 
@@ -330,6 +369,13 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
         rule_id: 'ISSUE-TEST-FAIL',
         evidence: `Test command failed (exit ${testRun.exit_code}): ${opts.testCmd}`,
       })
+    } else if (!testLog.trim()) {
+      blocking.push({
+        type: 'TEST_GAP',
+        severity: 'CRITICAL',
+        rule_id: 'E001',
+        evidence: `Test command exited 0 with empty output: ${opts.testCmd}`,
+      })
     } else if (ZERO_TEST_PATTERN.test(testLog)) {
       blocking.push({
         type: 'TEST_GAP',
@@ -342,7 +388,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     const absLog = resolve(root, opts.testLogPath)
     if (!existsSync(absLog)) throw new Error(`--test-log file not found: ${absLog}`)
     testLog = readFileSync(absLog, 'utf8')
-    const withoutZeroFail = testLog.replace(/\b0\s+fail(?:ed|ures?)?\b/gi, '')
+    const withoutZeroFail = testLog.replace(ZERO_FAIL_OK_PATTERN, '')
     if (!testLog.trim() || ZERO_TEST_PATTERN.test(testLog) || FAIL_LOG_PATTERN.test(withoutZeroFail)) {
       blocking.push({
         type: 'TEST_GAP',
@@ -412,6 +458,15 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     },
   })
 
+  const sealProfileHonored = Boolean(
+    (sealRes as unknown as { dynamic_profile?: unknown }).dynamic_profile,
+  )
+  if (!sealProfileHonored && !opts.sealReviewFn) {
+    advisory_notes.push(
+      `Installed seal-gate did not report dynamic_profile; profile '${profileSummary.resolved}' enforced by orca check formal/isolation controls`,
+    )
+  }
+
   for (const bi of sealRes.blocking_issues ?? []) {
     blocking.push({
       type: bi.type,
@@ -422,24 +477,39 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   }
   advisory_notes.push(...(sealRes.advisory_notes ?? []))
 
-  // Re-verify tree/HEAD did not drift while tests/tools executed.
+  // Re-verify HEAD, diff, and working-tree status did not drift while tests/tools executed.
   const finalDiff = collectBranchOrTreeDiff(root, initialDiff.baseRef, maxBytes)
-  if (finalDiff.headSha !== initialDiff.headSha || finalDiff.diffOutput !== initialDiff.diffOutput) {
-    throw new Error('Repository HEAD or reviewed diff changed while orca check was running; rerun cleanly')
+  if (
+    finalDiff.headSha !== initialDiff.headSha ||
+    finalDiff.diffOutput !== initialDiff.diffOutput ||
+    finalDiff.statusOutput !== initialDiff.statusOutput
+  ) {
+    throw new Error('Repository HEAD, reviewed diff, or working tree status changed while orca check was running; rerun cleanly')
   }
 
-  let effectiveVerdict: GateVerdict = sealRes.verdict as GateVerdict
+  const normalizedSealVerdict = normalizeGateVerdict(String(sealRes.verdict ?? ''))
+  let effectiveVerdict: GateVerdict
+  if ((GATE_VERDICTS as readonly string[]).includes(normalizedSealVerdict)) {
+    effectiveVerdict = normalizedSealVerdict as GateVerdict
+  } else {
+    blocking.push({
+      type: 'OTHER',
+      severity: 'CRITICAL',
+      rule_id: 'ISSUE-UNKNOWN-VERDICT',
+      evidence: `Unrecognized Seal verdict "${String(sealRes.verdict)}" fails closed`,
+    })
+    effectiveVerdict = 'BLOCK'
+  }
+
   if (formalGate.verdict_floor === 'BLOCK') effectiveVerdict = 'BLOCK'
   else if (formalGate.verdict_floor === 'REQUEST_REVIEWERS' && effectiveVerdict !== 'BLOCK') {
     effectiveVerdict = 'REQUEST_REVIEWERS'
   }
 
-  let decision: IssueCheckDecision = 'SHIP'
-  if (blocking.length > 0 || effectiveVerdict === 'BLOCK' || effectiveVerdict === 'REVISE') {
-    decision = effectiveVerdict === 'REQUEST_REVIEWERS' && !blocking.some(b => b.severity === 'CRITICAL')
-      ? 'REQUEST_REVIEWERS'
-      : 'HOLD'
-  } else if (effectiveVerdict === 'REQUEST_REVIEWERS') {
+  let decision: IssueCheckDecision = 'HOLD'
+  if (blocking.length === 0 && (effectiveVerdict === 'PASS' || effectiveVerdict === 'PASS_WITH_WARNINGS')) {
+    decision = 'SHIP'
+  } else if (effectiveVerdict === 'REQUEST_REVIEWERS' && !blocking.some(b => b.severity === 'CRITICAL')) {
     decision = 'REQUEST_REVIEWERS'
   }
 
@@ -467,6 +537,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     workspace_isolation: workspaceIsolation,
     colony_actor: colonyActor,
     seal_verdict: effectiveVerdict,
+    seal_profile_honored: sealProfileHonored,
     trust_score: sealRes.trust_score,
     blocking_issues: blocking,
     advisory_notes,
