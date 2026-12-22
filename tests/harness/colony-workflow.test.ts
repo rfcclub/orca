@@ -295,7 +295,8 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
       expect(filteredRes.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
     }
 
-    // Non-executable .only() in test file comments or strings must NOT trigger TW206
+    // Non-executable .only() in test file comments or strings must NOT trigger TW206,
+    // while executable it.only/test.only AFTER a URL string literal on the same line MUST trigger TW206!
     writeFileSync(join(root, 'safe.test.ts'), [
       '// it.only("x", () => {})',
       'const s = "it.only("',
@@ -309,6 +310,23 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
       execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 pass, 0 fail', duration_ms: 1 }),
     })
     expect(commentOnlyOk.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(false)
+
+    for (const urlThenOnly of [
+      "const url = 'https://example.org'; it.only('a', () => {})",
+      "expect(p).toBe('http://x/y'); test.only('covers it', () => {})",
+    ]) {
+      writeFileSync(join(root, 'url-only.test.ts'), `${urlThenOnly}\n`)
+      execSync('git add url-only.test.ts', { cwd: root })
+      const urlOnlyBlocked = await runIssueCheck({
+        projectRoot: root,
+        formal: 'off',
+        testCmd: 'echo "1 pass, 0 fail"',
+        execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 pass, 0 fail', duration_ms: 1 }),
+      })
+      expect(urlOnlyBlocked.decision).toBe('HOLD')
+      expect(urlOnlyBlocked.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+    }
+    execSync('git rm -qf url-only.test.ts', { cwd: root })
 
     // Explicit profile without Seal confirmation withholds SHIP (ISSUE-PROFILE-UNSUPPORTED / MISMATCH)
     const unsupportedProfile = await runIssueCheck({

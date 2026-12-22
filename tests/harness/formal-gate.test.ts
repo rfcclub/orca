@@ -223,11 +223,15 @@ describe('formal-gate (gdp-wired@0.73.0 integration)', () => {
     expect(mixedReq.blocking_issues.some(i => i.rule_id === 'FM-005' && i.evidence.includes('quota.ts'))).toBe(true)
 
     const baseIO = makeFormalIO('proven')
+    let helpCalls = 0
     const partialIO: VerifierIO = {
       ...baseIO,
       exec: async (cmd, args, opts) => {
-        if (cmd === 'gdp-wired' && args.some(a => String(a).endsWith('.py'))) {
-          return { command: cmd, args, exit_code: null, stdout: '', stderr: 'unavailable', timed_out: false, duration_ms: 1, error: 'ENOENT' }
+        if (cmd === 'gdp-wired' && args[0] === 'help') {
+          helpCalls++
+          if (helpCalls > 1) {
+            return { command: cmd, args, exit_code: 1, stdout: '', stderr: 'python unavailable', timed_out: false, duration_ms: 1 }
+          }
         }
         return baseIO.exec(cmd, args, opts)
       },
@@ -238,9 +242,10 @@ describe('formal-gate (gdp-wired@0.73.0 integration)', () => {
       files: ['limiter.ts', 'budget.py'],
       io: partialIO,
     })
+    expect(partialAuto.blocking_issues).toEqual([])
+    expect(partialAuto.status).toBe('PARTIAL')
     expect(partialAuto.proven).toBe(1)
-    expect(partialAuto.unverified).toBeGreaterThanOrEqual(1)
-    expect(partialAuto.status).not.toBe('PROVEN_CHECKED')
+    expect(partialAuto.unverified).toBe(1)
     expect(partialAuto.proven_files).toEqual(['limiter.ts'])
     expect(partialAuto.skipped_files).toEqual(['budget.py'])
   })

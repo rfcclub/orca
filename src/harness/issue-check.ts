@@ -110,11 +110,51 @@ const ZERO_FAIL_OK_PATTERN = /\b(?:0\s+fail(?:ed|ures?|ing)?|fail(?:ed|ures?)?\s
 const PASSING_TEST_LINE_RE = /^\s*(?:✓|✔|\(pass\)|PASS\s+(?=\S)|ok\s+[1-9]\d*\s+-(?![^\n]*#\s*(?:SKIP|TODO)\b)).*$/gm
 const FAIL_LOG_PATTERN = /\b(?:command\s+not\s+found|exit\s+(?:code\s+)?[1-9]\d*|ERR!|[1-9]\d*\s+fail(?:ed|ures?|ing)?|fail(?:ed|ures?)?\s*[:=]\s*[1-9]\d*|Tests?:\s+[^\n]*[1-9]\d*\s+failed)\b|^\s*(?:not\s+ok\b|(?:#\s*)?fail(?:ed)?\s+[1-9]\d*\b|\(fail\)|---\s*FAIL\b|FAIL[:\s]|✗\s|×\s|FAILED\b)/im
 
-function stripCommentsAndStringLiterals(codeLine: string): string {
-  return codeLine
-    .replace(/\/\/.*$/, '')
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""')
+function tokenizeCodeLine(
+  codeLine: string,
+  inBlockComment: boolean,
+): { cleaned: string; inBlockComment: boolean } {
+  let out = ''
+  let i = 0
+  while (i < codeLine.length) {
+    if (inBlockComment) {
+      const end = codeLine.indexOf('*/', i)
+      if (end < 0) return { cleaned: out, inBlockComment: true }
+      inBlockComment = false
+      i = end + 2
+      continue
+    }
+    const ch = codeLine[i]!
+    const next = codeLine[i + 1]
+    if (ch === '/' && next === '/') {
+      break
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true
+      i += 2
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch
+      i++
+      while (i < codeLine.length) {
+        if (codeLine[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (codeLine[i] === quote) {
+          i++
+          break
+        }
+        i++
+      }
+      out += '""'
+      continue
+    }
+    out += ch
+    i++
+  }
+  return { cleaned: out, inBlockComment: false }
 }
 
 function hasAddedOnlyInTestFiles(diffOutput: string): boolean {
@@ -129,23 +169,10 @@ function hasAddedOnlyInTestFiles(diffOutput: string): boolean {
     }
     if (!line.startsWith('+') || line.startsWith('+++')) continue
     if (!currentFile || !TEST_FILE_PATH_RE.test(currentFile)) continue
-    let code = line.slice(1)
-    if (inBlockComment) {
-      const end = code.indexOf('*/')
-      if (end < 0) continue
-      inBlockComment = false
-      code = code.slice(end + 2)
-    }
-    const stripped = stripCommentsAndStringLiterals(code)
-    const openIdx = stripped.indexOf('/*')
-    if (openIdx >= 0) {
-      inBlockComment = true
-      const beforeBlock = stripped.slice(0, openIdx)
-      if (ONLY_TEST_CALL_PATTERN.test(beforeBlock)) return true
-      continue
-    }
-    if (/^\s*\*/.test(stripped)) continue
-    if (ONLY_TEST_CALL_PATTERN.test(stripped)) return true
+    const tokenized = tokenizeCodeLine(line.slice(1), inBlockComment)
+    inBlockComment = tokenized.inBlockComment
+    if (/^\s*\*/.test(tokenized.cleaned)) continue
+    if (ONLY_TEST_CALL_PATTERN.test(tokenized.cleaned)) return true
   }
   return false
 }
