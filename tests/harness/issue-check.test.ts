@@ -1,0 +1,122 @@
+import { execSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { cmdCheck } from '../../src/cli/commands/check.js'
+import { runIssueCheck } from '../../src/harness/issue-check.js'
+
+const dirs: string[] = []
+afterEach(() => {
+  while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+function setupRepo(withChange = true): string {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'orca-issue-chk-')))
+  dirs.push(root)
+  writeFileSync(join(root, 'rate.ts'), 'export function allow(n: number) { return n <= 5 }\n')
+  writeFileSync(join(root, 'rate.test.ts'), 'expect(allow(5)).toBe(true)\n')
+  execSync('git init -q && git config user.email t@e.com && git config user.name t && git add . && git commit -qm base', { cwd: root })
+  if (withChange) {
+    writeFileSync(join(root, 'rate.ts'), 'export function allow(n: number) { return n >= 0 && n <= 5 }\n')
+  }
+  return root
+}
+
+const VALID_ISSUE_MD = `## Summary
+Reject negative inputs cleanly.
+
+## Acceptance Criteria
+- AC-1: WHEN n is negative THEN allow returns false
+- AC-2: WHEN n is within budget THEN allow returns true
+`
+
+describe('orca check (zero-folder issue-pr common workflow)', () => {
+  it('returns SHIP receipt bound to HEAD SHA and diff SHA without any orca/changes folder', async () => {
+    const root = setupRepo(true)
+    const receiptPath = join(root, '.tmp-receipt.json')
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      issue: 'rfcclub/orca#100',
+      readIssueBody: () => VALID_ISSUE_MD,
+      testCmd: 'echo "2 pass, 0 fail"',
+      buildCmd: 'echo "tsc 0 errors"',
+      formal: 'off',
+      receiptPath,
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ negative case ok\n2 pass, 0 fail', duration_ms: 5 }),
+    })
+
+    expect(existsSync(join(root, 'orca'))).toBe(false)
+    expect(receipt.workflow).toBe('issue-pr')
+    expect(receipt.decision).toBe('SHIP')
+    expect(receipt.spec_source?.source).toBe('github:rfcclub/orca#100')
+    expect(receipt.spec_source?.criteria_ids).toEqual(['AC-1', 'AC-2'])
+    expect(receipt.reviewed_files).toEqual(['rate.ts'])
+    expect(existsSync(receiptPath)).toBe(true)
+    expect(JSON.parse(readFileSync(receiptPath, 'utf8')).diff_sha256).toBe(receipt.diff_sha256)
+  })
+
+  it('holds on zero-test runs, filtered test runs, added .only(), and missing test proof', async () => {
+    const root = setupRepo(true)
+
+    const zeroTests = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'bun test',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: 'Ran 0 tests\n0 pass\n0 fail', duration_ms: 1 }),
+    })
+    expect(zeroTests.decision).toBe('HOLD')
+    expect(zeroTests.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+
+    const filtered = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'vitest run -t "allow"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 pass, 0 fail', duration_ms: 1 }),
+    })
+    expect(filtered.decision).toBe('HOLD')
+    expect(filtered.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+
+    const noTests = await runIssueCheck({ projectRoot: root, formal: 'off' })
+    expect(noTests.decision).toBe('HOLD')
+    expect(noTests.blocking_issues.some(b => b.rule_id === 'ISSUE-NO-TESTS')).toBe(true)
+
+    writeFileSync(join(root, 'rate.test.ts'), 'it.only("neg", () => expect(allow(-1)).toBe(false))\n')
+    const onlyReceipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'bun test',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ negative test ok\n1 pass, 0 fail', duration_ms: 1 }),
+    })
+    expect(onlyReceipt.decision).toBe('HOLD')
+    expect(onlyReceipt.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+  })
+
+  it('cmdCheck CLI parses flags and returns exit code 0 on SHIP / 1 on HOLD', async () => {
+    const root = setupRepo(true)
+    const specFile = join(root, 'issue.md')
+    writeFileSync(specFile, VALID_ISSUE_MD)
+    execSync('git add issue.md', { cwd: root })
+
+    const logs: string[] = []
+    const origLog = console.log
+    console.log = (...a: unknown[]) => logs.push(a.join(' '))
+    try {
+      const failCode = await cmdCheck(['--spec', 'issue.md', '--formal', 'off', '--json'], { root })
+      expect(failCode).toBe(1)
+      expect(JSON.parse(logs[0]!).decision).toBe('HOLD')
+
+      logs.length = 0
+      const passCode = await cmdCheck([
+        '--spec', 'issue.md',
+        '--test-cmd', 'printf "✓ negative reject test ok\\n2 pass, 0 fail\\n"',
+        '--formal', 'off',
+        '--json',
+      ], { root })
+      expect(passCode).toBe(0)
+      expect(JSON.parse(logs[0]!).decision).toBe('SHIP')
+    } finally {
+      console.log = origLog
+    }
+  })
+})

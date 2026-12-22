@@ -40,6 +40,7 @@ NEVER claim something is done without evidence. Run the verification commands, r
    - Does the build still work?
    - Are there new lint errors?
    - Did you break any dependent modules?
+   - For zero-folder PRs, run `orca check --profile auto --test-cmd "<full-suite-cmd>" --build-cmd "<build-cmd>"` (add `--sisters-only --require-isolation` for Colony workflows) to verify SHA-bound diff, full suite execution (no `0 tests ran`, no `.only()`, no `-t`/`--grep` filters), and `gdp-wired` invariants on stateful code (`budget`, `cap`, `quota`, `rateLimit`, `transition`, `permission`).
 
 5. **Document the evidence.** In your commit message or task update:
    - What command you ran

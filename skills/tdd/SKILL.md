@@ -49,12 +49,14 @@ Iron Law: no production code without a failing test first. RED → GREEN → REF
 ## Output
 
 - Production code + test files
-- `.traceability.yaml` in change directory
+- Stateful business/safety rules (`budget`, `quota`, `cap`, `rateLimit`, `transition`, `entitlement`, `permission`, `balance`) annotated with `// gdp: law <name>: <expr>` for `gdp-wired` formal verification when `--formal auto` / `--profile auto` escalates
+- `.traceability.yaml` in change directory (when using structured OpenSpec workflow)
 
 ## Validation
 
 - No production code committed without preceding failing test
-- Every test name references a scenario ID
+- Every test name references a scenario ID (or issue acceptance criterion AC-N)
+- Full test suite executed (never rely on `.only()`, `.skip()`, or `-t` / `--grep` filtered passes as final evidence)
 - REFACTOR does not break tests
 - Traceability covers all SHALL/MUST scenarios
 

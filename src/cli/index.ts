@@ -30,6 +30,7 @@ import { cmdLoop, cmdLoopWatch } from './commands/loop.js';
 import { readFileSync } from 'node:fs';
 import { getChangeDir } from './utils.js';
 import { cmdCheckContract } from './commands/check-contract.js';
+import { cmdCheck } from './commands/check.js';
 import { cmdVerifyReceipt } from './commands/verify-receipt.js';
 import { resolveSpecSource } from '../verify/spec-source.js';
 
@@ -154,12 +155,20 @@ switch (command) {
     cmdSelfCheck(args[0]);
     break;
   case 'gate-code':
-    if (!args[0]) { console.error('Usage: orca gate-code <name> [--skip-state-check] [--llm [provider]]'); process.exit(1); }
+    if (!args[0]) { console.error('Usage: orca gate-code <name> [--skip-state-check] [--llm [provider]] [--formal <off|auto|required>]'); process.exit(1); }
     {
       const llmIdx = args.indexOf('--llm')
       const llm = llmIdx >= 0 ? (args[llmIdx + 1] && !args[llmIdx + 1].startsWith('-') ? args[llmIdx + 1] : '') : undefined
-      await cmdGateCode(args[0], { skip: process.argv.includes('--skip-state-check'), llm })
+      const formalRaw = argumentValue(args, '--formal')
+      if (formalRaw !== undefined && formalRaw !== 'off' && formalRaw !== 'auto' && formalRaw !== 'required') {
+        console.error(`Invalid --formal mode "${formalRaw}" (expected off, auto, or required)`)
+        process.exit(1)
+      }
+      await cmdGateCode(args[0], { skip: process.argv.includes('--skip-state-check'), llm, formal: formalRaw as ('off' | 'auto' | 'required' | undefined) })
     }
+    break;
+  case 'check':
+    process.exitCode = await cmdCheck(args);
     break;
   case 'gate-plan':
     if (!args[0]) { console.error('Usage: orca gate-plan <name> [--llm [provider]]'); process.exit(1); }
@@ -263,7 +272,11 @@ Harness commands:
                           --max-changes defaults to 1; same loop options apply
   self-check <name>       Scaffold self-check.md (claims, evidence, limitations)
   gate-plan <name>        Run SEAL plan review with criteria locked from the approved intent [--llm [provider]]
-  gate-code <name>        Run SEAL gate on current diff [--skip-state-check] [--llm [provider]]
+  gate-code <name>        Run SEAL gate on current diff [--skip-state-check] [--llm [provider]] [--formal <off|auto|required>]
+  check                   Zero-folder issue-pr gate matching live PR workflows (base/HEAD diff, tests, gdp-wired, Seal)
+                          [--issue owner/repo#n | --spec file] [--base ref] [--test-cmd "..."] [--build-cmd "..."]
+                          [--profile auto|helium|neon|carbon] [--sisters-only] [--actor name] [--require-isolation]
+                          [--formal auto|required|off] [--receipt file] [--json]
   craft <name>            Show craft review verdict (maintainability)
   gate-pipeline           Aggregate all change verdicts → SHIP/HOLD/REQUEST_REVIEWERS
   learn <name>            Extract lessons from gate history
