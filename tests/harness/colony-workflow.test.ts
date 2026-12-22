@@ -45,14 +45,24 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
     const apfsDir = join(parent, 'apfs-checkouts', 'aura-task')
     mkdirSync(apfsDir, { recursive: true })
     initGit(apfsDir, { 'a.ts': 'export const a = 1\n' }, 'aura/cow-task')
-    const apfsIso = detectWorkspaceIsolation(apfsDir)
-    expect(apfsIso).toMatchObject({ kind: 'apfs-cow', isolated: true, verified_cow: true })
+    // Without a trusted host checkout record, fresh git init inside /apfs-checkouts/ is unverified on all OSes
+    expect(detectWorkspaceIsolation(apfsDir)).toMatchObject({ kind: 'unverified-hint', isolated: false, verified_cow: false })
+    const trustedRes = detectWorkspaceIsolation(apfsDir, {
+      trustedCowRecord: { checkout_path: apfsDir, branch: 'aura/cow-task' },
+    })
+    if (process.platform === 'darwin') {
+      expect(trustedRes).toMatchObject({ kind: 'apfs-cow', isolated: true, verified_cow: true })
+    } else {
+      expect(trustedRes).toMatchObject({ kind: 'unverified-hint', isolated: false, verified_cow: false })
+    }
 
-    // A repository in an apfs-checkouts directory on shared main must fail closed (unverified-hint)
+    // A repository in an apfs-checkouts directory on shared main must fail closed even with a record
     const fakeApfsDir = join(parent, 'apfs-checkouts', 'fake-on-main')
     mkdirSync(fakeApfsDir, { recursive: true })
     initGit(fakeApfsDir, { 'a.ts': 'export const a = 1\n' }, 'main')
-    expect(detectWorkspaceIsolation(fakeApfsDir)).toMatchObject({ kind: 'unverified-hint', isolated: false, verified_cow: false })
+    expect(detectWorkspaceIsolation(fakeApfsDir, {
+      trustedCowRecord: { checkout_path: fakeApfsDir, branch: 'main' },
+    })).toMatchObject({ kind: 'unverified-hint', isolated: false, verified_cow: false })
 
     const ovnfsDir = join(parent, 'checkouts', 'legacy-task')
     mkdirSync(ovnfsDir, { recursive: true })
@@ -60,7 +70,7 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
     expect(detectWorkspaceIsolation(ovnfsDir)).toMatchObject({ kind: 'ovnfs-legacy', isolated: false })
   })
 
-  it('validates Colony sisters roster under --sisters-only without self-attestation or --actor override', () => {
+  it('validates Colony sisters roster under --sisters-only strictly from trusted host env without git-author fallback', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'orca-sisters-')))
     dirs.push(root)
     initGit(root, {
@@ -72,15 +82,32 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
     expect(checkColonyActor(root, { actor: 'custom-sister', sistersOnly: false })).toMatchObject({ allowed: true, source: 'actors.yaml' })
     expect(checkColonyActor(root, { actor: 'external-stranger', sistersOnly: false })).toMatchObject({ allowed: true, source: 'sisters.json' })
 
-    // Under --sisters-only, host identity (git user.name = external-stranger) cannot spoof via --actor or .orca/sisters.json
-    expect(checkColonyActor(root, { actor: 'aura', sistersOnly: true })).toMatchObject({ allowed: false, source: 'mismatched' })
-    expect(checkColonyActor(root, { sistersOnly: true })).toMatchObject({ allowed: false, source: 'unrecognized' })
+    const prevActor = process.env.ORCA_ACTOR
+    const prevAnima = process.env.ANIMA_AGENT
+    const prevAgent = process.env.AGENT_ID
+    delete process.env.ORCA_ACTOR
+    delete process.env.ANIMA_AGENT
+    delete process.env.AGENT_ID
+    try {
+      // Negative control: repo-local git config user.name = aura MUST fail closed when host env is unset
+      const sisterGitOnly = realpathSync(mkdtempSync(join(tmpdir(), 'orca-sister-gitonly-')))
+      dirs.push(sisterGitOnly)
+      initGit(sisterGitOnly, { 'a.ts': 'export const a = 1\n' }, 'aura/feat', 'aura')
+      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: false, source: 'missing' })
+      expect(checkColonyActor(sisterGitOnly, { actor: 'aura', sistersOnly: true })).toMatchObject({ allowed: false, source: 'missing' })
 
-    const sisterRoot = realpathSync(mkdtempSync(join(tmpdir(), 'orca-sister-host-')))
-    dirs.push(sisterRoot)
-    initGit(sisterRoot, { 'a.ts': 'export const a = 1\n' }, 'aura/feat', 'aura')
-    expect(checkColonyActor(sisterRoot, { sistersOnly: true })).toMatchObject({ allowed: true, source: 'roster' })
-    expect(checkColonyActor(sisterRoot, { actor: 'aura', sistersOnly: true })).toMatchObject({ allowed: true, source: 'roster' })
+      process.env.ORCA_ACTOR = 'aura'
+      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: true, source: 'roster' })
+      expect(checkColonyActor(sisterGitOnly, { actor: 'aura', sistersOnly: true })).toMatchObject({ allowed: true, source: 'roster' })
+      expect(checkColonyActor(sisterGitOnly, { actor: 'coda', sistersOnly: true })).toMatchObject({ allowed: false, source: 'mismatched' })
+    } finally {
+      if (prevActor !== undefined) process.env.ORCA_ACTOR = prevActor
+      else delete process.env.ORCA_ACTOR
+      if (prevAnima !== undefined) process.env.ANIMA_AGENT = prevAnima
+      else delete process.env.ANIMA_AGENT
+      if (prevAgent !== undefined) process.env.AGENT_ID = prevAgent
+      else delete process.env.AGENT_ID
+    }
   })
 
   it('auto profile picks carbon (formal off) on docs-only diff and helium (formal required) on stateful diff', () => {
@@ -135,6 +162,8 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
     const logs: string[] = []
     const origLog = console.log
     console.log = (...a: unknown[]) => logs.push(a.join(' '))
+    const prevActor = process.env.ORCA_ACTOR
+    process.env.ORCA_ACTOR = 'aura'
     try {
       const code = await cmdCheck([
         '--profile', 'auto',
@@ -245,6 +274,69 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
       })).rejects.toThrow(/changed while orca check was running/i)
     } finally {
       console.log = origLog
+      if (prevActor !== undefined) process.env.ORCA_ACTOR = prevActor
+      else delete process.env.ORCA_ACTOR
     }
+
+    // Filtered commands (-t / --testNamePattern across npm/pnpm/jest) all fail TW206
+    for (const filteredCmd of [
+      'npm test -- -t "quota"',
+      'pnpm test -t quota',
+      'jest -t=quota',
+      'npm test -- --testNamePattern=quota',
+    ]) {
+      const filteredRes = await runIssueCheck({
+        projectRoot: root,
+        formal: 'off',
+        testCmd: filteredCmd,
+        execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 passed', duration_ms: 1 }),
+      })
+      expect(filteredRes.decision).toBe('HOLD')
+      expect(filteredRes.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+    }
+
+    // Non-executable .only() in test file comments or strings must NOT trigger TW206
+    writeFileSync(join(root, 'safe.test.ts'), [
+      '// it.only("x", () => {})',
+      'const s = "it.only("',
+      'expect(s).toContain("only")',
+    ].join('\n'))
+    execSync('git add safe.test.ts', { cwd: root })
+    const commentOnlyOk = await runIssueCheck({
+      projectRoot: root,
+      formal: 'off',
+      testCmd: 'echo "1 pass, 0 fail"',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 pass, 0 fail', duration_ms: 1 }),
+    })
+    expect(commentOnlyOk.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(false)
+
+    // Explicit profile without Seal confirmation withholds SHIP (ISSUE-PROFILE-UNSUPPORTED / MISMATCH)
+    const unsupportedProfile = await runIssueCheck({
+      projectRoot: root,
+      formal: 'off',
+      profile: 'carbon',
+      testCmd: 'echo "1 pass, 0 fail"',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 pass, 0 fail', duration_ms: 1 }),
+    })
+    expect(unsupportedProfile.decision).toBe('HOLD')
+    expect(unsupportedProfile.seal_profile_honored).toBe(false)
+    expect(unsupportedProfile.blocking_issues.some(b => b.rule_id === 'ISSUE-PROFILE-UNSUPPORTED')).toBe(true)
+
+    const mismatchProfile = await runIssueCheck({
+      projectRoot: root,
+      formal: 'off',
+      profile: 'carbon',
+      testCmd: 'echo "1 pass, 0 fail"',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 pass, 0 fail', duration_ms: 1 }),
+      sealReviewFn: async () => ({
+        verdict: 'PASS',
+        trust_score: 100,
+        blocking_issues: [],
+        next_action: 'none',
+        dynamic_profile: { resolved: 'neon' },
+      } as unknown as { verdict: 'PASS'; trust_score: number; blocking_issues: []; next_action: string }),
+    })
+    expect(mismatchProfile.decision).toBe('HOLD')
+    expect(mismatchProfile.blocking_issues.some(b => b.rule_id === 'ISSUE-PROFILE-MISMATCH')).toBe(true)
   })
 })

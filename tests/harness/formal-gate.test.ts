@@ -194,4 +194,54 @@ describe('formal-gate (gdp-wired@0.73.0 integration)', () => {
     expect(res.blocking_issues.length).toBeGreaterThan(0)
     expect(res.verdict_floor).toBe('BLOCK')
   })
+
+  it('catches mixed annotated + unannotated stateful files and missing files in required mode, and splits partial multi-lang runs', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-fg-mixed-')))
+    cleanupDirs.push(dir)
+    writeFileSync(join(dir, 'limiter.ts'), '// gdp: law cap holds: used <= cap\nexport const cap = 5\n')
+    writeFileSync(join(dir, 'quota.ts'), 'export function spendQuota(balance: number) { return balance - 1 }\n')
+    writeFileSync(join(dir, 'budget.py'), '# gdp: law py cap: used <= cap\ndef check(used, cap): return used <= cap\n')
+
+    const missingReq = await runFormalGate({
+      mode: 'required',
+      projectRoot: dir,
+      files: ['does-not-exist.ts'],
+      io: makeFormalIO('proven'),
+    })
+    expect(missingReq.status).toBe('FAILED')
+    expect(missingReq.verdict_floor).toBe('BLOCK')
+    expect(missingReq.blocking_issues.some(i => i.rule_id === 'FM-006')).toBe(true)
+
+    const mixedReq = await runFormalGate({
+      mode: 'required',
+      projectRoot: dir,
+      files: ['limiter.ts', 'quota.ts'],
+      io: makeFormalIO('proven'),
+    })
+    expect(mixedReq.status).toBe('FAILED')
+    expect(mixedReq.verdict_floor).toBe('REQUEST_REVIEWERS')
+    expect(mixedReq.blocking_issues.some(i => i.rule_id === 'FM-005' && i.evidence.includes('quota.ts'))).toBe(true)
+
+    const baseIO = makeFormalIO('proven')
+    const partialIO: VerifierIO = {
+      ...baseIO,
+      exec: async (cmd, args, opts) => {
+        if (cmd === 'gdp-wired' && args.some(a => String(a).endsWith('.py'))) {
+          return { command: cmd, args, exit_code: null, stdout: '', stderr: 'unavailable', timed_out: false, duration_ms: 1, error: 'ENOENT' }
+        }
+        return baseIO.exec(cmd, args, opts)
+      },
+    }
+    const partialAuto = await runFormalGate({
+      mode: 'auto',
+      projectRoot: dir,
+      files: ['limiter.ts', 'budget.py'],
+      io: partialIO,
+    })
+    expect(partialAuto.proven).toBe(1)
+    expect(partialAuto.unverified).toBeGreaterThanOrEqual(1)
+    expect(partialAuto.status).not.toBe('PROVEN_CHECKED')
+    expect(partialAuto.proven_files).toEqual(['limiter.ts'])
+    expect(partialAuto.skipped_files).toEqual(['budget.py'])
+  })
 })

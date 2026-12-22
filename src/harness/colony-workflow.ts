@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
 import { parseActors } from '../issue/approval.js'
 import type { FormalGateMode } from './formal-gate.js'
@@ -14,6 +14,13 @@ export type WorkspaceIsolationKind =
   | 'ovnfs-legacy'
   | 'shared-main'
   | 'unknown'
+
+export interface TrustedCowCheckoutRecord {
+  checkout_path: string
+  source_repo?: string
+  branch?: string
+  created_at?: string
+}
 
 export interface WorkspaceIsolationReport {
   kind: WorkspaceIsolationKind
@@ -104,7 +111,56 @@ function verifyApfsFilesystem(absRoot: string): boolean {
   return false
 }
 
-export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolationReport {
+function matchTrustedCowRecord(
+  absRoot: string,
+  branch: string | undefined,
+  explicitRecord?: TrustedCowCheckoutRecord | null,
+): boolean {
+  let realRoot = absRoot
+  try {
+    realRoot = realpathSync(absRoot)
+  } catch {
+    return false
+  }
+  const verifyEntry = (rec: TrustedCowCheckoutRecord | null | undefined): boolean => {
+    if (!rec || typeof rec.checkout_path !== 'string' || !rec.checkout_path.trim()) return false
+    let recPath = rec.checkout_path
+    try {
+      recPath = realpathSync(rec.checkout_path)
+    } catch {
+      return false
+    }
+    if (recPath !== realRoot) return false
+    if (rec.branch && branch && rec.branch !== branch) return false
+    return true
+  }
+
+  if (explicitRecord !== undefined) {
+    return verifyEntry(explicitRecord)
+  }
+
+  // Host-level registry file outside candidate checkout (never inside candidate repo).
+  const registryPath = process.env.ORCA_COW_CHECKOUT_REGISTRY?.trim()
+  if (registryPath && existsSync(registryPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(registryPath, 'utf8')) as unknown
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { checkouts?: unknown }).checkouts)
+          ? (parsed as { checkouts: unknown[] }).checkouts
+          : []
+      return list.some(item => verifyEntry(item as TrustedCowCheckoutRecord))
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+export function detectWorkspaceIsolation(
+  projectRoot: string,
+  options: { trustedCowRecord?: TrustedCowCheckoutRecord | null } = {},
+): WorkspaceIsolationReport {
   const absRoot = resolve(projectRoot)
   const gitDirRes = runGitShort(['rev-parse', '--git-dir'], absRoot)
   const commonDirRes = runGitShort(['rev-parse', '--git-common-dir'], absRoot)
@@ -143,7 +199,8 @@ export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolatio
       standaloneGitDir = false
     }
     const apfsFs = verifyApfsFilesystem(absRoot)
-    const verifiedCow = standaloneGitDir && apfsFs && isNonMainBranch
+    const trustedRecord = matchTrustedCowRecord(absRoot, branch, options.trustedCowRecord)
+    const verifiedCow = standaloneGitDir && apfsFs && isNonMainBranch && trustedRecord
     if (verifiedCow) {
       return {
         kind: 'apfs-cow',
@@ -160,7 +217,7 @@ export function detectWorkspaceIsolation(projectRoot: string): WorkspaceIsolatio
       verified_cow: false,
       ...(branch ? { branch } : {}),
       dirty,
-      detail: `Path hints apfs-checkouts (${basename(absRoot)}) but lacks full isolation proof (standalone .git dir, verified APFS volume, non-main branch)`,
+      detail: `Directory (${basename(absRoot)}) lacks verified CoW clone provenance (requires standalone .git dir, APFS volume, non-main branch, and trusted host checkout record)`,
     }
   }
 
@@ -228,18 +285,16 @@ export function checkColonyActor(
   options: { actor?: string; sistersOnly?: boolean } = {},
 ): ColonyActorReport {
   const sistersOnly = options.sistersOnly === true
-  const envActor = (
+  const trustedHostActor = (
     process.env.ORCA_ACTOR?.trim() ||
     process.env.ANIMA_AGENT?.trim() ||
     process.env.AGENT_ID?.trim() ||
     ''
   ).trim()
-  const gitAuthor = runGitShort(['config', 'user.name'], projectRoot)
-  const trustedHostActor = (envActor || (gitAuthor.ok ? gitAuthor.out : '')).trim()
   const actorHint = options.actor?.trim() ?? ''
 
-  // Under --sisters-only, do not allow a caller CLI flag to spoof or override a different host identity,
-  // and require host-sourced identity when no matching trusted identity exists.
+  // Under --sisters-only enforcement, require trusted host env identity ONLY (never repo-local
+  // git config user.name, candidate .orca/sisters.json, or unverified --actor CLI flags).
   if (sistersOnly) {
     if (!trustedHostActor) {
       return {
@@ -261,7 +316,6 @@ export function checkColonyActor(
     if (matchesSisterIdentity(normalized)) {
       return { actor: trustedHostActor, allowed: true, sisters_only: true, source: 'roster' }
     }
-    // Check optional host-provided roster outside candidate repo only (never candidate .orca/sisters.json).
     const trustedRosterPath = process.env.ORCA_TRUSTED_ROSTER_PATH?.trim()
     if (trustedRosterPath && existsSync(trustedRosterPath)) {
       try {
@@ -285,8 +339,9 @@ export function checkColonyActor(
     }
   }
 
-  // Non-enforced advisory mode accepts --actor as an identity hint alongside repo rosters.
-  const rawActor = actorHint || trustedHostActor
+  // Non-enforced advisory mode accepts --actor as a hint alongside host/git/repo rosters.
+  const gitAuthor = runGitShort(['config', 'user.name'], projectRoot)
+  const rawActor = actorHint || trustedHostActor || (gitAuthor.ok ? gitAuthor.out : '')
   if (!rawActor) {
     return { actor: '', allowed: true, sisters_only: false, source: 'missing' }
   }

@@ -89,7 +89,7 @@ export interface IssueCheckReceipt {
   }
   test_run?: CommandExecutionSummary
   build_run?: CommandExecutionSummary
-  formal_gate: Pick<FormalGateResult, 'mode' | 'status' | 'laws_checked' | 'proven' | 'refuted' | 'unverified' | 'files'>
+  formal_gate: Pick<FormalGateResult, 'mode' | 'status' | 'laws_checked' | 'proven' | 'refuted' | 'unverified' | 'files' | 'proven_files' | 'skipped_files'>
   profile_resolved: OrcaDynamicProfileSummary
   workspace_isolation: WorkspaceIsolationReport
   colony_actor: ColonyActorReport
@@ -102,25 +102,50 @@ export interface IssueCheckReceipt {
 }
 
 const ISSUE_REF = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/
-const ZERO_TEST_PATTERN = /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|no\s+tests?\s+(?:found|run|executed|matched)|collected\s+0\s+items|0\s+passing|(?<!\d)0\s+pass(?:ed)?)\b|^\s*1\.\.0(?:\s|#|$)/im
-const FILTERED_CMD_PATTERN = /(?:--grep\b|--test-name-pattern\b|--filter\b|(?:vitest|jest|pytest|bun\s+test)\b[^\n]*\s(?:-t|-k)\s)/i
+const ZERO_TEST_PATTERN = /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|no\s+tests?\s+(?:found|run|executed|matched)|collected\s+0\s+items|0\s+passing|(?<!\d)0\s+pass(?:ed)?|0\s+(?:tests?|specs?|examples?)\s+pass(?:ed)?)\b|^\s*1\.\.0(?:\s|#|$)|^\s*#\s*pass\s+0\b/im
+const FILTERED_CMD_PATTERN = /(?:--grep(?:=|\b)|--test-name-pattern(?:=|\b)|--testNamePattern(?:=|\b)|--filter(?:=|\b)|(?:^|[\s"'=])(?:-t|-k)(?:=|\s|$))/i
 const ONLY_TEST_CALL_PATTERN = /(?:^|\W)(?:it|test|describe|context|suite)\.only\s*\(|\b(?:fdescribe|fit)\s*\(/
 const TEST_FILE_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec)\/|(?:\.test|\.spec)\.[^./]+$/i
-const ZERO_FAIL_OK_PATTERN = /\b0\s+fail(?:ed|ures?|ing)?\b/gi
-const FAIL_LOG_PATTERN = /\b(?:command\s+not\s+found|exit\s+code\s+[1-9]\d*|ERR!|[1-9]\d*\s+fail(?:ed|ures?|ing)?|fail(?:ed|ures?)?\s*[:=]\s*[1-9]\d*|Tests?:\s+[^\n]*[1-9]\d*\s+failed)\b|^\s*(?:\(fail\)|---\s*FAIL\b|FAIL[:\s]|✗\s|×\s|FAILED\b)/im
+const ZERO_FAIL_OK_PATTERN = /\b(?:0\s+fail(?:ed|ures?|ing)?|fail(?:ed|ures?)?\s*[:=]\s*0)\b/gi
+const PASSING_TEST_LINE_RE = /^\s*(?:✓|✔|\(pass\)|PASS\s+(?=\S)|ok\s+[1-9]\d*\s+-(?![^\n]*#\s*(?:SKIP|TODO)\b)).*$/gm
+const FAIL_LOG_PATTERN = /\b(?:command\s+not\s+found|exit\s+(?:code\s+)?[1-9]\d*|ERR!|[1-9]\d*\s+fail(?:ed|ures?|ing)?|fail(?:ed|ures?)?\s*[:=]\s*[1-9]\d*|Tests?:\s+[^\n]*[1-9]\d*\s+failed)\b|^\s*(?:not\s+ok\b|(?:#\s*)?fail(?:ed)?\s+[1-9]\d*\b|\(fail\)|---\s*FAIL\b|FAIL[:\s]|✗\s|×\s|FAILED\b)/im
+
+function stripCommentsAndStringLiterals(codeLine: string): string {
+  return codeLine
+    .replace(/\/\/.*$/, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(["'`])(?:\\.|(?!\1).)*\1/g, '""')
+}
 
 function hasAddedOnlyInTestFiles(diffOutput: string): boolean {
   let currentFile = ''
+  let inBlockComment = false
   for (const line of diffOutput.split('\n')) {
     if (line.startsWith('diff --git ')) {
       const m = /^diff --git a\/.+ b\/(.+)$/.exec(line)
       currentFile = m ? m[1]! : ''
+      inBlockComment = false
       continue
     }
     if (!line.startsWith('+') || line.startsWith('+++')) continue
     if (!currentFile || !TEST_FILE_PATH_RE.test(currentFile)) continue
-    const code = line.slice(1)
-    if (ONLY_TEST_CALL_PATTERN.test(code)) return true
+    let code = line.slice(1)
+    if (inBlockComment) {
+      const end = code.indexOf('*/')
+      if (end < 0) continue
+      inBlockComment = false
+      code = code.slice(end + 2)
+    }
+    const stripped = stripCommentsAndStringLiterals(code)
+    const openIdx = stripped.indexOf('/*')
+    if (openIdx >= 0) {
+      inBlockComment = true
+      const beforeBlock = stripped.slice(0, openIdx)
+      if (ONLY_TEST_CALL_PATTERN.test(beforeBlock)) return true
+      continue
+    }
+    if (/^\s*\*/.test(stripped)) continue
+    if (ONLY_TEST_CALL_PATTERN.test(stripped)) return true
   }
   return false
 }
@@ -388,7 +413,8 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     const absLog = resolve(root, opts.testLogPath)
     if (!existsSync(absLog)) throw new Error(`--test-log file not found: ${absLog}`)
     testLog = readFileSync(absLog, 'utf8')
-    const withoutZeroFail = testLog.replace(ZERO_FAIL_OK_PATTERN, '')
+    const withoutPassingTitles = testLog.replace(PASSING_TEST_LINE_RE, '')
+    const withoutZeroFail = withoutPassingTitles.replace(ZERO_FAIL_OK_PATTERN, '')
     if (!testLog.trim() || ZERO_TEST_PATTERN.test(testLog) || FAIL_LOG_PATTERN.test(withoutZeroFail)) {
       blocking.push({
         type: 'TEST_GAP',
@@ -458,13 +484,31 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     },
   })
 
+  const resolvedDynProfile = (sealRes as unknown as { dynamic_profile?: { resolved?: string } }).dynamic_profile
   const sealProfileHonored = Boolean(
-    (sealRes as unknown as { dynamic_profile?: unknown }).dynamic_profile,
+    resolvedDynProfile && resolvedDynProfile.resolved === profileSummary.resolved,
   )
-  if (!sealProfileHonored && !opts.sealReviewFn) {
-    advisory_notes.push(
-      `Installed seal-gate did not report dynamic_profile; profile '${profileSummary.resolved}' enforced by orca check formal/isolation controls`,
-    )
+  const profileWasExplicit = opts.profile !== undefined && opts.profile !== 'auto'
+  if (resolvedDynProfile && resolvedDynProfile.resolved && resolvedDynProfile.resolved !== profileSummary.resolved) {
+    blocking.push({
+      type: 'COMPATIBILITY_RISK',
+      severity: 'HIGH',
+      rule_id: 'ISSUE-PROFILE-MISMATCH',
+      evidence: `Seal reviewer resolved profile '${resolvedDynProfile.resolved}' which disagrees with Orca profile '${profileSummary.resolved}'`,
+    })
+  } else if (!sealProfileHonored && !opts.sealReviewFn) {
+    if (profileWasExplicit) {
+      blocking.push({
+        type: 'COMPATIBILITY_RISK',
+        severity: 'HIGH',
+        rule_id: 'ISSUE-PROFILE-UNSUPPORTED',
+        evidence: `Explicitly requested profile '${profileSummary.resolved}' was not confirmed by installed seal-gate (upgrade seal-gate to honor dynamic_profile)`,
+      })
+    } else {
+      advisory_notes.push(
+        `Installed seal-gate did not report dynamic_profile; profile '${profileSummary.resolved}' enforced by orca check formal/isolation controls`,
+      )
+    }
   }
 
   for (const bi of sealRes.blocking_issues ?? []) {
@@ -532,6 +576,8 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
       refuted: formalGate.refuted,
       unverified: formalGate.unverified,
       files: formalGate.files,
+      ...(formalGate.proven_files ? { proven_files: formalGate.proven_files } : {}),
+      ...(formalGate.skipped_files ? { skipped_files: formalGate.skipped_files } : {}),
     },
     profile_resolved: profileSummary,
     workspace_isolation: workspaceIsolation,

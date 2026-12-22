@@ -22,13 +22,15 @@ export interface FormalGateIssue {
 
 export interface FormalGateResult {
   mode: FormalGateMode
-  status: 'SKIPPED' | 'NO_LAWS' | 'PROVEN_CHECKED' | 'FAILED' | 'UNAVAILABLE'
+  status: 'SKIPPED' | 'NO_LAWS' | 'PARTIAL' | 'PROVEN_CHECKED' | 'FAILED' | 'UNAVAILABLE'
   verdict_floor?: GateVerdict
   laws_checked: number
   proven: number
   refuted: number
   unverified: number
   files: string[]
+  proven_files?: string[]
+  skipped_files?: string[]
   blocking_issues: FormalGateIssue[]
   advisory_notes: string[]
   evidence?: FormalVerificationEvidence[]
@@ -166,6 +168,8 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
 
   const groups = new Map<string, Array<{ relPath: string; absPath: string; sha256: string; laws: string[] }>>()
   const readableSourceFiles: string[] = []
+  const unreadableSourceFiles: string[] = []
+  const unannotatedStatefulFiles: string[] = []
   let hasStateful = false
 
   for (const relPath of opts.files) {
@@ -174,13 +178,20 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
     const lang = EXT_TO_LANG[ext]
     if (!lang) continue
     const absPath = resolveInsideRoot(opts.projectRoot, relPath)
-    if (!absPath) continue
+    if (!absPath) {
+      unreadableSourceFiles.push(relPath)
+      continue
+    }
     const bytes = readFileSync(absPath)
     const content = bytes.toString('utf8')
-    if (STATEFUL_RULE_PATTERN.test(content)) hasStateful = true
+    const fileStateful = STATEFUL_RULE_PATTERN.test(content)
+    if (fileStateful) hasStateful = true
     readableSourceFiles.push(relPath)
     const laws = extractGdpLawNames(content)
-    if (laws.length === 0) continue
+    if (laws.length === 0) {
+      if (fileStateful) unannotatedStatefulFiles.push(relPath)
+      continue
+    }
     const list = groups.get(lang) ?? []
     list.push({ relPath, absPath, sha256: shaBytes(bytes), laws })
     groups.set(lang, list)
@@ -188,28 +199,57 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
 
   const blocking_issues: FormalGateIssue[] = []
   const advisory_notes: string[] = []
+  let unverified = 0
+  let verdict_floor: GateVerdict | undefined
+  const raiseFloor = (candidate: GateVerdict) => {
+    if (!verdict_floor) verdict_floor = candidate
+    else if (candidate === 'BLOCK') verdict_floor = 'BLOCK'
+  }
 
-  if (groups.size === 0) {
-    if (hasStateful && readableSourceFiles.length > 0) {
-      if (mode === 'required' && opts.requireStatefulLaws !== false) {
-        blocking_issues.push({
-          type: 'TEST_GAP',
-          severity: 'HIGH',
-          rule_id: 'FM-005',
-          evidence: `Stateful rule patterns in ${readableSourceFiles.join(', ')} have no // gdp: law invariants`,
-        })
-        return resultBase({
-          status: 'FAILED',
-          verdict_floor: 'REQUEST_REVIEWERS',
-          files: readableSourceFiles,
-          blocking_issues,
-        })
-      }
+  if (unreadableSourceFiles.length > 0) {
+    if (mode === 'required') {
+      unverified += unreadableSourceFiles.length
+      blocking_issues.push({
+        type: 'MISSING_EVIDENCE',
+        severity: 'HIGH',
+        rule_id: 'FM-006',
+        evidence: `Required formal verification could not read candidate file(s): ${unreadableSourceFiles.join(', ')}`,
+      })
+      raiseFloor('BLOCK')
+    } else {
+      advisory_notes.push(`Formal verification skipped unreadable file(s): ${unreadableSourceFiles.join(', ')}`)
+    }
+  }
+
+  if (unannotatedStatefulFiles.length > 0) {
+    if (mode === 'required' && opts.requireStatefulLaws !== false) {
+      unverified += unannotatedStatefulFiles.length
+      blocking_issues.push({
+        type: 'TEST_GAP',
+        severity: 'HIGH',
+        rule_id: 'FM-005',
+        evidence: `Stateful rule patterns in ${unannotatedStatefulFiles.join(', ')} have no // gdp: law invariants`,
+      })
+      raiseFloor('REQUEST_REVIEWERS')
+    } else {
       advisory_notes.push(
-        `Stateful rule changes (${readableSourceFiles.join(', ')}) carry no gdp: law invariants; gdp-wired proof skipped`,
+        `Stateful rule changes (${unannotatedStatefulFiles.join(', ')}) carry no gdp: law invariants; gdp-wired proof skipped`,
       )
     }
-    return resultBase({ status: 'NO_LAWS', files: readableSourceFiles, advisory_notes })
+  }
+
+  if (groups.size === 0) {
+    return resultBase({
+      status: blocking_issues.length > 0 ? 'FAILED' : 'NO_LAWS',
+      verdict_floor,
+      unverified,
+      files: readableSourceFiles,
+      ...(unreadableSourceFiles.length > 0 || unannotatedStatefulFiles.length > 0
+        ? { skipped_files: [...unreadableSourceFiles, ...unannotatedStatefulFiles] }
+        : {}),
+      blocking_issues,
+      advisory_notes,
+    })
   }
 
   const {
@@ -227,17 +267,12 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
   const evidenceList: FormalVerificationEvidence[] = []
   const reports: FormalReport[] = []
   const checkedFiles: string[] = []
+  const provenFiles: string[] = []
+  const skippedFiles: string[] = [...unreadableSourceFiles, ...unannotatedStatefulFiles]
   let laws_checked = 0
   let proven = 0
   let refuted = 0
-  let unverified = 0
-  let verdict_floor: GateVerdict | undefined
   let unavailable = false
-
-  const raiseFloor = (v: GateVerdict) => {
-    if (verdict_floor === 'BLOCK' || v === 'BLOCK') verdict_floor = 'BLOCK'
-    else if (v === 'REQUEST_REVIEWERS' && verdict_floor !== 'REQUEST_REVIEWERS') verdict_floor = 'REQUEST_REVIEWERS'
-  }
 
   for (const [language, group] of groups.entries()) {
     const properties = [...new Set(group.flatMap(g => g.laws))]
@@ -262,6 +297,8 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
 
     if (runResult.status === 'skipped') {
       unavailable = true
+      unverified += properties.length
+      skippedFiles.push(...group.map(g => g.relPath))
       if (mode === 'required') {
         blocking_issues.push({
           type: 'MISSING_EVIDENCE',
@@ -278,6 +315,7 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
 
     if (runResult.status === 'error') {
       unverified += properties.length
+      skippedFiles.push(...group.map(g => g.relPath))
       blocking_issues.push({
         type: 'COMPATIBILITY_RISK',
         severity: 'CRITICAL',
@@ -387,10 +425,18 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
       })
       raiseFloor(mode === 'required' ? 'BLOCK' : 'REQUEST_REVIEWERS')
     }
+
+    if (groupIssueCount === 0 && report.verdict === 'PASS') {
+      provenFiles.push(...group.map(g => g.relPath))
+    } else {
+      skippedFiles.push(...group.map(g => g.relPath))
+    }
   }
 
   if (proven > 0 && refuted === 0 && unverified === 0 && blocking_issues.length === 0) {
-    advisory_notes.push(`gdp-wired (${version}) proved and kernel-checked ${proven} law(s) across ${checkedFiles.join(', ')}`)
+    advisory_notes.push(`gdp-wired (${version}) proved and kernel-checked ${proven} law(s) across ${provenFiles.join(', ')}`)
+  } else if (proven > 0 && unverified > 0) {
+    advisory_notes.push(`Partial formal verification: proved ${proven} law(s) (${provenFiles.join(', ')}), ${unverified} unverified/skipped (${skippedFiles.join(', ')})`)
   }
 
   if (blocking_issues.length === 0 && !unavailable && checkedFiles.length > 0 && proven === 0) {
@@ -406,6 +452,7 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
   const status: FormalGateResult['status'] =
     blocking_issues.length > 0 ? 'FAILED' :
     unavailable && evidenceList.length === 0 ? 'UNAVAILABLE' :
+    proven > 0 && unverified > 0 ? 'PARTIAL' :
     proven > 0 ? 'PROVEN_CHECKED' : 'FAILED'
 
   return resultBase({
@@ -416,6 +463,8 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
     refuted,
     unverified,
     files: checkedFiles,
+    ...(provenFiles.length > 0 ? { proven_files: provenFiles } : {}),
+    ...(skippedFiles.length > 0 ? { skipped_files: skippedFiles } : {}),
     blocking_issues,
     advisory_notes,
     ...(evidenceList.length > 0 ? { evidence: evidenceList } : {}),
