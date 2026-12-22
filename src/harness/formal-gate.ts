@@ -1,0 +1,381 @@
+import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { extname, isAbsolute, relative, resolve } from 'node:path'
+import type {
+  CheckerAttestation,
+  FormalReport,
+  FormalVerificationEvidence,
+  GdpWiredOptions,
+  ReplayAttestation,
+  VerifierIO,
+} from 'seal-gate/dist/formal/index.js'
+import type { GateVerdict } from './types.js'
+
+export type FormalGateMode = 'off' | 'auto' | 'required'
+
+export interface FormalGateIssue {
+  type: string
+  severity: string
+  rule_id: string
+  evidence: string
+}
+
+export interface FormalGateResult {
+  mode: FormalGateMode
+  status: 'SKIPPED' | 'NO_LAWS' | 'PROVEN_CHECKED' | 'FAILED' | 'UNAVAILABLE'
+  verdict_floor?: GateVerdict
+  laws_checked: number
+  proven: number
+  refuted: number
+  unverified: number
+  files: string[]
+  blocking_issues: FormalGateIssue[]
+  advisory_notes: string[]
+  evidence?: FormalVerificationEvidence[]
+  reports?: FormalReport[]
+}
+
+export interface FormalGateOptions {
+  mode?: FormalGateMode
+  projectRoot: string
+  files: string[]
+  revision?: string
+  gdpWired?: Partial<GdpWiredOptions>
+  requireStatefulLaws?: boolean
+  timeoutMs?: number
+  io?: VerifierIO
+}
+
+const EXT_TO_LANG: Record<string, string> = {
+  '.ts': 'typescript',
+  '.tsx': 'typescript',
+  '.mts': 'typescript',
+  '.cts': 'typescript',
+  '.java': 'java',
+  '.kt': 'kotlin',
+  '.kts': 'kotlin',
+  '.py': 'python',
+  '.rb': 'ruby',
+  '.ex': 'elixir',
+  '.exs': 'elixir',
+  '.go': 'go',
+  '.rs': 'rust',
+  '.swift': 'swift',
+  '.c': 'c',
+  '.h': 'c',
+  '.cpp': 'cpp',
+  '.cc': 'cpp',
+  '.cxx': 'cpp',
+  '.hpp': 'cpp',
+}
+
+const GDP_LAW_LINE = /^\s*(?:\/\/|\/\*+|#|--)\s*gdp:\s*(?:law|step|two runs|leads to)\s+([^:\n]+?)\s*:/gim
+const TEST_OR_DOC_PATH = /(?:^|\/)(?:tests?|__tests__|specs?|docs?)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|\.md$/i
+const STATEFUL_RULE_PATTERN = /\b(?:budget|quota|cap|rateLimit|rate_limit|allowance|stateMachine|transition|entitlement|permission|cooldown|balance|maxAttempts)\b/i
+
+const shaJson = (v: unknown): string => createHash('sha256').update(JSON.stringify(v)).digest('hex')
+const shaBytes = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+
+export function extractGdpLawNames(source: string): string[] {
+  const names: string[] = []
+  const seen = new Set<string>()
+  const re = new RegExp(GDP_LAW_LINE.source, GDP_LAW_LINE.flags)
+  let m: RegExpExecArray | null
+  while ((m = re.exec(source)) !== null) {
+    const name = m[1]!.trim()
+    if (name && !seen.has(name)) {
+      seen.add(name)
+      names.push(name)
+    }
+  }
+  return names
+}
+
+/**
+ * Adapts gdp-wired-check@0.73+ array reports (`[{ file, report }]`) so Seal 0.6.0-beta.3's
+ * `gdpWiredAdapter` (expecting `{ accepted, claims }`) reads live 0.73+ output seamlessly.
+ */
+export function withGdp073CompatIO(base: VerifierIO): VerifierIO {
+  return {
+    ...base,
+    exec: async (command, args, opts) => {
+      const res = await base.exec(command, args, opts)
+      if (!res.error && !res.timed_out && command.includes('gdp-wired-check') && args.includes('--json')) {
+        try {
+          const parsed = JSON.parse(res.stdout) as unknown
+          if (Array.isArray(parsed) && parsed.length > 0 && parsed[0] && typeof parsed[0] === 'object' && 'report' in parsed[0]) {
+            const certArg = args[args.length - 1]
+            const match = (parsed as Array<{ file?: string; report: unknown }>).find(
+              e => typeof e.file === 'string' && certArg && resolve(e.file) === resolve(certArg),
+            ) ?? (parsed.length === 1 ? (parsed[0] as { report: unknown }) : undefined)
+            if (match?.report) {
+              return { ...res, stdout: JSON.stringify(match.report) }
+            }
+          }
+        } catch {
+          // Preserve raw stdout so adapter reports TOOL_ERROR honestly.
+        }
+      }
+      return res
+    },
+  }
+}
+
+function resolveInsideRoot(root: string, filePath: string): string | null {
+  try {
+    const absRoot = realpathSync(resolve(root))
+    const candidate = isAbsolute(filePath) ? resolve(filePath) : resolve(absRoot, filePath)
+    if (!existsSync(candidate)) return null
+    const st = lstatSync(candidate)
+    if (st.isSymbolicLink() || !st.isFile()) return null
+    const realFile = realpathSync(candidate)
+    const rel = relative(absRoot, realFile)
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return null
+    return realFile
+  } catch {
+    return null
+  }
+}
+
+export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGateResult> {
+  const mode: FormalGateMode = opts.mode ?? 'auto'
+  const resultBase = (over: Partial<FormalGateResult> = {}): FormalGateResult => ({
+    mode,
+    status: 'SKIPPED',
+    laws_checked: 0,
+    proven: 0,
+    refuted: 0,
+    unverified: 0,
+    files: [],
+    blocking_issues: [],
+    advisory_notes: [],
+    ...over,
+  })
+  if (mode === 'off') return resultBase({ status: 'SKIPPED' })
+
+  const groups = new Map<string, Array<{ relPath: string; absPath: string; sha256: string; laws: string[] }>>()
+  const readableSourceFiles: string[] = []
+  let hasStateful = false
+
+  for (const relPath of opts.files) {
+    if (!relPath || TEST_OR_DOC_PATH.test(relPath)) continue
+    const ext = extname(relPath).toLowerCase()
+    const lang = EXT_TO_LANG[ext]
+    if (!lang) continue
+    const absPath = resolveInsideRoot(opts.projectRoot, relPath)
+    if (!absPath) continue
+    const bytes = readFileSync(absPath)
+    const content = bytes.toString('utf8')
+    if (STATEFUL_RULE_PATTERN.test(content)) hasStateful = true
+    readableSourceFiles.push(relPath)
+    const laws = extractGdpLawNames(content)
+    if (laws.length === 0) continue
+    const list = groups.get(lang) ?? []
+    list.push({ relPath, absPath, sha256: shaBytes(bytes), laws })
+    groups.set(lang, list)
+  }
+
+  const blocking_issues: FormalGateIssue[] = []
+  const advisory_notes: string[] = []
+
+  if (groups.size === 0) {
+    if (hasStateful && readableSourceFiles.length > 0) {
+      if (mode === 'required' && opts.requireStatefulLaws !== false) {
+        blocking_issues.push({
+          type: 'TEST_GAP',
+          severity: 'HIGH',
+          rule_id: 'FM-005',
+          evidence: `Stateful rule patterns in ${readableSourceFiles.join(', ')} have no // gdp: law invariants`,
+        })
+        return resultBase({
+          status: 'FAILED',
+          verdict_floor: 'REQUEST_REVIEWERS',
+          files: readableSourceFiles,
+          blocking_issues,
+        })
+      }
+      advisory_notes.push(
+        `Stateful rule changes (${readableSourceFiles.join(', ')}) carry no gdp: law invariants; gdp-wired proof skipped`,
+      )
+    }
+    return resultBase({ status: 'NO_LAWS', files: readableSourceFiles, advisory_notes })
+  }
+
+  const {
+    checkerVerifierFromAttestations,
+    evaluateFormalEvidence,
+    gdpWiredAdapter,
+    nodeVerifierIO,
+    replayVerifierFromAttestations,
+    runVerifier,
+  } = await import('seal-gate/dist/formal/index.js')
+
+  const version = opts.gdpWired?.version ?? '0.73.0'
+  const adapter = gdpWiredAdapter({ version, ...(opts.gdpWired ?? {}) })
+  const io = withGdp073CompatIO(opts.io ?? nodeVerifierIO())
+  const evidenceList: FormalVerificationEvidence[] = []
+  const reports: FormalReport[] = []
+  const checkedFiles: string[] = []
+  let laws_checked = 0
+  let proven = 0
+  let refuted = 0
+  let unverified = 0
+  let verdict_floor: GateVerdict | undefined
+  let unavailable = false
+
+  const raiseFloor = (v: GateVerdict) => {
+    if (verdict_floor === 'BLOCK' || v === 'BLOCK') verdict_floor = 'BLOCK'
+    else if (v === 'REQUEST_REVIEWERS' && verdict_floor !== 'REQUEST_REVIEWERS') verdict_floor = 'REQUEST_REVIEWERS'
+  }
+
+  for (const [language, group] of groups.entries()) {
+    const properties = [...new Set(group.flatMap(g => g.laws))]
+    const files = group.map(g => ({ path: g.absPath, sha256: g.sha256 }))
+    const targetSha = shaJson(files)
+    const contractId = `orca:gdp-wired:${group.map(g => g.relPath).join(',')}`
+    const contractSha = shaJson({ properties, targetSha })
+    checkedFiles.push(...group.map(g => g.relPath))
+
+    const runResult = await runVerifier(
+      adapter,
+      {
+        contract: { id: contractId, sha256: contractSha },
+        target: { revision: opts.revision ?? 'working-tree', language, files },
+        properties,
+        limits: { timeout_ms: opts.timeoutMs ?? 30_000 },
+        cwd: opts.projectRoot,
+      },
+      io,
+      { allow_uncontained: true },
+    )
+
+    if (runResult.status === 'skipped') {
+      unavailable = true
+      if (mode === 'required') {
+        blocking_issues.push({
+          type: 'MISSING_EVIDENCE',
+          severity: 'CRITICAL',
+          rule_id: 'FM-001',
+          evidence: `gdp: law annotations present (${group.map(g => g.relPath).join(', ')}) but gdp-wired is unavailable: ${runResult.reason}`,
+        })
+        raiseFloor('BLOCK')
+      } else {
+        advisory_notes.push(`gdp: law annotations detected (${group.map(g => g.relPath).join(', ')}), but gdp-wired is unavailable: ${runResult.reason}`)
+      }
+      continue
+    }
+
+    if (runResult.status === 'error') {
+      unverified += properties.length
+      blocking_issues.push({
+        type: 'COMPATIBILITY_RISK',
+        severity: 'CRITICAL',
+        rule_id: 'FM-004',
+        evidence: `Formal verification job error: ${runResult.reason}`,
+      })
+      raiseFloor(mode === 'required' ? 'BLOCK' : 'REQUEST_REVIEWERS')
+      continue
+    }
+
+    const ev = runResult.evidence
+    evidenceList.push(ev)
+    const evSha = shaJson(ev)
+
+    const checkerAtts: CheckerAttestation[] = ev.results
+      .filter(r => r.status === 'PROVEN_CHECKED' && r.checker?.accepted && r.checker.certificate_sha256)
+      .map(r => ({
+        property_id: r.property_id,
+        contract_sha256: ev.contract.sha256,
+        target_sha256: ev.target.sha256,
+        evidence_sha256: evSha,
+        certificate_sha256: r.checker!.certificate_sha256!,
+        checker: { name: r.checker!.name, version: r.checker!.version },
+      }))
+    const replayAtts: ReplayAttestation[] = ev.results
+      .filter(r => r.status === 'COUNTEREXAMPLE_CONFIRMED' && r.counterexample?.replayed)
+      .map(r => ({
+        property_id: r.property_id,
+        contract_sha256: ev.contract.sha256,
+        target_sha256: ev.target.sha256,
+        evidence_sha256: evSha,
+        counterexample_sha256: r.counterexample!.sha256,
+        replayed: true as const,
+      }))
+
+    const report = evaluateFormalEvidence(
+      [ev],
+      {
+        required: properties.map(property_id => ({
+          property_id,
+          contract_id: ev.contract.id,
+          contract_sha256: ev.contract.sha256,
+          requires: 'model_proof',
+        })),
+        source_sha256: ev.target.sha256,
+        model_sha256: ev.target.sha256,
+      },
+      {
+        verifyChecker: checkerVerifierFromAttestations(checkerAtts),
+        verifyReplay: replayVerifierFromAttestations(replayAtts),
+      },
+    )
+    reports.push(report)
+
+    for (const r of ev.results) {
+      laws_checked++
+      if (r.status === 'PROVEN_CHECKED') {
+        proven++
+      } else if (r.status === 'COUNTEREXAMPLE_CONFIRMED') {
+        refuted++
+        blocking_issues.push({
+          type: 'LOGIC_BUG',
+          severity: 'CRITICAL',
+          rule_id: 'FM-002',
+          evidence: `gdp-wired broke law "${r.property_id}"${r.detail ? `: ${r.detail}` : ''}`,
+        })
+        raiseFloor('BLOCK')
+      } else if (r.status === 'INVALID_EVIDENCE') {
+        unverified++
+        blocking_issues.push({
+          type: 'COMPATIBILITY_RISK',
+          severity: 'CRITICAL',
+          rule_id: 'FM-003',
+          evidence: `gdp-wired-check rejected certificate for law "${r.property_id}"${r.detail ? `: ${r.detail}` : ''}`,
+        })
+        raiseFloor('BLOCK')
+      } else {
+        unverified++
+        blocking_issues.push({
+          type: 'COMPATIBILITY_RISK',
+          severity: 'HIGH',
+          rule_id: 'FM-004',
+          evidence: `gdp-wired did not prove law "${r.property_id}" (${r.status}${r.detail ? `: ${r.detail}` : ''})`,
+        })
+        raiseFloor(mode === 'required' ? 'BLOCK' : 'REQUEST_REVIEWERS')
+      }
+    }
+  }
+
+  if (proven > 0 && refuted === 0 && unverified === 0) {
+    advisory_notes.push(`gdp-wired (${version}) proved and kernel-checked ${proven} law(s) across ${checkedFiles.join(', ')}`)
+  }
+
+  const status: FormalGateResult['status'] =
+    blocking_issues.length > 0 ? 'FAILED' :
+    unavailable && evidenceList.length === 0 ? 'UNAVAILABLE' :
+    proven > 0 ? 'PROVEN_CHECKED' : 'FAILED'
+
+  return resultBase({
+    status,
+    verdict_floor,
+    laws_checked,
+    proven,
+    refuted,
+    unverified,
+    files: checkedFiles,
+    blocking_issues,
+    advisory_notes,
+    ...(evidenceList.length > 0 ? { evidence: evidenceList } : {}),
+    ...(reports.length > 0 ? { reports } : {}),
+  })
+}

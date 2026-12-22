@@ -9,8 +9,12 @@ import { KNOWN_GATE_VERDICTS, readLatestVerdicts } from './gate-plan.js'
 export class TransitionGuard {
   constructor(private changeDir: string) {}
 
-  canEnter(target: Phase, skip = false): void {
+  canEnter(target: Phase, skip = false, opts: { strict?: boolean } = {}): void {
+    const strict = Boolean(opts.strict || process.env.ORCA_STRICT === '1')
     if (skip) {
+      if (strict) {
+        throw new Error('--skip-state-check cannot bypass strict state enforcement')
+      }
       console.warn('⚠  --skip-state-check active — phase enforcement bypassed')
       return
     }
@@ -33,6 +37,11 @@ export class TransitionGuard {
     try {
       pj = readPhaseJson(this.changeDir)
     } catch {
+      if (strict) {
+        throw new Error(
+          `phase.json not found — ${target} in strict mode requires tracked phase state (run "orca phase init ${basename(this.changeDir)}", or use "orca check" for zero-folder issue-pr workflows)`,
+        )
+      }
       console.warn(`⚠  phase.json not found — running in degraded mode (no state enforcement); run "orca phase init ${basename(this.changeDir)}" to turn enforcement on (the earlier phases must then be recorded complete; see USAGE.md)`)
       return
     }
@@ -84,10 +93,13 @@ export class TransitionGuard {
         }
       } catch (e) {
         if ((e as Error).message.includes('stale PASS')) throw e
-        // The verdict is bound to a diff; if that diff cannot be collected the binding cannot be
-        // checked, so refuse rather than finish on an unverified PASS.
-        if ((e as { code?: string }).code === 'diff_collection_failed') throw e
-        // no diff to compare — skip diff binding check
+        const reason = (e as { reason?: string }).reason
+        const code = (e as { code?: string }).code
+        if (code === 'diff_collection_failed' && reason === 'not_in_project') {
+          // Change fixture lives outside any git work tree — skip diff binding check only then.
+        } else {
+          throw e
+        }
       }
       if (pj.phases['verify'].status !== 'complete') {
         throw new Error('verify not complete')

@@ -13,6 +13,7 @@ import { recheckPendingPath } from './gate-plan.js'
 import { parseSpec } from '../spec/parser.js'
 import { readApprovedSpecSource } from '../verify/spec-source.js'
 import { createPropertySealBridge } from './property-seal.js'
+import { runFormalGate, type FormalGateMode, type FormalGateResult } from './formal-gate.js'
 import { GATE_VERDICTS, LEGACY_ESCALATIONS, normalizeGateVerdict, REQUEST_REVIEWERS_NEXT_ACTION, type GateVerdict, type VerdictEntry } from './types.js'
 import { executeTests, sourceBinding, validateExecutionReceipt, type ExecutionReceipt } from '../verify/execution.js'
 import { readTestContract } from '../verify/change.js'
@@ -322,6 +323,10 @@ export async function runGateCode(opts: {
   diffMaxBytes?: number
   /** Test seam for the Level 2b mutation probe (defaults to seal-gate's). */
   probeDeps?: ProbePlanTasksDeps
+  /** Hybrid gdp-wired formal check mode (`off` | `auto` | `required`, default `auto`). */
+  formal?: FormalGateMode
+  /** Test seam for formal verification I/O. */
+  formalIO?: import('seal-gate/dist/formal/index.js').VerifierIO
 }): Promise<GateCodeResult> {
   const readLightweight = () => {
     const path = join(opts.changeDir, 'intent.md')
@@ -492,6 +497,7 @@ export async function runGateCode(opts: {
   let redGreenNote: string | undefined
   let sealResult: SealReviewPayload
   let originalSealVerdict: GateVerdict | undefined
+  let formalGateResult: FormalGateResult | undefined
   let resultWithProbe: Awaited<ReturnType<typeof probePlanTasks<SealReviewPayload>>>
   const sealOutput = diffOutput || selfCheck.claims.join('\n')
 
@@ -589,6 +595,36 @@ export async function runGateCode(opts: {
       testLog: testEvidence.testLog,
       diffOutput,
     }, opts.probeDeps ?? {}, opts.projectRoot ?? process.cwd())
+
+    // Level 2c -- hybrid gdp-wired formal check on annotated stateful source files.
+    formalGateResult = await runFormalGate({
+      mode: opts.formal ?? 'auto',
+      projectRoot: opts.projectRoot ?? process.cwd(),
+      files: reviewed_files,
+      revision: reviewedHead,
+      io: opts.formalIO,
+    })
+    if (formalGateResult.blocking_issues.length > 0 || formalGateResult.advisory_notes.length > 0 || formalGateResult.verdict_floor) {
+      const mergedBlocking = [...resultWithProbe.result.blocking_issues, ...formalGateResult.blocking_issues]
+      const mergedNotes = [...(resultWithProbe.result.advisory_notes ?? []), ...formalGateResult.advisory_notes]
+      let nextVerdict = normalizeGateVerdict(resultWithProbe.result.verdict)
+      if (formalGateResult.verdict_floor === 'BLOCK') nextVerdict = 'BLOCK'
+      else if (formalGateResult.verdict_floor === 'REQUEST_REVIEWERS' && nextVerdict !== 'BLOCK') {
+        nextVerdict = 'REQUEST_REVIEWERS'
+      }
+      resultWithProbe = {
+        ...resultWithProbe,
+        result: {
+          ...resultWithProbe.result,
+          verdict: nextVerdict,
+          blocking_issues: mergedBlocking,
+          advisory_notes: mergedNotes,
+          ...(formalGateResult.verdict_floor
+            ? { next_action: 'Resolve gdp-wired formal verification findings and rerun gate-code' }
+            : {}),
+        },
+      }
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     try {

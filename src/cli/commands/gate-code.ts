@@ -1,7 +1,7 @@
 import { getChangeDir, changeExists, getProjectRoot } from '../utils.js'
 import { runGateCode } from '../../harness/gate-code.js'
 
-export async function cmdGateCode(name: string, opts: { skip?: boolean; llm?: string } = {}): Promise<void> {
+export async function cmdGateCode(name: string, opts: { skip?: boolean; llm?: string; formal?: 'off' | 'auto' | 'required' } = {}): Promise<void> {
   if (!changeExists(name)) {
     console.error(`✗  Change "${name}" not found.`)
     process.exit(1)
@@ -11,7 +11,7 @@ export async function cmdGateCode(name: string, opts: { skip?: boolean; llm?: st
 
   console.log(`Running SEAL gate on "${name}"...`)
   try {
-    const result = await runGateCode({ changeDir, projectRoot: getProjectRoot(), skipStateCheck: opts.skip, llmProvider: opts.llm })
+    const result = await runGateCode({ changeDir, projectRoot: getProjectRoot(), skipStateCheck: opts.skip, llmProvider: opts.llm, formal: opts.formal })
     const icon = result.verdict === 'PASS' || result.verdict === 'PASS_WITH_WARNINGS' ? '✓' : '✗'
     console.log(`\n${icon}  Verdict: ${result.verdict}`)
     console.log(`  Trust score: ${result.trust_score}`)
