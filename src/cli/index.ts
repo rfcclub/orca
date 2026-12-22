@@ -270,7 +270,9 @@ Harness commands:
   gate-plan <name>        Run SEAL plan review with criteria locked from the approved intent [--llm [provider]]
   gate-code <name>        Run SEAL gate on current diff [--skip-state-check] [--llm [provider]] [--formal <off|auto|required>]
   check                   Zero-folder issue-pr gate matching live PR workflows (base/HEAD diff, tests, gdp-wired, Seal)
-                          [--issue owner/repo#n | --spec file] [--base ref] [--test-cmd "..."] [--build-cmd "..."] [--formal auto|required|off] [--receipt file] [--json]
+                          [--issue owner/repo#n | --spec file] [--base ref] [--test-cmd "..."] [--build-cmd "..."]
+                          [--profile auto|helium|neon|carbon] [--sisters-only] [--actor name] [--require-isolation]
+                          [--formal auto|required|off] [--receipt file] [--json]
   craft <name>            Show craft review verdict (maintainability)
   gate-pipeline           Aggregate all change verdicts → SHIP/HOLD/REQUEST_REVIEWERS
   learn <name>            Extract lessons from gate history

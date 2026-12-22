@@ -8,6 +8,15 @@ import { GhCliPort } from '../issue/gh-cli.js'
 import { criteriaSectionAt, MALFORMED_CRITERION, scanCriteria } from '../verify/spec-source.js'
 import { boundDiagnostic, DiffCollectionError, MAX_REVIEWED_DIFF_BYTES } from './code-diff.js'
 import { runFormalGate, type FormalGateMode, type FormalGateResult } from './formal-gate.js'
+import {
+  checkColonyActor,
+  detectWorkspaceIsolation,
+  resolveOrcaDynamicProfile,
+  type ColonyActorReport,
+  type OrcaDynamicProfileSummary,
+  type OrcaProfileMode,
+  type WorkspaceIsolationReport,
+} from './colony-workflow.js'
 import type { GateVerdict } from './types.js'
 import type { GdpWiredOptions, VerifierIO } from 'seal-gate/dist/formal/index.js'
 
@@ -35,8 +44,16 @@ export interface IssueCheckOptions {
   testLogPath?: string
   /** Optional typecheck / build / lint command to run locally. */
   buildCmd?: string
-  /** Formal verification mode for annotated stateful files (`off` | `auto` | `required`, default `auto`). */
+  /** Formal verification mode for annotated stateful files (`off` | `auto` | `required`, default resolved by `--profile`). */
   formal?: FormalGateMode
+  /** Dynamic rigor profile (`auto` | `helium` | `neon` | `carbon`, default `auto`). */
+  profile?: OrcaProfileMode
+  /** Require recognized Colony family actor (from openspec/actors.yaml, .orca/sisters.json, or sisters roster). */
+  sistersOnly?: boolean
+  /** Override actor identity (defaults to ORCA_ACTOR / ANIMA_AGENT / AGENT_ID / git user.name). */
+  actor?: string
+  /** Block if workspace is not isolated (shared master/main or legacy ovnfs checkout). */
+  requireIsolation?: boolean
   gdpWired?: Partial<GdpWiredOptions>
   formalIO?: VerifierIO
   /** Allow an empty diff (default false). */
@@ -69,6 +86,9 @@ export interface IssueCheckReceipt {
   test_run?: CommandExecutionSummary
   build_run?: CommandExecutionSummary
   formal_gate: Pick<FormalGateResult, 'mode' | 'status' | 'laws_checked' | 'proven' | 'refuted' | 'unverified' | 'files'>
+  profile_resolved: OrcaDynamicProfileSummary
+  workspace_isolation: WorkspaceIsolationReport
+  colony_actor: ColonyActorReport
   seal_verdict: GateVerdict
   trust_score: number
   blocking_issues: Array<{ type: string; severity: string; rule_id?: string; evidence: string }>
@@ -247,6 +267,40 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   const blocking: IssueCheckReceipt['blocking_issues'] = []
   const advisory_notes: string[] = []
 
+  const workspaceIsolation = detectWorkspaceIsolation(root)
+  const colonyActor = checkColonyActor(root, {
+    actor: opts.actor,
+    sistersOnly: opts.sistersOnly === true,
+  })
+  const profileSummary = resolveOrcaDynamicProfile({
+    profile: opts.profile ?? 'auto',
+    reviewedFiles: initialDiff.reviewedFiles,
+    diffOutput: initialDiff.diffOutput,
+    explicitFormal: opts.formal,
+  })
+
+  if (opts.sistersOnly && !colonyActor.allowed) {
+    blocking.push({
+      type: 'SECURITY_RISK',
+      severity: 'CRITICAL',
+      rule_id: 'COLONY-ACTOR-REJECTED',
+      evidence: `--sisters-only refused unrecognized actor "${colonyActor.actor || '(empty)'}" (add to openspec/actors.yaml or .orca/sisters.json)`,
+    })
+  }
+
+  if (!workspaceIsolation.isolated) {
+    if (opts.requireIsolation) {
+      blocking.push({
+        type: 'MISSING_EVIDENCE',
+        severity: 'CRITICAL',
+        rule_id: 'ISSUE-NO-ISOLATION',
+        evidence: `${workspaceIsolation.detail} (--require-isolation active)`,
+      })
+    } else if (workspaceIsolation.kind === 'ovnfs-legacy' || workspaceIsolation.kind === 'shared-main') {
+      advisory_notes.push(`Workspace advisory (${workspaceIsolation.kind}): ${workspaceIsolation.detail}`)
+    }
+  }
+
   if (ONLY_TEST_DIFF_PATTERN.test(initialDiff.diffOutput)) {
     blocking.push({
       type: 'TEST_GAP',
@@ -322,7 +376,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   }
 
   const formalGate = await runFormalGate({
-    mode: opts.formal ?? 'auto',
+    mode: profileSummary.formal_mode,
     projectRoot: root,
     files: initialDiff.reviewedFiles,
     revision: initialDiff.headSha,
@@ -333,7 +387,10 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   advisory_notes.push(...formalGate.advisory_notes)
 
   const reviewFn = opts.sealReviewFn ?? (async (input: unknown) => {
-    return Seal.review(input as Parameters<typeof Seal.review>[0])
+    return (Seal.review as unknown as (input: unknown, options?: unknown) => Promise<SealVerdict>)(
+      input,
+      { profile: profileSummary.seal_profile },
+    )
   })
   const sealRes = await reviewFn({
     artifact_type: 'code_diff',
@@ -406,6 +463,9 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
       unverified: formalGate.unverified,
       files: formalGate.files,
     },
+    profile_resolved: profileSummary,
+    workspace_isolation: workspaceIsolation,
+    colony_actor: colonyActor,
     seal_verdict: effectiveVerdict,
     trust_score: sealRes.trust_score,
     blocking_issues: blocking,

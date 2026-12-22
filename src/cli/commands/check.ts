@@ -1,4 +1,5 @@
 import { runIssueCheck, type IssueCheckOptions } from '../../harness/issue-check.js'
+import type { OrcaProfileMode } from '../../harness/colony-workflow.js'
 import type { FormalGateMode } from '../../harness/formal-gate.js'
 
 function argValue(args: string[], flag: string): string | undefined {
@@ -15,6 +16,11 @@ export async function cmdCheck(args: string[], deps: { root?: string } = {}): Pr
     throw new Error('--formal must be one of: off, auto, required')
   }
 
+  const profileRaw = argValue(args, '--profile')
+  if (profileRaw !== undefined && !['auto', 'helium', 'neon', 'carbon'].includes(profileRaw)) {
+    throw new Error('--profile must be one of: auto, helium, neon, carbon')
+  }
+
   const formalBin = argValue(args, '--formal-bin')
   const formalCheckBin = argValue(args, '--formal-check-bin')
   const formalVersion = argValue(args, '--formal-version')
@@ -27,7 +33,11 @@ export async function cmdCheck(args: string[], deps: { root?: string } = {}): Pr
     testCmd: argValue(args, '--test-cmd'),
     testLogPath: argValue(args, '--test-log'),
     buildCmd: argValue(args, '--build-cmd'),
-    formal: (formalRaw as FormalGateMode | undefined) ?? 'auto',
+    ...(formalRaw ? { formal: formalRaw as FormalGateMode } : {}),
+    profile: (profileRaw as OrcaProfileMode | undefined) ?? 'auto',
+    sistersOnly: args.includes('--sisters-only'),
+    actor: argValue(args, '--actor'),
+    requireIsolation: args.includes('--require-isolation'),
     ...(formalBin || formalCheckBin || formalVersion
       ? {
           gdpWired: {
@@ -51,6 +61,10 @@ export async function cmdCheck(args: string[], deps: { root?: string } = {}): Pr
     console.log(`  Diff SHA256: ${receipt.diff_sha256.slice(0, 16)}... (${receipt.reviewed_files.length} files)`)
     if (receipt.spec_source) {
       console.log(`  Spec: ${receipt.spec_source.source} (${receipt.spec_source.criteria_ids.join(', ')})`)
+    }
+    console.log(`  Profile: ${receipt.profile_resolved.resolved} (requested ${receipt.profile_resolved.requested}, workspace ${receipt.workspace_isolation.kind})`)
+    if (receipt.colony_actor.sisters_only) {
+      console.log(`  Colony actor: ${receipt.colony_actor.actor || '(none)'} (${receipt.colony_actor.allowed ? 'sisters-verified' : 'REJECTED'})`)
     }
     console.log(`  Formal (gdp-wired): ${receipt.formal_gate.status} (${receipt.formal_gate.proven} proven, ${receipt.formal_gate.refuted} refuted)`)
     console.log(`  Seal verdict: ${receipt.seal_verdict} (trust: ${receipt.trust_score})`)
