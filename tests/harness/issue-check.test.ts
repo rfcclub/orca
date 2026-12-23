@@ -1,5 +1,5 @@
 import { execSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -161,10 +161,58 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
     expect(receipt.decision).toBe('SHIP')
   })
 
-  it('throws drift error when an untracked file content changes during runIssueCheck (#104)', async () => {
+  it('returns HOLD (never throws No changes found or degrades to REQUEST_REVIEWERS) for untracked-only repos (#104)', async () => {
+    const root = setupRepo(false)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/only-untracked.ts'), 'export const u = 1\n')
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }),
+      sealReviewFn: async () => ({
+        verdict: 'REQUEST_REVIEWERS',
+        trust_score: 80,
+        blocking_issues: [],
+        next_action: 'request reviewers',
+      }),
+    })
+
+    expect(receipt.decision).toBe('HOLD')
+    const issue = receipt.blocking_issues.find(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+    expect(issue).toBeDefined()
+    expect(issue!.evidence).toContain('src/only-untracked.ts')
+  })
+
+  it('holds on untracked symlink and FIFO without reading target contents or hanging (#104)', async () => {
+    const root = setupRepo(true)
+    const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-outside-')))
+    dirs.push(outsideDir)
+    const outsideFile = join(outsideDir, 'secret.txt')
+    writeFileSync(outsideFile, 'do-not-read\n')
+    symlinkSync(outsideFile, join(root, 'link-out.txt'))
+    if (process.platform !== 'win32') {
+      execSync('mkfifo pipe.fifo', { cwd: root })
+    }
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }),
+    })
+
+    expect(receipt.decision).toBe('HOLD')
+    const issue = receipt.blocking_issues.find(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+    expect(issue).toBeDefined()
+    expect(issue!.evidence).toContain('link-out.txt')
+    // git ls-files --others skips FIFOs, so verifying this test returns promptly confirms we do not open or hang on them.
+  })
+
+  it('throws drift error when an untracked path is added during runIssueCheck (#104)', async () => {
     const root = setupRepo(true)
     const untrackedPath = join(root, 'scratch.ts')
-    writeFileSync(untrackedPath, 'export const v = 1\n')
 
     await expect(runIssueCheck({
       projectRoot: root,

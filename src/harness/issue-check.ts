@@ -215,7 +215,6 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
   reviewedFiles: string[]
   statusOutput: string
   untrackedFiles: string[]
-  untrackedDigest: string
 } {
   const headRes = runGit(['rev-parse', '--verify', 'HEAD'], root, maxBytes)
   if (headRes.status !== 0) {
@@ -313,21 +312,6 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
     })
   }
   const untrackedFiles = untrackedRes.stdout.split('\0').filter(Boolean).sort()
-  const hasher = createHash('sha256')
-  for (const rel of untrackedFiles) {
-    hasher.update(rel)
-    hasher.update('\0')
-    try {
-      const data = readFileSync(join(root, rel))
-      hasher.update(`ok:${data.length}\0`)
-      hasher.update(data)
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code ?? 'UNKNOWN'
-      hasher.update(`err:${code}\0`)
-    }
-    hasher.update('\0')
-  }
-  const untrackedDigest = hasher.digest('hex')
 
   return {
     baseRef,
@@ -336,7 +320,6 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
     reviewedFiles: filesRes.stdout.split('\0').filter(Boolean),
     statusOutput: statusRes.stdout,
     untrackedFiles,
-    untrackedDigest,
   }
 }
 
@@ -382,7 +365,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   const execFn = opts.execCommand ?? defaultExecShell
 
   const initialDiff = collectBranchOrTreeDiff(root, opts.base, maxBytes)
-  if (!opts.allowEmptyDiff && !initialDiff.diffOutput.trim()) {
+  if (!opts.allowEmptyDiff && !initialDiff.diffOutput.trim() && initialDiff.untrackedFiles.length === 0) {
     throw new Error(`No changes found against ${initialDiff.baseRef}; stage/commit branch changes or pass --base`)
   }
   const diffSha = sha256Text(initialDiff.diffOutput)
@@ -600,7 +583,6 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     finalDiff.headSha !== initialDiff.headSha ||
     finalDiff.diffOutput !== initialDiff.diffOutput ||
     finalDiff.statusOutput !== initialDiff.statusOutput ||
-    finalDiff.untrackedDigest !== initialDiff.untrackedDigest ||
     finalDiff.untrackedFiles.join('\0') !== initialDiff.untrackedFiles.join('\0')
   ) {
     throw new Error('Repository HEAD, reviewed diff, or working tree status changed while orca check was running; rerun cleanly')
@@ -626,9 +608,10 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   }
 
   let decision: IssueCheckDecision = 'HOLD'
+  const hasUntracked = blocking.some(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
   if (blocking.length === 0 && (effectiveVerdict === 'PASS' || effectiveVerdict === 'PASS_WITH_WARNINGS')) {
     decision = 'SHIP'
-  } else if (effectiveVerdict === 'REQUEST_REVIEWERS' && !blocking.some(b => b.severity === 'CRITICAL')) {
+  } else if (effectiveVerdict === 'REQUEST_REVIEWERS' && !hasUntracked && !blocking.some(b => b.severity === 'CRITICAL')) {
     decision = 'REQUEST_REVIEWERS'
   }
 
