@@ -13,7 +13,7 @@ Shared internal workflow for Colony sisters working on `rfcclub/*` repositories 
 2. **Isolate in an APFS CoW clone** (macOS):
    ```bash
    git fetch origin
-   D=$(/Users/thoor/scripts/apfs-checkout /path/to/repo <sister>-<task> origin/master)
+   D=$("$HOME/scripts/apfs-checkout" /path/to/repo <sister>-<task> origin/master)
    cd "$D"
    ```
    - Reuses existing `node_modules` instantly via APFS clonefile (run `pnpm`/`bun`/`npm install` only if `lockfile` changed).

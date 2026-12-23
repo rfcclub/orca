@@ -55,10 +55,10 @@ Only proceed to Step 1b if no native worktree tool or macOS APFS CoW helper is a
 
 #### 1a-bis. macOS APFS CoW Clone (Preferred on Colony macOS Hosts)
 
-If `/Users/thoor/scripts/apfs-checkout` is available on macOS, prefer an APFS Copy-on-Write clone over `git worktree` or NFS `ovnfs` mounts (`/checkouts/`). It isolates `.git` completely and clones existing `node_modules` without redundant package installs or SSD wear:
+If `$HOME/scripts/apfs-checkout` is available on macOS, prefer an APFS Copy-on-Write clone over `git worktree` or NFS `ovnfs` mounts (`/checkouts/`). It isolates `.git` completely and clones existing `node_modules` without redundant package installs or SSD wear:
 
 ```bash
-D=$(/Users/thoor/scripts/apfs-checkout <repo-dir> <agent>-<task> <ref-or-sha>) && cd "$D"
+D=$("$HOME/scripts/apfs-checkout" <repo-dir> <agent>-<task> <ref-or-sha>) && cd "$D"
 ```
 
 Do not run `git worktree` inside an APFS CoW clone; remove only clones you created with `rm -rf "$D"` once the PR merges.

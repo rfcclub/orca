@@ -7,7 +7,7 @@ This guide documents how Colony sisters run the streamlined `issue-pr` workflow 
 Instead of `git worktree` (which shares `.git` state) or legacy `ovnfs` mounts (`/checkouts/`), clone via APFS Copy-on-Write:
 
 ```bash
-D=$(/Users/thoor/scripts/apfs-checkout /Users/thoor/work/<repo> <sister>-<task> <sha-or-ref>)
+D=$("$HOME/scripts/apfs-checkout" "$HOME/work/<repo>" <sister>-<task> <sha-or-ref>)
 cd "$D"
 ```
 
