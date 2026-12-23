@@ -300,14 +300,25 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
   }
 
   const untrackedRes = runGit(['ls-files', '--others', '--exclude-standard', '-z'], root, maxBytes)
-  if (untrackedRes.status !== 0) {
-    throw new DiffCollectionError('git_failed', `git ls-files --others failed: ${boundDiagnostic(untrackedRes.stderr)}`, {
+  if (untrackedRes.error?.code === 'ENOBUFS') {
+    throw new DiffCollectionError('diff_too_large', `git ls-files --others exceeded ${maxBytes} bytes`, {
+      command: 'git ls-files --others --exclude-standard -z',
+      status: untrackedRes.status,
+      signal: null,
+      errorCode: 'ENOBUFS',
+      stderr: boundDiagnostic(untrackedRes.stderr),
+      partialBytes: Buffer.byteLength(untrackedRes.stdout),
+      maxBytes,
+    })
+  }
+  if (untrackedRes.error || untrackedRes.status !== 0) {
+    throw new DiffCollectionError('git_failed', `git ls-files --others failed: ${boundDiagnostic(untrackedRes.stderr || untrackedRes.error?.message || '')}`, {
       command: 'git ls-files --others --exclude-standard -z',
       status: untrackedRes.status,
       signal: null,
       errorCode: untrackedRes.error?.code ?? null,
       stderr: boundDiagnostic(untrackedRes.stderr),
-      partialBytes: 0,
+      partialBytes: Buffer.byteLength(untrackedRes.stdout),
       maxBytes,
     })
   }
@@ -514,31 +525,54 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   blocking.push(...formalGate.blocking_issues)
   advisory_notes.push(...formalGate.advisory_notes)
 
-  const reviewFn = opts.sealReviewFn ?? (async (input: unknown) => {
-    return (Seal.review as unknown as (input: unknown, options?: unknown) => Promise<SealVerdict>)(
-      input,
-      { profile: profileSummary.seal_profile },
-    )
-  })
-  const sealRes = await reviewFn({
-    artifact_type: 'code_diff',
-    spec: spec ? `## Acceptance Criteria\n${spec.criteria}` : null,
-    output: initialDiff.diffOutput,
-    evidence: {
-      diff: initialDiff.diffOutput,
-      test_log: testLog,
-      build_log: buildLog,
-      references: [
-        ...(testRun ? [{ type: 'command' as const, command: testRun.command, exit_code: testRun.exit_code, output: testRun.output }] : []),
-        ...(buildRun ? [{ type: 'command' as const, command: buildRun.command, exit_code: buildRun.exit_code, output: buildRun.output }] : []),
+  const skippedSealForEmptyDiff = !initialDiff.diffOutput.trim() && !opts.sealReviewFn
+  let sealRes: Pick<SealVerdict, 'verdict' | 'trust_score' | 'blocking_issues' | 'advisory_notes'>
+  if (skippedSealForEmptyDiff) {
+    if (initialDiff.untrackedFiles.length === 0) {
+      blocking.push({
+        type: 'MISSING_EVIDENCE',
+        severity: 'HIGH',
+        rule_id: 'ISSUE-EMPTY-DIFF',
+        evidence: 'No tracked diff content is available for Seal review; failing closed with HOLD',
+      })
+    }
+    sealRes = {
+      verdict: 'BLOCK',
+      trust_score: 0,
+      blocking_issues: [],
+      advisory_notes: [
+        initialDiff.untrackedFiles.length > 0
+          ? 'Skipped Seal diff review because there are no tracked diff hunks (untracked files only); failing closed with HOLD'
+          : 'Skipped Seal diff review because the diff is empty; failing closed with HOLD',
       ],
-    },
-    context: {
-      agent_id: 'orca-issue-check',
-      agent_role: 'developer',
-      scope_files: initialDiff.reviewedFiles,
-    },
-  })
+    }
+  } else {
+    const reviewFn = opts.sealReviewFn ?? (async (input: unknown) => {
+      return (Seal.review as unknown as (input: unknown, options?: unknown) => Promise<SealVerdict>)(
+        input,
+        { profile: profileSummary.seal_profile },
+      )
+    })
+    sealRes = await reviewFn({
+      artifact_type: 'code_diff',
+      spec: spec ? `## Acceptance Criteria\n${spec.criteria}` : null,
+      output: initialDiff.diffOutput,
+      evidence: {
+        diff: initialDiff.diffOutput,
+        test_log: testLog,
+        build_log: buildLog,
+        references: [
+          ...(testRun ? [{ type: 'command' as const, command: testRun.command, exit_code: testRun.exit_code, output: testRun.output }] : []),
+          ...(buildRun ? [{ type: 'command' as const, command: buildRun.command, exit_code: buildRun.exit_code, output: buildRun.output }] : []),
+        ],
+      },
+      context: {
+        agent_id: 'orca-issue-check',
+        agent_role: 'developer',
+        scope_files: initialDiff.reviewedFiles,
+      },
+    })
+  }
 
   const resolvedDynProfile = (sealRes as unknown as { dynamic_profile?: { resolved?: string } }).dynamic_profile
   const sealProfileHonored = Boolean(
@@ -552,7 +586,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
       rule_id: 'ISSUE-PROFILE-MISMATCH',
       evidence: `Seal reviewer resolved profile '${resolvedDynProfile.resolved}' which disagrees with Orca profile '${profileSummary.resolved}'`,
     })
-  } else if (!sealProfileHonored && !opts.sealReviewFn) {
+  } else if (!sealProfileHonored && !opts.sealReviewFn && !skippedSealForEmptyDiff) {
     if (profileWasExplicit) {
       blocking.push({
         type: 'COMPATIBILITY_RISK',

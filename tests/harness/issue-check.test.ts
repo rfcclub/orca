@@ -210,6 +210,52 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
     // git ls-files --others skips FIFOs, so verifying this test returns promptly confirms we do not open or hang on them.
   })
 
+  it('returns HOLD via real Seal and CLI JSON output for untracked-only repos (#104)', async () => {
+    const root = setupRepo(false)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/only-untracked.ts'), 'export const u = 1\n')
+
+    const logs: string[] = []
+    const origLog = console.log
+    console.log = (...a: unknown[]) => logs.push(a.join(' '))
+    try {
+      const code = await cmdCheck([
+        '--test-cmd', 'printf "✓ baseline test ok\\n1 pass, 0 fail\\n"',
+        '--formal', 'off',
+        '--json',
+      ], { root })
+      expect(code).toBe(1)
+      const receipt = JSON.parse(logs[0]!)
+      expect(receipt.decision).toBe('HOLD')
+      expect(receipt.seal_verdict).toBe('BLOCK')
+      const issue = receipt.blocking_issues.find((b: { rule_id?: string }) => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+      expect(issue).toBeDefined()
+      expect(issue.evidence).toContain('src/only-untracked.ts')
+    } finally {
+      console.log = origLog
+    }
+  })
+
+  it('throws diff_too_large when grouped untracked file listing exceeds diffMaxBytes (ENOBUFS) (#104)', async () => {
+    const root = setupRepo(false)
+    const dir = join(root, 'many-untracked')
+    mkdirSync(dir, { recursive: true })
+    for (let i = 0; i < 65; i++) {
+      writeFileSync(join(dir, `untracked-file-number-${String(i).padStart(3, '0')}.txt`), 'x\n')
+    }
+
+    await expect(runIssueCheck({
+      projectRoot: root,
+      diffMaxBytes: 512,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }),
+    })).rejects.toMatchObject({
+      code: 'diff_collection_failed',
+      reason: 'diff_too_large',
+    })
+  })
+
   it('throws drift error when an untracked path is added during runIssueCheck (#104)', async () => {
     const root = setupRepo(true)
     const untrackedPath = join(root, 'scratch.ts')
