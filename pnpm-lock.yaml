@@ -9,17 +9,17 @@ importers:
   .:
     dependencies:
       '@gotako/hammerhead-debug':
-        specifier: file:vendor/gotako-hammerhead-debug-0.5.0-beta.6.tgz
-        version: file:vendor/gotako-hammerhead-debug-0.5.0-beta.6.tgz
+        specifier: file:vendor/gotako-hammerhead-debug-0.5.0.tgz
+        version: file:vendor/gotako-hammerhead-debug-0.5.0.tgz
       '@gotako/pilotfish':
-        specifier: file:vendor/gotako-pilotfish-0.2.0-beta.9.tgz
-        version: file:vendor/gotako-pilotfish-0.2.0-beta.9.tgz(@gotako/orca@)
+        specifier: file:vendor/gotako-pilotfish-0.2.0.tgz
+        version: file:vendor/gotako-pilotfish-0.2.0.tgz(@gotako/orca@+)
       fast-check:
         specifier: 4.10.2
         version: 4.10.2
       seal-gate:
-        specifier: file:vendor/seal-gate-0.6.0-beta.3.tgz
-        version: file:vendor/seal-gate-0.6.0-beta.3.tgz
+        specifier: file:vendor/seal-gate-0.6.0.tgz
+        version: file:vendor/seal-gate-0.6.0.tgz
       yaml:
         specifier: ^2.8.3
         version: 2.9.0
@@ -42,15 +42,15 @@ importers:
 
 packages:
 
-  '@gotako/hammerhead-debug@file:vendor/gotako-hammerhead-debug-0.5.0-beta.6.tgz':
-    resolution: {integrity: sha512-3t/jNuqnhZ2uOPquk85ey+cx130UCPjPNFkNyUvfkGrbuEhMpo3pMMiVKjYKkBqyK9zpDdXCcdqrtBG8dHR1Gw==, tarball: file:vendor/gotako-hammerhead-debug-0.5.0-beta.6.tgz}
-    version: 0.5.0-beta.6
+  '@gotako/hammerhead-debug@file:vendor/gotako-hammerhead-debug-0.5.0.tgz':
+    resolution: {integrity: sha512-9EQZqwqwYFokZdvn3DWFxnP1mbbKtikH3XKBh9y95ng2qguh/gkSvELKFRLno1+4q+TuRb5Kszq+DtzEfnJxoA==, tarball: file:vendor/gotako-hammerhead-debug-0.5.0.tgz}
+    version: 0.5.0
     engines: {node: '>=22'}
     hasBin: true
 
-  '@gotako/pilotfish@file:vendor/gotako-pilotfish-0.2.0-beta.9.tgz':
-    resolution: {integrity: sha512-P3Bbd9V3TVQa4QKL1uwelbPk7Nkhq22SavyA8DKc5tJnDDu7qmlNhTZjbTGp92rDXZMOqqm2ks8Ew00htCy9rQ==, tarball: file:vendor/gotako-pilotfish-0.2.0-beta.9.tgz}
-    version: 0.2.0-beta.9
+  '@gotako/pilotfish@file:vendor/gotako-pilotfish-0.2.0.tgz':
+    resolution: {integrity: sha512-+twVwcvUg13ZDLELDYr9WhfVoUX1yYXriNZPbOpJXttDMJkXVLPVhQXSlP4nXKTZtUSWwNW10ZMINd1BAKONyQ==, tarball: file:vendor/gotako-pilotfish-0.2.0.tgz}
+    version: 0.2.0
     engines: {node: '>=22'}
     hasBin: true
     peerDependencies:
@@ -353,9 +353,9 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
 
-  seal-gate@file:vendor/seal-gate-0.6.0-beta.3.tgz:
-    resolution: {integrity: sha512-0JM/Xj+6DoooYE+6/RDYhfBuIGAGB/WfduLJcuOU8fKI6wqkKTNX8qlDhEyXRGuPKwuEiBGUjFPJKPtS8qWhIQ==, tarball: file:vendor/seal-gate-0.6.0-beta.3.tgz}
-    version: 0.6.0-beta.3
+  seal-gate@file:vendor/seal-gate-0.6.0.tgz:
+    resolution: {integrity: sha512-W7yri2JY323/R/8BcTOJrmOpovSAN1u1+ilXpaHhqM+5eIiZXEkuDYAq4pg08a5ZwU1qrt2xWkcby9gVsD5qtw==, tarball: file:vendor/seal-gate-0.6.0.tgz}
+    version: 0.6.0
     engines: {node: '>=22.5.0'}
     hasBin: true
 
@@ -494,11 +494,11 @@ packages:
 
 snapshots:
 
-  '@gotako/hammerhead-debug@file:vendor/gotako-hammerhead-debug-0.5.0-beta.6.tgz': {}
+  '@gotako/hammerhead-debug@file:vendor/gotako-hammerhead-debug-0.5.0.tgz': {}
 
-  '@gotako/pilotfish@file:vendor/gotako-pilotfish-0.2.0-beta.9.tgz(@gotako/orca@)':
+  '@gotako/pilotfish@file:vendor/gotako-pilotfish-0.2.0.tgz(@gotako/orca@+)':
     optionalDependencies:
-      '@gotako/orca': 'link:'
+      '@gotako/orca': link:.
 
   '@jridgewell/sourcemap-codec@1.5.5': {}
 
@@ -722,7 +722,7 @@ snapshots:
       '@rolldown/binding-win32-arm64-msvc': 1.2.3
       '@rolldown/binding-win32-x64-msvc': 1.2.3
 
-  seal-gate@file:vendor/seal-gate-0.6.0-beta.3.tgz: {}
+  seal-gate@file:vendor/seal-gate-0.6.0.tgz: {}
 
   siginfo@2.0.0: {}
 

@@ -270,4 +270,113 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
       },
     })).rejects.toThrow(/changed while orca check was running/i)
   })
+
+  it('holds all four #103 no-evidence cases and ships the real-test positive control on vendored seal-gate 0.6.0 (#103)', async () => {
+    const makeBaseWithTest = (): string => {
+      const root = setupRepo(false)
+      writeFileSync(join(root, 'math.ts'), 'export const add = (a: number, b: number) => a + b\n')
+      writeFileSync(join(root, 'math.test.ts'), [
+        "import { expect, test } from 'vitest'",
+        "import { add } from './math'",
+        "test('adds', () => { expect(add(1, 2)).toBe(3) })",
+        '',
+      ].join('\n'))
+      execSync('git add math.ts math.test.ts && git commit -qm "add math and test"', { cwd: root })
+      execSync('git checkout -qb feat/check-103', { cwd: root })
+      return root
+    }
+
+    // 1. No test output at all (--test-cmd 'echo hello') -> HOLD (TW201)
+    {
+      const root = makeBaseWithTest()
+      writeFileSync(join(root, 'math.ts'), 'export const add = (a: number, b: number) => a + b + 0\n')
+      execSync('git add math.ts && git commit -qm "edit source"', { cwd: root })
+      const receipt = await runIssueCheck({
+        projectRoot: root,
+        base: 'HEAD~1',
+        formal: 'off',
+        testCmd: 'echo hello',
+        execCommand: (command) => ({ command, exit_code: 0, passed: true, output: 'hello', duration_ms: 1 }),
+      })
+      expect(receipt.decision).toBe('HOLD')
+      expect(receipt.blocking_issues.some(b => b.rule_id === 'TW201')).toBe(true)
+    }
+
+    // 2. Plain text --test-log ('hello world') -> HOLD (TW201)
+    {
+      const root = makeBaseWithTest()
+      writeFileSync(join(root, 'math.ts'), 'export const add = (a: number, b: number) => a + b + 0\n')
+      execSync('git add math.ts && git commit -qm "edit source"', { cwd: root })
+      const logDir = mkdtempSync(join(tmpdir(), 'orca-103-log-'))
+      dirs.push(logDir)
+      const logPath = join(logDir, 'plain.log')
+      writeFileSync(logPath, 'hello world\n')
+      const receipt = await runIssueCheck({
+        projectRoot: root,
+        base: 'HEAD~1',
+        formal: 'off',
+        testLogPath: logPath,
+      })
+      expect(receipt.decision).toBe('HOLD')
+      expect(receipt.blocking_issues.some(b => b.rule_id === 'TW201')).toBe(true)
+    }
+
+    // 3. Every test replaced by test.skip -> HOLD (TW206 and TW207)
+    {
+      const root = makeBaseWithTest()
+      writeFileSync(join(root, 'math.test.ts'), [
+        "import { test } from 'vitest'",
+        "test.skip('adds', () => {})",
+        '',
+      ].join('\n'))
+      execSync('git add math.test.ts && git commit -qm "skip test"', { cwd: root })
+      const receipt = await runIssueCheck({
+        projectRoot: root,
+        base: 'HEAD~1',
+        formal: 'off',
+        testCmd: 'echo "1 passed"',
+        execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 passed', duration_ms: 1 }),
+      })
+      expect(receipt.decision).toBe('HOLD')
+      expect(receipt.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+      expect(receipt.blocking_issues.some(b => b.rule_id === 'TW207')).toBe(true)
+    }
+
+    // 4. Test file deleted -> HOLD (TW207)
+    {
+      const root = makeBaseWithTest()
+      execSync('git rm -q math.test.ts && git commit -qm "delete test"', { cwd: root })
+      const receipt = await runIssueCheck({
+        projectRoot: root,
+        base: 'HEAD~1',
+        formal: 'off',
+        testCmd: 'echo "1 passed"',
+        execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 passed', duration_ms: 1 }),
+      })
+      expect(receipt.decision).toBe('HOLD')
+      expect(receipt.blocking_issues.some(b => b.rule_id === 'TW207')).toBe(true)
+    }
+
+    // 5. Positive control: source + real passing test output -> SHIP
+    {
+      const root = makeBaseWithTest()
+      writeFileSync(join(root, 'math.ts'), 'export const add = (a: number, b: number) => a + b\nexport const sub = (a: number, b: number) => a - b\n')
+      writeFileSync(join(root, 'math.test.ts'), [
+        "import { expect, test } from 'vitest'",
+        "import { add, sub } from './math'",
+        "test('adds', () => { expect(add(1, 2)).toBe(3) })",
+        "test('subtracts', () => { expect(sub(5, 2)).toBe(3) })",
+        '',
+      ].join('\n'))
+      execSync('git add math.ts math.test.ts && git commit -qm "add sub and test"', { cwd: root })
+      const receipt = await runIssueCheck({
+        projectRoot: root,
+        base: 'HEAD~1',
+        formal: 'off',
+        testCmd: 'vitest run',
+        execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ adds\n✓ subtracts\n2 passed, 0 failed\n', duration_ms: 1 }),
+      })
+      expect(receipt.decision).toBe('SHIP')
+    }
+  })
 })

@@ -36,10 +36,9 @@ Orca is a set of gates that catch these before they ship:
   actual spec/plan/verify report and approves via a normal git merge,
   not a chat summary.
 
-> **Two install tags.** `npm install @gotako/orca` (default) is the
-> stable spec-driven workflow below. `@beta` pulls in beta dependency
-> versions for the wider harness pipeline instead — expect crashes and
-> breaking changes without notice on that tag.
+> **Install from GitHub Releases.** Download the release tarball and its `.sha256`
+> sidecar from [GitHub Releases](https://github.com/rfcclub/orca/releases/tag/v1.7.0),
+> verify the checksum, and install the `.tgz` locally (`npm` publishing is off).
 >
 > **Two workflows.** This README covers the spec-driven flow below
 > (Intent → Spec → Design → Plan → TDD → Verify → Archive). For the
@@ -55,8 +54,9 @@ also support [local signed review](./docs/outcome-workflows.md#local-review);
 ordinary coding work needs no reviewer-key setup.
 
 ```bash
-# Install
-pnpm add -g @gotako/orca
+# Install from GitHub Releases tarball (after downloading and verifying the .sha256)
+pnpm add -g ./gotako-orca-1.7.0.tgz
+# OR npm install -g ./gotako-orca-1.7.0.tgz
 # OR use from repo
 cd ~/repo/orca
 pnpm build

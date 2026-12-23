@@ -19,8 +19,8 @@ older Seal API explicitly, and an ordinary custom review hook cannot bypass this
 policy.
 
 The local candidate carries the exact Seal release tarball in `vendor/`
-(`seal-gate-0.6.0-beta.3.tgz`, the asset of Seal release `v0.6.0-beta.3`, sha256
-`78411d133764d1ad0b920085d7a0d9beee0a197b1a461db55895f0c5b02c032f`) and
+(`seal-gate-0.6.0.tgz`, the asset of Seal release `v0.6.0`, sha256
+`0a643866c9595fedff9b9408725e59719d7db5bd0e7eb6426c1019dd1ea72ef7`) and
 bundles that dependency in the Orca package. This permits offline candidate
 installation without publishing the dependency to npm. `release-train.json` names
 the Seal release to vendor, and `scripts/vendor-release.sh seal` replaces the
