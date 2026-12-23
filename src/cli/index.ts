@@ -45,16 +45,18 @@ const KNOWN_COMMANDS = new Set([
   'plan-json', 'task', 'issue', 'pr', 'gha', 'version',
 ]);
 
-function wantsHelp(argv: string[]): boolean {
-  for (const arg of argv) {
-    if (arg === '--') return false;
-    if (arg === '--help' || arg === '-h') return true;
-  }
-  return false;
+const NESTED_SUBCOMMANDS = new Set(['phase', 'plan-json', 'task', 'issue', 'pr', 'gha']);
+
+function wantsHelp(cmd: string, argv: string[]): boolean {
+  if (argv[0] === '--help' || argv[0] === '-h') return true;
+  return NESTED_SUBCOMMANDS.has(cmd) &&
+    Boolean(argv[0]) &&
+    !argv[0].startsWith('-') &&
+    (argv[1] === '--help' || argv[1] === '-h');
 }
 
 async function main() {
-if (command && KNOWN_COMMANDS.has(command) && wantsHelp(args)) {
+if (command && KNOWN_COMMANDS.has(command) && wantsHelp(command, args)) {
   printHelp();
   return;
 }
