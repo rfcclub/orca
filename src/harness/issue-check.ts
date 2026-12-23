@@ -214,6 +214,7 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
   diffOutput: string
   reviewedFiles: string[]
   statusOutput: string
+  untrackedFiles: string[]
 } {
   const headRes = runGit(['rev-parse', '--verify', 'HEAD'], root, maxBytes)
   if (headRes.status !== 0) {
@@ -298,12 +299,38 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
     })
   }
 
+  const untrackedRes = runGit(['ls-files', '--others', '--exclude-standard', '-z'], root, maxBytes)
+  if (untrackedRes.error?.code === 'ENOBUFS') {
+    throw new DiffCollectionError('diff_too_large', `git ls-files --others exceeded ${maxBytes} bytes`, {
+      command: 'git ls-files --others --exclude-standard -z',
+      status: untrackedRes.status,
+      signal: null,
+      errorCode: 'ENOBUFS',
+      stderr: boundDiagnostic(untrackedRes.stderr),
+      partialBytes: Buffer.byteLength(untrackedRes.stdout),
+      maxBytes,
+    })
+  }
+  if (untrackedRes.error || untrackedRes.status !== 0) {
+    throw new DiffCollectionError('git_failed', `git ls-files --others failed: ${boundDiagnostic(untrackedRes.stderr || untrackedRes.error?.message || '')}`, {
+      command: 'git ls-files --others --exclude-standard -z',
+      status: untrackedRes.status,
+      signal: null,
+      errorCode: untrackedRes.error?.code ?? null,
+      stderr: boundDiagnostic(untrackedRes.stderr),
+      partialBytes: Buffer.byteLength(untrackedRes.stdout),
+      maxBytes,
+    })
+  }
+  const untrackedFiles = untrackedRes.stdout.split('\0').filter(Boolean).sort()
+
   return {
     baseRef,
     headSha,
     diffOutput: diffRes.stdout,
     reviewedFiles: filesRes.stdout.split('\0').filter(Boolean),
     statusOutput: statusRes.stdout,
+    untrackedFiles,
   }
 }
 
@@ -349,7 +376,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   const execFn = opts.execCommand ?? defaultExecShell
 
   const initialDiff = collectBranchOrTreeDiff(root, opts.base, maxBytes)
-  if (!opts.allowEmptyDiff && !initialDiff.diffOutput.trim()) {
+  if (!opts.allowEmptyDiff && !initialDiff.diffOutput.trim() && initialDiff.untrackedFiles.length === 0) {
     throw new Error(`No changes found against ${initialDiff.baseRef}; stage/commit branch changes or pass --base`)
   }
   const diffSha = sha256Text(initialDiff.diffOutput)
@@ -390,6 +417,19 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     } else if (workspaceIsolation.kind === 'ovnfs-legacy' || workspaceIsolation.kind === 'shared-main') {
       advisory_notes.push(`Workspace advisory (${workspaceIsolation.kind}): ${workspaceIsolation.detail}`)
     }
+  }
+
+  if (initialDiff.untrackedFiles.length > 0) {
+    const shown = initialDiff.untrackedFiles.slice(0, 10).join(', ')
+    const more = initialDiff.untrackedFiles.length > 10
+      ? ` (+${initialDiff.untrackedFiles.length - 10} more)`
+      : ''
+    blocking.push({
+      type: 'MISSING_EVIDENCE',
+      severity: 'HIGH',
+      rule_id: 'ISSUE-UNTRACKED-FILES',
+      evidence: `Untracked files are outside the reviewed diff (git add or remove them): ${shown}${more}`,
+    })
   }
 
   if (hasAddedOnlyInTestFiles(initialDiff.diffOutput)) {
@@ -485,31 +525,54 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   blocking.push(...formalGate.blocking_issues)
   advisory_notes.push(...formalGate.advisory_notes)
 
-  const reviewFn = opts.sealReviewFn ?? (async (input: unknown) => {
-    return (Seal.review as unknown as (input: unknown, options?: unknown) => Promise<SealVerdict>)(
-      input,
-      { profile: profileSummary.seal_profile },
-    )
-  })
-  const sealRes = await reviewFn({
-    artifact_type: 'code_diff',
-    spec: spec ? `## Acceptance Criteria\n${spec.criteria}` : null,
-    output: initialDiff.diffOutput,
-    evidence: {
-      diff: initialDiff.diffOutput,
-      test_log: testLog,
-      build_log: buildLog,
-      references: [
-        ...(testRun ? [{ type: 'command' as const, command: testRun.command, exit_code: testRun.exit_code, output: testRun.output }] : []),
-        ...(buildRun ? [{ type: 'command' as const, command: buildRun.command, exit_code: buildRun.exit_code, output: buildRun.output }] : []),
+  const skippedSealForEmptyDiff = !initialDiff.diffOutput.trim() && !opts.sealReviewFn
+  let sealRes: Pick<SealVerdict, 'verdict' | 'trust_score' | 'blocking_issues' | 'advisory_notes'>
+  if (skippedSealForEmptyDiff) {
+    if (initialDiff.untrackedFiles.length === 0) {
+      blocking.push({
+        type: 'MISSING_EVIDENCE',
+        severity: 'HIGH',
+        rule_id: 'ISSUE-EMPTY-DIFF',
+        evidence: 'No tracked diff content is available for Seal review; failing closed with HOLD',
+      })
+    }
+    sealRes = {
+      verdict: 'BLOCK',
+      trust_score: 0,
+      blocking_issues: [],
+      advisory_notes: [
+        initialDiff.untrackedFiles.length > 0
+          ? 'Skipped Seal diff review because there are no tracked diff hunks (untracked files only); failing closed with HOLD'
+          : 'Skipped Seal diff review because the diff is empty; failing closed with HOLD',
       ],
-    },
-    context: {
-      agent_id: 'orca-issue-check',
-      agent_role: 'developer',
-      scope_files: initialDiff.reviewedFiles,
-    },
-  })
+    }
+  } else {
+    const reviewFn = opts.sealReviewFn ?? (async (input: unknown) => {
+      return (Seal.review as unknown as (input: unknown, options?: unknown) => Promise<SealVerdict>)(
+        input,
+        { profile: profileSummary.seal_profile },
+      )
+    })
+    sealRes = await reviewFn({
+      artifact_type: 'code_diff',
+      spec: spec ? `## Acceptance Criteria\n${spec.criteria}` : null,
+      output: initialDiff.diffOutput,
+      evidence: {
+        diff: initialDiff.diffOutput,
+        test_log: testLog,
+        build_log: buildLog,
+        references: [
+          ...(testRun ? [{ type: 'command' as const, command: testRun.command, exit_code: testRun.exit_code, output: testRun.output }] : []),
+          ...(buildRun ? [{ type: 'command' as const, command: buildRun.command, exit_code: buildRun.exit_code, output: buildRun.output }] : []),
+        ],
+      },
+      context: {
+        agent_id: 'orca-issue-check',
+        agent_role: 'developer',
+        scope_files: initialDiff.reviewedFiles,
+      },
+    })
+  }
 
   const resolvedDynProfile = (sealRes as unknown as { dynamic_profile?: { resolved?: string } }).dynamic_profile
   const sealProfileHonored = Boolean(
@@ -523,7 +586,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
       rule_id: 'ISSUE-PROFILE-MISMATCH',
       evidence: `Seal reviewer resolved profile '${resolvedDynProfile.resolved}' which disagrees with Orca profile '${profileSummary.resolved}'`,
     })
-  } else if (!sealProfileHonored && !opts.sealReviewFn) {
+  } else if (!sealProfileHonored && !opts.sealReviewFn && !skippedSealForEmptyDiff) {
     if (profileWasExplicit) {
       blocking.push({
         type: 'COMPATIBILITY_RISK',
@@ -553,7 +616,8 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   if (
     finalDiff.headSha !== initialDiff.headSha ||
     finalDiff.diffOutput !== initialDiff.diffOutput ||
-    finalDiff.statusOutput !== initialDiff.statusOutput
+    finalDiff.statusOutput !== initialDiff.statusOutput ||
+    finalDiff.untrackedFiles.join('\0') !== initialDiff.untrackedFiles.join('\0')
   ) {
     throw new Error('Repository HEAD, reviewed diff, or working tree status changed while orca check was running; rerun cleanly')
   }
@@ -578,9 +642,10 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   }
 
   let decision: IssueCheckDecision = 'HOLD'
+  const hasUntracked = blocking.some(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
   if (blocking.length === 0 && (effectiveVerdict === 'PASS' || effectiveVerdict === 'PASS_WITH_WARNINGS')) {
     decision = 'SHIP'
-  } else if (effectiveVerdict === 'REQUEST_REVIEWERS' && !blocking.some(b => b.severity === 'CRITICAL')) {
+  } else if (effectiveVerdict === 'REQUEST_REVIEWERS' && !hasUntracked && !blocking.some(b => b.severity === 'CRITICAL')) {
     decision = 'REQUEST_REVIEWERS'
   }
 

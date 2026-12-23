@@ -1,5 +1,5 @@
 import { execSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -118,5 +118,156 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
     } finally {
       console.log = origLog
     }
+  })
+
+  it('holds with ISSUE-UNTRACKED-FILES when non-ignored untracked files exist (#104)', async () => {
+    const root = setupRepo(false)
+    execSync('git checkout -qb feat/untracked-repro', { cwd: root })
+    writeFileSync(join(root, 'rate.ts'), 'export function allow(n: number) { return n >= 0 && n <= 5 }\n')
+    execSync('git add rate.ts && git commit -qm change', { cwd: root })
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/new.ts'), 'export const extra = 1\n')
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      base: 'HEAD~1',
+      testCmd: 'echo "1 passed"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 passed', duration_ms: 1 }),
+    })
+
+    expect(receipt.decision).toBe('HOLD')
+    const issue = receipt.blocking_issues.find(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+    expect(issue).toBeDefined()
+    expect(issue!.type).toBe('MISSING_EVIDENCE')
+    expect(issue!.severity).toBe('HIGH')
+    expect(issue!.evidence).toContain('src/new.ts')
+  })
+
+  it('ignores gitignored files and still returns SHIP (#104)', async () => {
+    const root = setupRepo(true)
+    writeFileSync(join(root, '.gitignore'), 'ignored.log\n')
+    execSync('git add .gitignore && git commit -qm gitignore', { cwd: root })
+    writeFileSync(join(root, 'ignored.log'), 'temporary build output\n')
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "2 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n2 pass, 0 fail', duration_ms: 1 }),
+    })
+
+    expect(receipt.blocking_issues.some(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')).toBe(false)
+    expect(receipt.decision).toBe('SHIP')
+  })
+
+  it('returns HOLD (never throws No changes found or degrades to REQUEST_REVIEWERS) for untracked-only repos (#104)', async () => {
+    const root = setupRepo(false)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/only-untracked.ts'), 'export const u = 1\n')
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }),
+      sealReviewFn: async () => ({
+        verdict: 'REQUEST_REVIEWERS',
+        trust_score: 80,
+        blocking_issues: [],
+        next_action: 'request reviewers',
+      }),
+    })
+
+    expect(receipt.decision).toBe('HOLD')
+    const issue = receipt.blocking_issues.find(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+    expect(issue).toBeDefined()
+    expect(issue!.evidence).toContain('src/only-untracked.ts')
+  })
+
+  it('holds on untracked symlink and FIFO without reading target contents or hanging (#104)', async () => {
+    const root = setupRepo(true)
+    const outsideDir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-outside-')))
+    dirs.push(outsideDir)
+    const outsideFile = join(outsideDir, 'secret.txt')
+    writeFileSync(outsideFile, 'do-not-read\n')
+    symlinkSync(outsideFile, join(root, 'link-out.txt'))
+    if (process.platform !== 'win32') {
+      execSync('mkfifo pipe.fifo', { cwd: root })
+    }
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }),
+    })
+
+    expect(receipt.decision).toBe('HOLD')
+    const issue = receipt.blocking_issues.find(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+    expect(issue).toBeDefined()
+    expect(issue!.evidence).toContain('link-out.txt')
+    // git ls-files --others skips FIFOs, so verifying this test returns promptly confirms we do not open or hang on them.
+  })
+
+  it('returns HOLD via real Seal and CLI JSON output for untracked-only repos (#104)', async () => {
+    const root = setupRepo(false)
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/only-untracked.ts'), 'export const u = 1\n')
+
+    const logs: string[] = []
+    const origLog = console.log
+    console.log = (...a: unknown[]) => logs.push(a.join(' '))
+    try {
+      const code = await cmdCheck([
+        '--test-cmd', 'printf "✓ baseline test ok\\n1 pass, 0 fail\\n"',
+        '--formal', 'off',
+        '--json',
+      ], { root })
+      expect(code).toBe(1)
+      const receipt = JSON.parse(logs[0]!)
+      expect(receipt.decision).toBe('HOLD')
+      expect(receipt.seal_verdict).toBe('BLOCK')
+      const issue = receipt.blocking_issues.find((b: { rule_id?: string }) => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+      expect(issue).toBeDefined()
+      expect(issue.evidence).toContain('src/only-untracked.ts')
+    } finally {
+      console.log = origLog
+    }
+  })
+
+  it('throws diff_too_large when grouped untracked file listing exceeds diffMaxBytes (ENOBUFS) (#104)', async () => {
+    const root = setupRepo(false)
+    const dir = join(root, 'many-untracked')
+    mkdirSync(dir, { recursive: true })
+    for (let i = 0; i < 65; i++) {
+      writeFileSync(join(dir, `untracked-file-number-${String(i).padStart(3, '0')}.txt`), 'x\n')
+    }
+
+    await expect(runIssueCheck({
+      projectRoot: root,
+      diffMaxBytes: 512,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }),
+    })).rejects.toMatchObject({
+      code: 'diff_collection_failed',
+      reason: 'diff_too_large',
+    })
+  })
+
+  it('throws drift error when an untracked path is added during runIssueCheck (#104)', async () => {
+    const root = setupRepo(true)
+    const untrackedPath = join(root, 'scratch.ts')
+
+    await expect(runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => {
+        writeFileSync(untrackedPath, 'export const v = 2\n')
+        return { command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }
+      },
+    })).rejects.toThrow(/changed while orca check was running/i)
   })
 })
