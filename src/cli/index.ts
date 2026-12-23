@@ -37,7 +37,29 @@ import { resolveSpecSource } from '../verify/spec-source.js';
 const command = process.argv[2];
 const args = process.argv.slice(3);
 
+const KNOWN_COMMANDS = new Set([
+  'loop', 'loop-watch', 'init', 'intent', 'phase', 'spec', 'design', 'plan', 'verify',
+  'check-contract', 'verify-receipt', 'spec-digest', 'record-red', 'property-probe',
+  'check-outcomes', 'review-outcome', 'archive', 'publish', 'show', 'status', 'adapt',
+  'self-check', 'gate-code', 'check', 'gate-plan', 'craft', 'gate-pipeline', 'learn',
+  'plan-json', 'task', 'issue', 'pr', 'gha', 'version',
+]);
+
+const NESTED_SUBCOMMANDS = new Set(['phase', 'plan-json', 'task', 'issue', 'pr', 'gha']);
+
+function wantsHelp(cmd: string, argv: string[]): boolean {
+  if (argv[0] === '--help' || argv[0] === '-h') return true;
+  return NESTED_SUBCOMMANDS.has(cmd) &&
+    Boolean(argv[0]) &&
+    !argv[0].startsWith('-') &&
+    (argv[1] === '--help' || argv[1] === '-h');
+}
+
 async function main() {
+if (command && KNOWN_COMMANDS.has(command) && wantsHelp(command, args)) {
+  printHelp();
+  return;
+}
 switch (command) {
   case 'loop':
     if (!args[0] || args[0].startsWith('--')) throw new Error('Usage: orca loop <name> [--config loop.config.json]');
