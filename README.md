@@ -37,7 +37,7 @@ Orca is a set of gates that catch these before they ship:
   not a chat summary.
 
 > **Install from GitHub Releases.** Download the release tarball and its `.sha256`
-> sidecar from [GitHub Releases](https://github.com/rfcclub/orca/releases/tag/v1.7.0),
+> sidecar from [GitHub Releases](https://github.com/rfcclub/orca/releases/tag/v1.7.1),
 > verify the checksum, and install the `.tgz` locally (`npm` publishing is off).
 >
 > **Two workflows.** This README covers the spec-driven flow below
@@ -55,9 +55,9 @@ ordinary coding work needs no reviewer-key setup.
 
 ```bash
 # Install from GitHub Releases tarball (after downloading and verifying the .sha256)
-npm install -g ./gotako-orca-1.7.0.tgz
+npm install -g ./gotako-orca-1.7.1.tgz
 # OR with pnpm (use an absolute path; pnpm 10 rejects relative paths in global installs):
-# pnpm add -g "$PWD/gotako-orca-1.7.0.tgz"
+# pnpm add -g "$PWD/gotako-orca-1.7.1.tgz"
 # OR use from repo
 cd ~/repo/orca
 pnpm build
