@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { cmdCheck } from '../../src/cli/commands/check.js'
-import { runIssueCheck } from '../../src/harness/issue-check.js'
+import { isFilteredTestCommand, runIssueCheck, stripBenignCargoZeroSummaries } from '../../src/harness/issue-check.js'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -269,5 +269,121 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
         return { command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }
       },
     })).rejects.toThrow(/changed while orca check was running/i)
+  })
+
+  it('allows a zero-test Cargo target alongside a passing target, while rejecting all-zero, filtered-out, and FAILED runs (#105)', async () => {
+    const root = setupRepo(true)
+    const passingWithEmpty = [
+      'running 12 tests',
+      'test result: ok. 12 passed; 0 failed',
+      '',
+      'running 0 tests',
+      'test result: ok. 0 passed; 0 failed',
+    ].join('\n')
+
+    expect(stripBenignCargoZeroSummaries(passingWithEmpty)).not.toContain('0 passed')
+    const okReceipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'cargo test',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: passingWithEmpty, duration_ms: 1 }),
+    })
+    expect(okReceipt.decision).toBe('SHIP')
+
+    // All-zero Cargo output must still hold with TW206.
+    const onlyZero = 'running 0 tests\ntest result: ok. 0 passed; 0 failed\n'
+    expect(stripBenignCargoZeroSummaries(onlyZero)).toBe(onlyZero)
+    const zeroReceipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'cargo test',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: onlyZero, duration_ms: 1 }),
+    })
+    expect(zeroReceipt.decision).toBe('HOLD')
+    expect(zeroReceipt.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+
+    // Passing target + entirely filtered-out target must still hold with TW206.
+    const filteredZero = [
+      'running 12 tests',
+      'test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s',
+      '',
+      'running 0 tests',
+      'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s',
+    ].join('\n')
+    expect(stripBenignCargoZeroSummaries(filteredZero)).toBe(filteredZero)
+    const filteredReceipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'cargo test',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: filteredZero, duration_ms: 1 }),
+    })
+    expect(filteredReceipt.decision).toBe('HOLD')
+    expect(filteredReceipt.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+
+    // Contradictory explicit Cargo FAILED (0 failed count) on exit 0 must still fail closed.
+    const contradictoryFailed = [
+      'running 12 tests',
+      'test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s',
+      '',
+      'running 1 test',
+      'test result: FAILED. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s',
+      '',
+      'running 0 tests',
+      'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s',
+    ].join('\n')
+    expect(stripBenignCargoZeroSummaries(contradictoryFailed)).toBe(contradictoryFailed)
+    const failedReceipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'cargo test',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: contradictoryFailed, duration_ms: 1 }),
+    })
+    expect(failedReceipt.decision).toBe('HOLD')
+    expect(failedReceipt.blocking_issues.some(b => b.rule_id === 'ISSUE-TEST-FAIL')).toBe(true)
+  })
+
+  it('allows pnpm workspace --filter before subcommand while refusing test-name filters (#105)', async () => {
+    for (const allowed of [
+      'pnpm --filter web test',
+      'pnpm --filter=@scope/web run test',
+      'pnpm --filter web --filter api test',
+      'NODE_ENV=test pnpm --filter ./packages/web exec vitest run',
+    ]) {
+      expect(isFilteredTestCommand(allowed)).toBe(false)
+    }
+
+    for (const refused of [
+      'pnpm test --filter quota',
+      'pnpm test -- --filter=quota',
+      'pnpm --filter web test -- -t quota',
+      'pnpm --filter web test -- --filter quota',
+      'pnpm --filter web exec vitest run --grep foo',
+      'pnpm --filter web test && pnpm test --filter sub',
+      'vitest --filter quota',
+      'pnpm --filter -t test',
+      'pnpm --filter',
+      'npm test -- -t "quota"',
+      'jest -t=quota',
+    ]) {
+      expect(isFilteredTestCommand(refused)).toBe(true)
+    }
+
+    const root = setupRepo(true)
+    const okReceipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'pnpm --filter web test',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n2 pass, 0 fail', duration_ms: 1 }),
+    })
+    expect(okReceipt.decision).toBe('SHIP')
+
+    const badReceipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'pnpm --filter web test -- -t quota',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }),
+    })
+    expect(badReceipt.decision).toBe('HOLD')
+    expect(badReceipt.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
   })
 })

@@ -103,7 +103,87 @@ export interface IssueCheckReceipt {
 
 const ISSUE_REF = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/
 const ZERO_TEST_PATTERN = /\b(?:0\s+tests?\s+ran|ran\s+0\s+tests?|no\s+tests?\s+(?:found|run|executed|matched)|collected\s+0\s+items|0\s+passing|(?<!\d)0\s+pass(?:ed)?|0\s+(?:tests?|specs?|examples?)\s+pass(?:ed)?)\b|^\s*1\.\.0(?:\s|#|$)|^\s*#\s*pass\s+0\b/im
+const CARGO_ANY_FAILURE_LINE = /^\s*test result:\s*(?:FAILED\b|ok\.\s*\d+\s+passed;\s*[1-9]\d*\s+failed\b)/im
+const CARGO_TEST_SUMMARY_LINE = /^\s*test result:\s*ok\.\s*(\d+)\s+passed;\s*(\d+)\s+failed(?:\s*;\s*(\d+)\s+ignored;\s*(\d+)\s+measured;\s*(\d+)\s+filtered out(?:\s*;\s*finished in\s+\d+(?:\.\d+)?s)?)?\s*$/i
+const CARGO_BENIGN_ZERO_SUMMARY_LINE = /^\s*test result:\s*ok\.\s*0\s+passed;\s*0\s+failed(?:\s*;\s*0\s+ignored;\s*0\s+measured;\s*0\s+filtered out(?:\s*;\s*finished in\s+\d+(?:\.\d+)?s)?)?\s*$/i
 const FILTERED_CMD_PATTERN = /(?:--grep(?:=|\b)|--test-name-pattern(?:=|\b)|--testNamePattern(?:=|\b)|--filter(?:=|\b)|(?:^|[\s"'=])(?:-t|-k)(?:=|\s|$))/i
+
+/**
+ * Strips canonical empty Cargo summaries (0 passed, 0 failed, 0 ignored/measured/filtered out)
+ * only when the same log contains at least one positive Cargo summary, zero failures, and zero
+ * filtered-out counts anywhere (mirrors rfcclub/seal#101).
+ */
+export function stripBenignCargoZeroSummaries(log: string): string {
+  if (CARGO_ANY_FAILURE_LINE.test(log)) return log
+  const lines = log.split(/\r?\n/)
+  let hasPositiveCargo = false
+  let hasFilteredOut = false
+  for (const line of lines) {
+    const m = CARGO_TEST_SUMMARY_LINE.exec(line)
+    if (!m) continue
+    const passed = Number(m[1])
+    const failed = Number(m[2])
+    const filteredOut = m[5] !== undefined ? Number(m[5]) : 0
+    if (failed > 0) return log
+    if (filteredOut > 0) hasFilteredOut = true
+    if (passed > 0) hasPositiveCargo = true
+  }
+  if (!hasPositiveCargo || hasFilteredOut) return log
+  return lines.filter((line) => !CARGO_BENIGN_ZERO_SUMMARY_LINE.test(line)).join('\n')
+}
+
+/**
+ * Refuses test-name filters while allowing pnpm workspace package selection (`pnpm --filter <pkg> test`)
+ * before the subcommand (`test`, `run`, `exec`, `--`). Any filter after the subcommand or from another
+ * command remains refused.
+ */
+export function isFilteredTestCommand(command: string): boolean {
+  const segments = command.split(/(?:&&|\|\||[;|\n])/)
+  for (const segment of segments) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean)
+    if (tokens.length === 0) continue
+    let idx = 0
+    // Skip leading VAR=value env assignments
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) idx++
+    const cmd = tokens[idx]
+    const remaining: string[] = []
+    if (cmd && /(?:^|\/)pnpm$/.test(cmd)) {
+      remaining.push(cmd)
+      let i = idx + 1
+      let beforeSubcommand = true
+      while (i < tokens.length) {
+        const tok = tokens[i]!
+        if (beforeSubcommand) {
+          if (tok === '--' || tok === 'test' || tok === 'run' || tok === 'exec') {
+            beforeSubcommand = false
+            remaining.push(tok)
+            i++
+            continue
+          }
+          if (tok === '--filter') {
+            const next = tokens[i + 1]
+            if (next && !next.startsWith('-')) {
+              i += 2
+              continue
+            }
+          } else if (tok.startsWith('--filter=')) {
+            const pkg = tok.slice('--filter='.length)
+            if (pkg && !pkg.startsWith('-')) {
+              i++
+              continue
+            }
+          }
+        }
+        remaining.push(tok)
+        i++
+      }
+      if (FILTERED_CMD_PATTERN.test(remaining.join(' '))) return true
+    } else if (FILTERED_CMD_PATTERN.test(segment)) {
+      return true
+    }
+  }
+  return false
+}
 const ONLY_TEST_CALL_PATTERN = /(?:^|\W)(?:it|test|describe|context|suite)\.only\s*\(|\b(?:fdescribe|fit)\s*\(/
 const TEST_FILE_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec)\/|(?:\.test|\.spec)\.[^./]+$/i
 const ZERO_FAIL_OK_PATTERN = /\b(?:0\s+fail(?:ed|ures?|ing)?|fail(?:ed|ures?)?\s*[:=]\s*0)\b/gi
@@ -444,7 +524,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   let testRun: CommandExecutionSummary | undefined
   let testLog = ''
   if (opts.testCmd) {
-    if (FILTERED_CMD_PATTERN.test(opts.testCmd)) {
+    if (isFilteredTestCommand(opts.testCmd)) {
       blocking.push({
         type: 'TEST_GAP',
         severity: 'HIGH',
@@ -468,7 +548,14 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
         rule_id: 'E001',
         evidence: `Test command exited 0 with empty output: ${opts.testCmd}`,
       })
-    } else if (ZERO_TEST_PATTERN.test(testLog)) {
+    } else if (CARGO_ANY_FAILURE_LINE.test(testLog)) {
+      blocking.push({
+        type: 'TEST_GAP',
+        severity: 'CRITICAL',
+        rule_id: 'ISSUE-TEST-FAIL',
+        evidence: `Test command output reported Cargo test failure despite exit 0: ${opts.testCmd}`,
+      })
+    } else if (ZERO_TEST_PATTERN.test(stripBenignCargoZeroSummaries(testLog))) {
       blocking.push({
         type: 'TEST_GAP',
         severity: 'CRITICAL',
@@ -482,7 +569,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     testLog = readFileSync(absLog, 'utf8')
     const withoutPassingTitles = testLog.replace(PASSING_TEST_LINE_RE, '')
     const withoutZeroFail = withoutPassingTitles.replace(ZERO_FAIL_OK_PATTERN, '')
-    if (!testLog.trim() || ZERO_TEST_PATTERN.test(testLog) || FAIL_LOG_PATTERN.test(withoutZeroFail)) {
+    if (!testLog.trim() || CARGO_ANY_FAILURE_LINE.test(testLog) || ZERO_TEST_PATTERN.test(stripBenignCargoZeroSummaries(testLog)) || FAIL_LOG_PATTERN.test(withoutZeroFail)) {
       blocking.push({
         type: 'TEST_GAP',
         severity: 'CRITICAL',
