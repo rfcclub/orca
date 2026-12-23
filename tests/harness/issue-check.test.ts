@@ -347,6 +347,8 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
       'pnpm --filter web test',
       'pnpm --filter=@scope/web run test',
       'pnpm --filter web --filter api test',
+      'pnpm -r --filter web test',
+      'pnpm --dir packages --filter web test',
       'NODE_ENV=test pnpm --filter ./packages/web exec vitest run',
     ]) {
       expect(isFilteredTestCommand(allowed)).toBe(false)
@@ -355,6 +357,10 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
     for (const refused of [
       'pnpm test --filter quota',
       'pnpm test -- --filter=quota',
+      'pnpm --filter web verify --filter quota',
+      'pnpm --filter web run verify --filter quota',
+      'pnpm --filter web verify -- --filter=quota',
+      'pnpm --unknown-flag --filter web test',
       'pnpm --filter web test -- -t quota',
       'pnpm --filter web test -- --filter quota',
       'pnpm --filter web exec vitest run --grep foo',
@@ -369,13 +375,43 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
     }
 
     const root = setupRepo(true)
+    writeFileSync(join(root, '.gitignore'), 'node_modules/\npnpm-lock.yaml\n')
+    writeFileSync(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+    mkdirSync(join(root, 'packages', 'web'), { recursive: true })
+    writeFileSync(
+      join(root, 'packages', 'web', 'verify.mjs'),
+      "console.log('ARGV:' + JSON.stringify(process.argv.slice(2)));\nconsole.log('✓ ok\\n2 pass, 0 fail');\n",
+    )
+    writeFileSync(
+      join(root, 'packages', 'web', 'package.json'),
+      JSON.stringify({
+        name: 'web',
+        scripts: {
+          test: 'node -e "console.log(\'✓ ok\\n2 pass, 0 fail\')"',
+          verify: 'node verify.mjs',
+        },
+      }, null, 2) + '\n',
+    )
+    execSync('git add .gitignore pnpm-workspace.yaml packages/web/verify.mjs packages/web/package.json && git commit -qm "add workspace"', { cwd: root })
+
     const okReceipt = await runIssueCheck({
       projectRoot: root,
+      base: 'HEAD~1',
       testCmd: 'pnpm --filter web test',
       formal: 'off',
-      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n2 pass, 0 fail', duration_ms: 1 }),
     })
     expect(okReceipt.decision).toBe('SHIP')
+
+    const implicitFilteredReceipt = await runIssueCheck({
+      projectRoot: root,
+      base: 'HEAD~1',
+      testCmd: 'pnpm --filter web verify --filter quota',
+      formal: 'off',
+    })
+    expect(implicitFilteredReceipt.decision).toBe('HOLD')
+    expect(implicitFilteredReceipt.blocking_issues.some(b => b.rule_id === 'TW206')).toBe(true)
+    // Confirm pnpm actually forwarded --filter quota to the implicit `verify` script.
+    expect(implicitFilteredReceipt.test_run?.output).toContain('ARGV:["--filter","quota"]')
 
     const badReceipt = await runIssueCheck({
       projectRoot: root,

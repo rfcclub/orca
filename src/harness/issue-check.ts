@@ -132,10 +132,22 @@ export function stripBenignCargoZeroSummaries(log: string): string {
   return lines.filter((line) => !CARGO_BENIGN_ZERO_SUMMARY_LINE.test(line)).join('\n')
 }
 
+const PNPM_GLOBAL_BOOL_FLAGS = new Set([
+  '-r', '--recursive', '-w', '--workspace-root',
+  '--if-present', '--stream', '--parallel', '--aggregate-output',
+  '--no-bail', '--bail', '--silent', '--reverse', '--sort', '--no-sort',
+])
+const PNPM_GLOBAL_VALUE_FLAGS = new Set([
+  '-C', '--dir', '--reporter', '--workspace-concurrency',
+  '--config', '--store-dir', '--filter-prod',
+])
+const PNPM_GLOBAL_VALUE_EQ_RE = /^--(?:dir|reporter|workspace-concurrency|config|store-dir|filter-prod)=.+$/
+
 /**
  * Refuses test-name filters while allowing pnpm workspace package selection (`pnpm --filter <pkg> test`)
- * before the subcommand (`test`, `run`, `exec`, `--`). Any filter after the subcommand or from another
- * command remains refused.
+ * strictly before the first command, implicit script name, `--`, or unknown flag.
+ * Any filter after the command/script (including implicit script invocations such as `pnpm --filter web verify --filter quota`)
+ * or from another tool remains refused (fail-closed).
  */
 export function isFilteredTestCommand(command: string): boolean {
   const segments = command.split(/(?:&&|\|\||[;|\n])/)
@@ -154,24 +166,35 @@ export function isFilteredTestCommand(command: string): boolean {
       while (i < tokens.length) {
         const tok = tokens[i]!
         if (beforeSubcommand) {
-          if (tok === '--' || tok === 'test' || tok === 'run' || tok === 'exec') {
-            beforeSubcommand = false
-            remaining.push(tok)
-            i++
-            continue
-          }
           if (tok === '--filter') {
             const next = tokens[i + 1]
             if (next && !next.startsWith('-')) {
               i += 2
               continue
             }
+            beforeSubcommand = false
           } else if (tok.startsWith('--filter=')) {
             const pkg = tok.slice('--filter='.length)
             if (pkg && !pkg.startsWith('-')) {
               i++
               continue
             }
+            beforeSubcommand = false
+          } else if (PNPM_GLOBAL_BOOL_FLAGS.has(tok) || PNPM_GLOBAL_VALUE_EQ_RE.test(tok)) {
+            remaining.push(tok)
+            i++
+            continue
+          } else if (PNPM_GLOBAL_VALUE_FLAGS.has(tok)) {
+            const next = tokens[i + 1]
+            if (next && !next.startsWith('-')) {
+              remaining.push(tok, next)
+              i += 2
+              continue
+            }
+            beforeSubcommand = false
+          } else {
+            // First command, implicit package script name, `--`, or unknown option ends workspace-option parsing (fail closed).
+            beforeSubcommand = false
           }
         }
         remaining.push(tok)
