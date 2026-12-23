@@ -97,6 +97,8 @@ jobs:
         run: pnpm build
       - if: steps.vars.outputs.release == 'true'
         run: pnpm test
+        env:
+          ORCA_REQUIRE_GDP: '1'
 
       - name: Pack the package
         id: pack

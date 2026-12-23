@@ -56,4 +56,5 @@ jobs:
       - run: pnpm exec vitest run --maxWorkers=2
         env:
           ORCA_REQUIRE_CMAKE_GTEST: '1'
+          ORCA_REQUIRE_GDP: '1'
       - run: node dist/cli/index.js verify

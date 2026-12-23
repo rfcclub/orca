@@ -10,6 +10,10 @@ const GDP_BIN = join(GDP_BIN_DIR, 'gdp-wired')
 const GDP_CHECK_BIN = join(GDP_BIN_DIR, 'gdp-wired-check')
 const FIXTURES_DIR = join(REPO_ROOT, 'tests', 'fixtures', 'gdp')
 
+const hasPinnedBins = existsSync(GDP_BIN) && existsSync(GDP_CHECK_BIN)
+const requireGdp = process.env.ORCA_REQUIRE_GDP === '1'
+const describePinned = !hasPinnedBins && !requireGdp ? describe.skip : describe
+
 const cleanupDirs: string[] = []
 
 afterEach(() => {
@@ -29,15 +33,14 @@ function requirePinnedGdpBins(): { bin: string; checkBin: string } {
 }
 
 function stageFixtureOutsideTestsDir(filename: string): string {
-  // Formal gate ignores paths containing "tests/", so copy the fixture to a neutral temp directory.
+  // Formal gate filters the relative paths in `files`, so stage the fixture at the root of a temp dir.
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-gdp-pinned-')))
   cleanupDirs.push(dir)
-  expect(dir).not.toMatch(/(^|\/)tests(\/|$)/)
   copyFileSync(join(FIXTURES_DIR, filename), join(dir, filename))
   return dir
 }
 
-describe('formal-gate with pinned tools/gdp (gdp-wired@0.73.0 + typescript@5.9.3)', () => {
+describePinned('formal-gate with pinned tools/gdp (gdp-wired@0.73.0 + typescript@5.9.3)', () => {
   it('proves the valid charge fixture through the real prover and checker', async () => {
     const gdpWired = requirePinnedGdpBins()
     const dir = stageFixtureOutsideTestsDir('valid-charge.ts')
