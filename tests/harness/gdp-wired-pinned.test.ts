@@ -1,27 +1,32 @@
-import { copyFileSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { runFormalGate } from '../../src/harness/formal-gate.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..')
-const GDP_BIN = join(REPO_ROOT, 'tools', 'gdp', 'node_modules', '.bin')
+const GDP_BIN_DIR = join(REPO_ROOT, 'tools', 'gdp', 'node_modules', '.bin')
+const GDP_BIN = join(GDP_BIN_DIR, 'gdp-wired')
+const GDP_CHECK_BIN = join(GDP_BIN_DIR, 'gdp-wired-check')
 const FIXTURES_DIR = join(REPO_ROOT, 'tests', 'fixtures', 'gdp')
 
 const cleanupDirs: string[] = []
-let savedPath: string | undefined
-
-beforeEach(() => {
-  savedPath = process.env.PATH
-  process.env.PATH = `${GDP_BIN}:${savedPath ?? ''}`
-})
 
 afterEach(() => {
-  process.env.PATH = savedPath
   while (cleanupDirs.length > 0) {
     rmSync(cleanupDirs.pop()!, { recursive: true, force: true })
   }
 })
+
+function requirePinnedGdpBins(): { bin: string; checkBin: string } {
+  const missing = [GDP_BIN, GDP_CHECK_BIN].filter((binPath) => !existsSync(binPath))
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing pinned gdp-wired executable(s): ${missing.join(', ')}. Run: npm ci --prefix tools/gdp --ignore-scripts`,
+    )
+  }
+  return { bin: GDP_BIN, checkBin: GDP_CHECK_BIN }
+}
 
 function stageFixtureOutsideTestsDir(filename: string): string {
   // Formal gate ignores paths containing "tests/", so copy the fixture to a neutral temp directory.
@@ -34,11 +39,13 @@ function stageFixtureOutsideTestsDir(filename: string): string {
 
 describe('formal-gate with pinned tools/gdp (gdp-wired@0.73.0 + typescript@5.9.3)', () => {
   it('proves the valid charge fixture through the real prover and checker', async () => {
+    const gdpWired = requirePinnedGdpBins()
     const dir = stageFixtureOutsideTestsDir('valid-charge.ts')
     const result = await runFormalGate({
       mode: 'required',
       projectRoot: dir,
       files: ['valid-charge.ts'],
+      gdpWired,
     })
 
     expect(result.status).toBe('PROVEN_CHECKED')
@@ -49,11 +56,13 @@ describe('formal-gate with pinned tools/gdp (gdp-wired@0.73.0 + typescript@5.9.3
   }, 60_000)
 
   it('rejects the broken charge fixture and reports the breaking run', async () => {
+    const gdpWired = requirePinnedGdpBins()
     const dir = stageFixtureOutsideTestsDir('broken-charge.ts')
     const result = await runFormalGate({
       mode: 'required',
       projectRoot: dir,
       files: ['broken-charge.ts'],
+      gdpWired,
     })
 
     // gdp-wired@0.73.0 omits `replayed` for standalone broken runs, so seal-gate

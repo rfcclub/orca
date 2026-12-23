@@ -88,6 +88,11 @@ jobs:
 
       - if: steps.vars.outputs.release == 'true'
         run: pnpm install --frozen-lockfile --package-import-method=copy
+      - name: Install isolated gdp-wired tool and run law self-test
+        if: steps.vars.outputs.release == 'true'
+        run: |
+          npm ci --prefix tools/gdp --ignore-scripts
+          bash scripts/test-gdp-wired.sh
       - if: steps.vars.outputs.release == 'true'
         run: pnpm build
       - if: steps.vars.outputs.release == 'true'
