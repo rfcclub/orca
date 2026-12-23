@@ -465,6 +465,9 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
   it('allows pnpm workspace --filter before subcommand while refusing test-name filters (#105)', async () => {
     for (const allowed of [
       'pnpm --filter web test',
+      'pnpm --filter-prod web test',
+      'pnpm --filter-prod=@scope/web run test',
+      'pnpm -r --filter-prod web test',
       'pnpm --filter=@scope/web run test',
       'pnpm --filter web --filter api test',
       'pnpm -r --filter web test',
@@ -476,6 +479,11 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
 
     for (const refused of [
       'pnpm test --filter quota',
+      'pnpm test --filter-prod quota',
+      'pnpm --filter-prod web verify --filter-prod quota',
+      'pnpm --filter-prod web test -- --filter-prod=quota',
+      'pnpm --filter-prod -t test',
+      'pnpm --filter-prod',
       'pnpm test -- --filter=quota',
       'pnpm --filter web verify --filter quota',
       'pnpm --filter web run verify --filter quota',

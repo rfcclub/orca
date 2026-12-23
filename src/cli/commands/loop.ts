@@ -35,12 +35,19 @@ export function formatSelfCheckEvidenceOutput(green: SelfCheckGreenReceipt): str
   const assertions = parsed.testResults.flatMap(t => t.assertionResults);
   const passed = assertions.filter(a => a.status === 'passed').length;
   const failed = assertions.filter(a => a.status === 'failed').length;
-  const skipped = assertions.filter(a => ['skipped', 'pending', 'todo', 'disabled'].includes(a.status)).length;
+  const pending = assertions.filter(a => ['skipped', 'pending', 'disabled'].includes(a.status)).length;
+  const todo = assertions.filter(a => a.status === 'todo').length;
+  const skipped = pending + todo;
   const total = assertions.length;
   const totalsConsistent =
     (parsed.numTotalTests === undefined || parsed.numTotalTests === total) &&
     (parsed.numPassedTests === undefined || parsed.numPassedTests === passed) &&
-    (parsed.numFailedTests === undefined || parsed.numFailedTests === failed);
+    (parsed.numFailedTests === undefined || parsed.numFailedTests === failed) &&
+    (parsed.numPendingTests === undefined ||
+      (parsed.numTodoTests === undefined
+        ? parsed.numPendingTests === pending || parsed.numPendingTests === skipped
+        : parsed.numPendingTests === pending)) &&
+    (parsed.numTodoTests === undefined || parsed.numTodoTests === todo);
   const isPassingGreen =
     green.outcome === 'green' &&
     green.command.exit_code === 0 &&
