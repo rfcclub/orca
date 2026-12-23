@@ -214,6 +214,8 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
   diffOutput: string
   reviewedFiles: string[]
   statusOutput: string
+  untrackedFiles: string[]
+  untrackedDigest: string
 } {
   const headRes = runGit(['rev-parse', '--verify', 'HEAD'], root, maxBytes)
   if (headRes.status !== 0) {
@@ -298,12 +300,43 @@ function collectBranchOrTreeDiff(root: string, explicitBase: string | undefined,
     })
   }
 
+  const untrackedRes = runGit(['ls-files', '--others', '--exclude-standard', '-z'], root, maxBytes)
+  if (untrackedRes.status !== 0) {
+    throw new DiffCollectionError('git_failed', `git ls-files --others failed: ${boundDiagnostic(untrackedRes.stderr)}`, {
+      command: 'git ls-files --others --exclude-standard -z',
+      status: untrackedRes.status,
+      signal: null,
+      errorCode: untrackedRes.error?.code ?? null,
+      stderr: boundDiagnostic(untrackedRes.stderr),
+      partialBytes: 0,
+      maxBytes,
+    })
+  }
+  const untrackedFiles = untrackedRes.stdout.split('\0').filter(Boolean).sort()
+  const hasher = createHash('sha256')
+  for (const rel of untrackedFiles) {
+    hasher.update(rel)
+    hasher.update('\0')
+    try {
+      const data = readFileSync(join(root, rel))
+      hasher.update(`ok:${data.length}\0`)
+      hasher.update(data)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code ?? 'UNKNOWN'
+      hasher.update(`err:${code}\0`)
+    }
+    hasher.update('\0')
+  }
+  const untrackedDigest = hasher.digest('hex')
+
   return {
     baseRef,
     headSha,
     diffOutput: diffRes.stdout,
     reviewedFiles: filesRes.stdout.split('\0').filter(Boolean),
     statusOutput: statusRes.stdout,
+    untrackedFiles,
+    untrackedDigest,
   }
 }
 
@@ -390,6 +423,19 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
     } else if (workspaceIsolation.kind === 'ovnfs-legacy' || workspaceIsolation.kind === 'shared-main') {
       advisory_notes.push(`Workspace advisory (${workspaceIsolation.kind}): ${workspaceIsolation.detail}`)
     }
+  }
+
+  if (initialDiff.untrackedFiles.length > 0) {
+    const shown = initialDiff.untrackedFiles.slice(0, 10).join(', ')
+    const more = initialDiff.untrackedFiles.length > 10
+      ? ` (+${initialDiff.untrackedFiles.length - 10} more)`
+      : ''
+    blocking.push({
+      type: 'MISSING_EVIDENCE',
+      severity: 'HIGH',
+      rule_id: 'ISSUE-UNTRACKED-FILES',
+      evidence: `Untracked files are outside the reviewed diff (git add or remove them): ${shown}${more}`,
+    })
   }
 
   if (hasAddedOnlyInTestFiles(initialDiff.diffOutput)) {
@@ -553,7 +599,9 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
   if (
     finalDiff.headSha !== initialDiff.headSha ||
     finalDiff.diffOutput !== initialDiff.diffOutput ||
-    finalDiff.statusOutput !== initialDiff.statusOutput
+    finalDiff.statusOutput !== initialDiff.statusOutput ||
+    finalDiff.untrackedDigest !== initialDiff.untrackedDigest ||
+    finalDiff.untrackedFiles.join('\0') !== initialDiff.untrackedFiles.join('\0')
   ) {
     throw new Error('Repository HEAD, reviewed diff, or working tree status changed while orca check was running; rerun cleanly')
   }

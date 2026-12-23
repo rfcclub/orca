@@ -119,4 +119,61 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
       console.log = origLog
     }
   })
+
+  it('holds with ISSUE-UNTRACKED-FILES when non-ignored untracked files exist (#104)', async () => {
+    const root = setupRepo(false)
+    execSync('git checkout -qb feat/untracked-repro', { cwd: root })
+    writeFileSync(join(root, 'rate.ts'), 'export function allow(n: number) { return n >= 0 && n <= 5 }\n')
+    execSync('git add rate.ts && git commit -qm change', { cwd: root })
+    mkdirSync(join(root, 'src'), { recursive: true })
+    writeFileSync(join(root, 'src/new.ts'), 'export const extra = 1\n')
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      base: 'HEAD~1',
+      testCmd: 'echo "1 passed"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n1 passed', duration_ms: 1 }),
+    })
+
+    expect(receipt.decision).toBe('HOLD')
+    const issue = receipt.blocking_issues.find(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')
+    expect(issue).toBeDefined()
+    expect(issue!.type).toBe('MISSING_EVIDENCE')
+    expect(issue!.severity).toBe('HIGH')
+    expect(issue!.evidence).toContain('src/new.ts')
+  })
+
+  it('ignores gitignored files and still returns SHIP (#104)', async () => {
+    const root = setupRepo(true)
+    writeFileSync(join(root, '.gitignore'), 'ignored.log\n')
+    execSync('git add .gitignore && git commit -qm gitignore', { cwd: root })
+    writeFileSync(join(root, 'ignored.log'), 'temporary build output\n')
+
+    const receipt = await runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "2 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ ok\n2 pass, 0 fail', duration_ms: 1 }),
+    })
+
+    expect(receipt.blocking_issues.some(b => b.rule_id === 'ISSUE-UNTRACKED-FILES')).toBe(false)
+    expect(receipt.decision).toBe('SHIP')
+  })
+
+  it('throws drift error when an untracked file content changes during runIssueCheck (#104)', async () => {
+    const root = setupRepo(true)
+    const untrackedPath = join(root, 'scratch.ts')
+    writeFileSync(untrackedPath, 'export const v = 1\n')
+
+    await expect(runIssueCheck({
+      projectRoot: root,
+      testCmd: 'echo "1 pass, 0 fail"',
+      formal: 'off',
+      execCommand: (command) => {
+        writeFileSync(untrackedPath, 'export const v = 2\n')
+        return { command, exit_code: 0, passed: true, output: '✓ ok\n1 pass, 0 fail', duration_ms: 1 }
+      },
+    })).rejects.toThrow(/changed while orca check was running/i)
+  })
 })

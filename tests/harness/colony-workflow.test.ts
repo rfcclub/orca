@@ -243,14 +243,16 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
       expect(emptyTestCmd.blocking_issues.some(b => b.rule_id === 'E001')).toBe(true)
 
       // --test-log with a passing test name containing lowercase "fail" is allowed cleanly
-      writeFileSync(join(root, '.tmp-ok.log'), '✓ should fail on bad input\n2 pass, 0 fail\n')
+      const logDir = mkdtempSync(join(tmpdir(), 'orca-ok-log-'))
+      dirs.push(logDir)
+      const okLogPath = join(logDir, 'ok.log')
+      writeFileSync(okLogPath, '✓ should fail on bad input\n2 pass, 0 fail\n')
       const logWithFailWord = await runIssueCheck({
         projectRoot: root,
         formal: 'off',
-        testLogPath: '.tmp-ok.log',
+        testLogPath: okLogPath,
       })
       expect(logWithFailWord.decision).toBe('SHIP')
-      rmSync(join(root, '.tmp-ok.log'), { force: true })
 
       // Docs/prose strings containing ".only(" do not trigger TW206; test drift mutated by --test-cmd throws
       writeFileSync(join(root, 'guide.md'), 'Never use `it.only("x", () => {})` in tests.\n')
