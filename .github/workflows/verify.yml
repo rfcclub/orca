@@ -8,10 +8,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: corepack enable pnpm
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.10
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 22.23.0 # npm 10.9.8, matching release packing
           cache: pnpm
       - uses: oven-sh/setup-bun@v2
         with:
@@ -37,8 +39,16 @@ jobs:
       # The milestone release steps (scripts/release-milestone.sh) against a fake GitHub API.
       - run: bash scripts/test-release-milestone.sh
       - run: bash scripts/test-check-vendor-releases.sh
-      - run: pnpm install --frozen-lockfile
+      - run: python3 scripts/test-check-packed-bundles.py
+      - run: pnpm install --frozen-lockfile --package-import-method=copy
       - run: pnpm build
+      - name: Verify release-style npm pack and fresh install
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          file=$(npm pack --ignore-scripts --pack-destination "$dir" --json | jq -r '.[0].filename')
+          bash scripts/check-release-package.sh "$dir/$file"
       - run: pnpm exec vitest run --maxWorkers=2
         env:
           ORCA_REQUIRE_CMAKE_GTEST: '1'

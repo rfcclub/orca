@@ -72,13 +72,13 @@ external consumer would:
 
 ## Install — GitHub Releases Tarball (no sibling repos needed)
 
-`orca 1.7.0` is distributed through [GitHub Releases](https://github.com/rfcclub/orca/releases/tag/v1.7.0), not the npm registry. Download `gotako-orca-1.7.0.tgz` and its `.sha256` sidecar from the release, verify the checksum, and install globally:
+`orca 1.7.1` is distributed through [GitHub Releases](https://github.com/rfcclub/orca/releases/tag/v1.7.1), not the npm registry. Download `gotako-orca-1.7.1.tgz` and its `.sha256` sidecar from the release, verify the checksum, and install globally:
 
 ```bash
-shasum -a 256 -c gotako-orca-1.7.0.tgz.sha256
-npm install -g ./gotako-orca-1.7.0.tgz
+shasum -a 256 -c gotako-orca-1.7.1.tgz.sha256
+npm install -g ./gotako-orca-1.7.1.tgz
 # or with pnpm (use an absolute path; pnpm 10 rejects relative paths in global installs):
-# pnpm add -g "$PWD/gotako-orca-1.7.0.tgz"
+# pnpm add -g "$PWD/gotako-orca-1.7.1.tgz"
 ```
 
 The tarball bundles the pinned stable releases of `seal-gate` (`v0.6.1`), `@gotako/hammerhead-debug` (`v0.5.0`), and `@gotako/pilotfish` (`v0.2.0`), so no sibling repos or registry installs are needed.

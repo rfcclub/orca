@@ -33,9 +33,14 @@ It stops with an error, and releases nothing, when:
 A milestone whose title is not a version (for example `forge prep`) is skipped
 without error, so milestones can still be used for planning.
 
-When the checks pass, the workflow builds and tests the commit, pushes the tag and
-fills a draft GitHub Release whose notes list the milestone's closed issues and pull
-requests. Only then does it publish the release. A version with a pre-release part
+When the checks pass, the workflow builds and tests the commit, packs the npm
+archive, and validates the actual packed bytes and a fresh npm install against
+the independently verified upstream vendor archives (path, size, SHA-256 and mode).
+The package must contain regular files, not tar hard links; pnpm uses copy mode
+for the release build so identical files in different bundles retain independent
+archive entries. This gate must pass before pushing the tag or filling a draft.
+The workflow then pushes the tag and fills a draft GitHub Release whose notes
+list the milestone's closed issues and pull requests. Only then does it publish the release. A version with a pre-release part
 (`-beta.3`) is marked as a pre-release.
 
 ### When a release fails
@@ -62,7 +67,7 @@ description names the other three milestones of the same train, for example:
 
 | Repo | Milestone |
 |---|---|
-| [orca](https://github.com/rfcclub/orca/milestones) | v1.7.0 |
+| [orca](https://github.com/rfcclub/orca/milestones) | v1.7.1 |
 | [seal](https://github.com/rfcclub/seal/milestones) | v0.6.1 |
 | [hammerhead](https://github.com/rfcclub/hammerhead/milestones) | v0.5.0 |
 | [pilotfish](https://github.com/rfcclub/pilotfish/milestones) | v0.2.0 |
@@ -80,4 +85,6 @@ Release in this order:
    vendors the release that file names.
 
 Each release attaches the `npm pack` tarball and its sha256, which is what orca vendors.
-When a train ships, open the next milestone in all four repos.
+When a train ships, open the next milestone in all four repos. An Orca-only
+packaging patch (such as 1.7.1) can retain the already-published dependency tags;
+it must not retag or replace their assets or an earlier Orca release.
