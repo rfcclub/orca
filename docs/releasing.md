@@ -62,10 +62,10 @@ description names the other three milestones of the same train, for example:
 
 | Repo | Milestone |
 |---|---|
-| [orca](https://github.com/rfcclub/orca/milestones) | v1.7.0-beta.3 |
-| [seal](https://github.com/rfcclub/seal/milestones) | v0.6.0-beta.3 |
-| [hammerhead](https://github.com/rfcclub/hammerhead/milestones) | v0.5.0-beta.6 |
-| [pilotfish](https://github.com/rfcclub/pilotfish/milestones) | v0.2.0-beta.9 |
+| [orca](https://github.com/rfcclub/orca/milestones) | v1.7.0 |
+| [seal](https://github.com/rfcclub/seal/milestones) | v0.6.1 |
+| [hammerhead](https://github.com/rfcclub/hammerhead/milestones) | v0.5.0 |
+| [pilotfish](https://github.com/rfcclub/pilotfish/milestones) | v0.2.0 |
 
 Release in this order:
 

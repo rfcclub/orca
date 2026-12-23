@@ -66,12 +66,17 @@ Orca is a collaboration framework between AI agents and humans, combining:
 
 ## Install
 
-### Global Install (npm/pnpm)
+### Global Install (GitHub Releases tarball)
+
+Download `gotako-orca-1.7.0.tgz` and `gotako-orca-1.7.0.tgz.sha256` from
+[GitHub Releases](https://github.com/rfcclub/orca/releases/tag/v1.7.0), verify
+the checksum, and install the tarball:
 
 ```bash
-pnpm add -g @gotako/orca
-# or
-npm install -g @gotako/orca
+shasum -a 256 -c gotako-orca-1.7.0.tgz.sha256
+npm install -g ./gotako-orca-1.7.0.tgz
+# or with pnpm (use an absolute path; pnpm 10 rejects relative paths in global installs):
+# pnpm add -g "$PWD/gotako-orca-1.7.0.tgz"
 ```
 
 ### From Source
