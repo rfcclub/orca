@@ -55,8 +55,9 @@ ordinary coding work needs no reviewer-key setup.
 
 ```bash
 # Install from GitHub Releases tarball (after downloading and verifying the .sha256)
-pnpm add -g ./gotako-orca-1.7.0.tgz
-# OR npm install -g ./gotako-orca-1.7.0.tgz
+npm install -g ./gotako-orca-1.7.0.tgz
+# OR with pnpm (use an absolute path; pnpm 10 rejects relative paths in global installs):
+# pnpm add -g "$PWD/gotako-orca-1.7.0.tgz"
 # OR use from repo
 cd ~/repo/orca
 pnpm build

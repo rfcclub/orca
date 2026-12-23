@@ -70,33 +70,25 @@ external consumer would:
                                 └───────────────────────┘
 ```
 
-## Install — Beta npm Channel (simplest, no sibling repos needed)
+## Install — GitHub Releases Tarball (no sibling repos needed)
+
+`orca 1.7.0` is distributed through [GitHub Releases](https://github.com/rfcclub/orca/releases/tag/v1.7.0), not the npm registry. Download `gotako-orca-1.7.0.tgz` and its `.sha256` sidecar from the release, verify the checksum, and install globally:
 
 ```bash
-npm install @gotako/pilotfish@beta
-# or just the harness core, without pilotfish's automation:
-npm install @gotako/orca@beta
+shasum -a 256 -c gotako-orca-1.7.0.tgz.sha256
+npm install -g ./gotako-orca-1.7.0.tgz
+# or with pnpm (use an absolute path; pnpm 10 rejects relative paths in global installs):
+# pnpm add -g "$PWD/gotako-orca-1.7.0.tgz"
 ```
 
-`@beta` resolves the **real** dependency chain from npm — no sibling
-repos, no `file:` paths, no manual clone order. `pilotfish@beta` pulls
-`@gotako/orca@beta`, which pulls `@gotako/hammerhead-debug@beta` and
-`seal-gate@beta`. Verified end-to-end (2026-08-09): built + tested every
-package against its real published dependency, not the local sibling
-clone, before publishing.
-
-⚠️ **This is genuinely beta** — expect breaking changes without notice,
-not a stability guarantee. The default (non-`@beta`) dist-tag installs
-only `@gotako/orca`'s own spec-driven workflow with no harness
-dependencies at all — that's the stable path if you don't need
-`gate-code`/`plan-json`/pilotfish/hammerhead-debug.
+The tarball bundles the pinned stable releases of `seal-gate` (`v0.6.1`), `@gotako/hammerhead-debug` (`v0.5.0`), and `@gotako/pilotfish` (`v0.2.0`), so no sibling repos or registry installs are needed.
 
 ## Install From Source (all four, for local development)
 
 All four repos must sit **side by side** under the same parent directory
 (here, `~/work/`) **only if you're developing the harness itself and
 want `file:`-style live-edit resolution** — for just using the
-pipeline, the beta npm channel above is simpler and doesn't need this.
+pipeline, the GitHub Releases tarball above is simpler and doesn't need this.
 
 ```bash
 mkdir -p ~/work && cd ~/work
