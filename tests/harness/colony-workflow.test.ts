@@ -330,17 +330,17 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
     }
     execSync('git rm -qf url-only.test.ts', { cwd: root })
 
-    // Explicit profile without Seal confirmation withholds SHIP (ISSUE-PROFILE-UNSUPPORTED / MISMATCH)
-    const unsupportedProfile = await runIssueCheck({
+    // Installed seal-gate 0.6.1+ confirms dynamic_profile for explicit profiles; mismatch still holds.
+    const confirmedProfile = await runIssueCheck({
       projectRoot: root,
       formal: 'off',
       profile: 'carbon',
       testCmd: 'echo "1 pass, 0 fail"',
       execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '1 pass, 0 fail', duration_ms: 1 }),
     })
-    expect(unsupportedProfile.decision).toBe('HOLD')
-    expect(unsupportedProfile.seal_profile_honored).toBe(false)
-    expect(unsupportedProfile.blocking_issues.some(b => b.rule_id === 'ISSUE-PROFILE-UNSUPPORTED')).toBe(true)
+    expect(confirmedProfile.decision).toBe('SHIP')
+    expect(confirmedProfile.seal_profile_honored).toBe(true)
+    expect(confirmedProfile.blocking_issues.some(b => b.rule_id === 'ISSUE-PROFILE-UNSUPPORTED')).toBe(false)
 
     const mismatchProfile = await runIssueCheck({
       projectRoot: root,
