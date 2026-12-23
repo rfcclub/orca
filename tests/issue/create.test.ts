@@ -91,7 +91,7 @@ describe('createIssueFromChange', () => {
 });
 
 const PC = 'Public Cleaning';
-const PRIVATE = `# Intent: my-change\n\n## Raw Request\n\nOwner in the Discord channel on 2026-11-20 (message id 77123): "ship it today"\n\nLogs are in /home/gary/orca/logs on 192.168.1.20.\n\n${FULL}`;
+const PRIVATE = `# Intent: my-change\n\n## Raw Request\n\nOwner in the Discord channel on 2026-11-20 (message id 77123): "ship it today"\n\nLogs are in /home/user/orca/logs on 192.168.1.20.\n\n${FULL}`;
 
 describe('public cleaning on issue creation', () => {
   it(`${sc(PC, 'Chat quote and message id are not published')}`, async () => {

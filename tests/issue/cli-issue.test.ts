@@ -130,7 +130,7 @@ describe('cmdIssue create and init', () => {
 
   it('create cleans by default and --public-cleaning=off publishes as written', async () => {
     const { mkdirSync, writeFileSync } = await import('fs');
-    const intent = `# Intent: c2\n\nLogs in /home/gary/x on 10.0.0.7\n\n${ENH_BODY}`;
+    const intent = `# Intent: c2\n\nLogs in /home/user/x on 10.0.0.7\n\n${ENH_BODY}`;
     for (const name of ['c2', 'c3']) {
       mkdirSync(join(dir, name), { recursive: true });
       writeFileSync(join(dir, name, 'intent.md'), intent);
@@ -148,7 +148,7 @@ describe('cmdIssue create and init', () => {
 
   it('create falls back to config issue.public_cleaning when no flag is given', async () => {
     const { mkdirSync, writeFileSync } = await import('fs');
-    const intent = `# Intent: c4\n\nLogs in /home/gary/x\n\n${ENH_BODY}`;
+    const intent = `# Intent: c4\n\nLogs in /home/user/x\n\n${ENH_BODY}`;
     mkdirSync(join(dir, 'c4'), { recursive: true });
     writeFileSync(join(dir, 'c4', 'intent.md'), intent);
     await cmdIssue(['create', '--from-change', 'c4', '--shape', 'enhancement'], deps({ publicCleaning: false }));

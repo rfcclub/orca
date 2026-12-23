@@ -32,7 +32,7 @@ describe('public cleaning patterns', () => {
   });
 
   it('turns home paths into a placeholder', () => {
-    const r = cleanPublicText('Run /home/gary/orca/bin/orca, /Users/alice/dev/x or C:\\Users\\bob\\repo\\a.ts');
+    const r = cleanPublicText('Run /home/user/orca/bin/orca, /Users/user/dev/x or C:\\Users\\user\\repo\\a.ts');
     expect(r.text).toBe('Run <home>/orca/bin/orca, <home>/dev/x or <home>\\repo\\a.ts');
   });
 
