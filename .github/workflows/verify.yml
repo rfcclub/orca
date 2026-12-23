@@ -41,6 +41,10 @@ jobs:
       - run: bash scripts/test-check-vendor-releases.sh
       - run: python3 scripts/test-check-packed-bundles.py
       - run: pnpm install --frozen-lockfile --package-import-method=copy
+      - name: Install isolated gdp-wired tool and run law self-test
+        run: |
+          npm ci --prefix tools/gdp --ignore-scripts
+          bash scripts/test-gdp-wired.sh
       - run: pnpm build
       - name: Verify release-style npm pack and fresh install
         run: |
@@ -52,4 +56,5 @@ jobs:
       - run: pnpm exec vitest run --maxWorkers=2
         env:
           ORCA_REQUIRE_CMAKE_GTEST: '1'
+          ORCA_REQUIRE_GDP: '1'
       - run: node dist/cli/index.js verify
