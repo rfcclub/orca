@@ -250,4 +250,71 @@ describe('formatSelfCheckEvidenceOutput with Seal', () => {
     expect(badOutcome.verdict.verdict).toBe('REVISE');
     expect(badOutcome.verdict.deterministic_findings.some(i => i.rule_id === 'TW201')).toBe(true);
   });
+
+  it('does not emit passing counts when numPendingTests or numTodoTests disagrees with assertionResults (#111)', async () => {
+    const mismatchPending = await reviewWithSeal(makeReceipt({
+      reportObj: {
+        success: true,
+        numPassedTests: 1,
+        numFailedTests: 0,
+        numPendingTests: 5,
+        testResults: [
+          {
+            name: 'tests/a.test.js',
+            status: 'passed',
+            message: '',
+            assertionResults: [{ fullName: '[T1]', status: 'passed', failureMessages: [] }],
+          },
+        ],
+      },
+    }));
+    expect(mismatchPending.output).not.toMatch(/\d+ passed/);
+    expect(mismatchPending.verdict.verdict).toBe('REVISE');
+    expect(mismatchPending.verdict.deterministic_findings.some(i => i.rule_id === 'TW201')).toBe(true);
+
+    const mismatchTodo = await reviewWithSeal(makeReceipt({
+      reportObj: {
+        success: true,
+        numPassedTests: 1,
+        numFailedTests: 0,
+        numPendingTests: 0,
+        numTodoTests: 2,
+        testResults: [
+          {
+            name: 'tests/a.test.js',
+            status: 'passed',
+            message: '',
+            assertionResults: [{ fullName: '[T1]', status: 'passed', failureMessages: [] }],
+          },
+        ],
+      },
+    }));
+    expect(mismatchTodo.output).not.toMatch(/\d+ passed/);
+    expect(mismatchTodo.verdict.verdict).toBe('REVISE');
+    expect(mismatchTodo.verdict.deterministic_findings.some(i => i.rule_id === 'TW201')).toBe(true);
+
+    const validTodo = await reviewWithSeal(makeReceipt({
+      reportObj: {
+        success: true,
+        numTotalTests: 2,
+        numPassedTests: 1,
+        numFailedTests: 0,
+        numPendingTests: 0,
+        numTodoTests: 1,
+        testResults: [
+          {
+            name: 'tests/a.test.js',
+            status: 'passed',
+            message: '',
+            assertionResults: [
+              { fullName: '[T1] ok', status: 'passed', failureMessages: [] },
+              { fullName: '[T1] later', status: 'todo', failureMessages: [] },
+            ],
+          },
+        ],
+      },
+    }));
+    expect(validTodo.output).toContain('1 passed, 0 failed (2 total, 1 skipped).');
+    expect(validTodo.verdict.verdict).toBe('PASS');
+  });
 });

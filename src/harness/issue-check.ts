@@ -139,9 +139,9 @@ const PNPM_GLOBAL_BOOL_FLAGS = new Set([
 ])
 const PNPM_GLOBAL_VALUE_FLAGS = new Set([
   '-C', '--dir', '--reporter', '--workspace-concurrency',
-  '--config', '--store-dir', '--filter-prod',
+  '--config', '--store-dir',
 ])
-const PNPM_GLOBAL_VALUE_EQ_RE = /^--(?:dir|reporter|workspace-concurrency|config|store-dir|filter-prod)=.+$/
+const PNPM_GLOBAL_VALUE_EQ_RE = /^--(?:dir|reporter|workspace-concurrency|config|store-dir)=.+$/
 
 /**
  * Refuses test-name filters while allowing pnpm workspace package selection (`pnpm --filter <pkg> test`)
@@ -166,15 +166,16 @@ export function isFilteredTestCommand(command: string): boolean {
       while (i < tokens.length) {
         const tok = tokens[i]!
         if (beforeSubcommand) {
-          if (tok === '--filter') {
+          if (tok === '--filter' || tok === '--filter-prod') {
             const next = tokens[i + 1]
             if (next && !next.startsWith('-')) {
               i += 2
               continue
             }
             beforeSubcommand = false
-          } else if (tok.startsWith('--filter=')) {
-            const pkg = tok.slice('--filter='.length)
+          } else if (tok.startsWith('--filter=') || tok.startsWith('--filter-prod=')) {
+            const eq = tok.indexOf('=')
+            const pkg = tok.slice(eq + 1)
             if (pkg && !pkg.startsWith('-')) {
               i++
               continue
