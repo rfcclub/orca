@@ -15,6 +15,46 @@ import { invalidateLoopGate, requireFreshLoopGate } from '../../loop/gate-worker
 import { mostSevere, readReviewerVerdict } from '../../loop/routes.js';
 import { reviewedCodeDiff, reviewedCodeHead } from '../../harness/code-diff.js';
 
+export interface SelfCheckGreenReceipt {
+  outcome: string;
+  report: string;
+  report_sha256: string;
+  command: { executable: string; args: string[]; exit_code: number | null };
+}
+
+export function formatSelfCheckEvidenceOutput(green: SelfCheckGreenReceipt): string {
+  const parsed = JSON.parse(green.report) as {
+    success?: boolean;
+    numTotalTests?: number;
+    numPassedTests?: number;
+    numFailedTests?: number;
+    numPendingTests?: number;
+    numTodoTests?: number;
+    testResults: Array<{ assertionResults: Array<{ status: string; fullName: string }> }>;
+  };
+  const assertions = parsed.testResults.flatMap(t => t.assertionResults);
+  const passed = assertions.filter(a => a.status === 'passed').length;
+  const failed = assertions.filter(a => a.status === 'failed').length;
+  const skipped = assertions.filter(a => ['skipped', 'pending', 'todo', 'disabled'].includes(a.status)).length;
+  const total = assertions.length;
+  const totalsConsistent =
+    (parsed.numTotalTests === undefined || parsed.numTotalTests === total) &&
+    (parsed.numPassedTests === undefined || parsed.numPassedTests === passed) &&
+    (parsed.numFailedTests === undefined || parsed.numFailedTests === failed);
+  const isPassingGreen =
+    green.outcome === 'green' &&
+    green.command.exit_code === 0 &&
+    parsed.success === true &&
+    totalsConsistent &&
+    passed > 0 &&
+    failed === 0;
+  const summary = isPassingGreen
+    ? `${passed} passed, 0 failed (${total} total${skipped > 0 ? `, ${skipped} skipped` : ''}). `
+    : '';
+  const titles = assertions.map(a => `${a.status}: ${a.fullName}`);
+  return `Actual ${green.outcome}. ${summary}Reporter sha256 ${green.report_sha256}. ${titles.join('; ')}`;
+}
+
 function flag(args: string[], key: string): string | undefined {
   const i = args.indexOf(key);
   if (i === -1) return undefined;
@@ -73,10 +113,12 @@ export async function cmdLoop(name: string, args: string[]): Promise<void> {
     const selfCheckPath = safePath(root, join(dir, '.harness/loop-self-check.md'));
     const evidence = tasks.map(task => {
       const green = task.green!;
-      const titles = JSON.parse(green.report).testResults.flatMap((t: any) => t.assertionResults)
-        .map((a: any) => `${a.status}: ${a.fullName}`);
-      return { type: 'command', command: [green.command.executable, ...green.command.args].join(' '),
-        exit_code: green.command.exit_code, output: `Actual ${green.outcome}. Reporter sha256 ${green.report_sha256}. ${titles.join('; ')}` };
+      return {
+        type: 'command',
+        command: [green.command.executable, ...green.command.args].join(' '),
+        exit_code: green.command.exit_code,
+        output: formatSelfCheckEvidenceOutput(green),
+      };
     });
     const claims = tasks.map(task => `- ${task.id}: ${task.acceptance}`).join('\n');
     writeFileSync(selfCheckPath, `# Self-Check\n\n## Claims\n${claims}\n\n## Evidence\n\`\`\`json\n${JSON.stringify(evidence, null, 2)}\n\`\`\`\n\n## Known Limitations\n- LLM semantic review is not enabled by the controller.\n\n## Unresolved Assumptions\n- The operator configured a driver-enforced token cap.\n`);
