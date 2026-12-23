@@ -93,6 +93,16 @@ jobs:
       - if: steps.vars.outputs.release == 'true'
         run: pnpm test
 
+      - name: Pack the package
+        id: pack
+        if: steps.vars.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          FILE=$(npm pack --ignore-scripts --pack-destination release-assets --json | jq -r '.[0].filename')
+          (cd release-assets && sha256sum "$FILE" > "$FILE.sha256" && cat "$FILE.sha256")
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+
       - name: Write release notes from the milestone
         if: steps.vars.outputs.release == 'true'
         env:
@@ -102,11 +112,11 @@ jobs:
           MILESTONE_NUMBER: ${{ steps.vars.outputs.milestone }}
           TAG: ${{ steps.vars.outputs.tag }}
           NOTES_FILE: release-notes.md
-          NOTES_EXTRA: ''
+          NOTES_EXTRA: The package tarball `${{ steps.pack.outputs.file }}` and its sha256 are attached. Install from the downloaded tarball after verifying the checksum; npm publishing is disabled.
         run: bash scripts/release-milestone.sh notes
 
       # Pushes the tag (or reuses it if it already points to this commit), fills a draft
-      # release, then publishes it. A failed run can be rerun.
+      # release, uploads the tarball and its sha256, checks the uploaded bytes, then publishes it. A failed run can be rerun.
       - name: Tag and publish the GitHub Release
         if: steps.vars.outputs.release == 'true'
         env:
@@ -116,12 +126,13 @@ jobs:
           TAG: ${{ steps.vars.outputs.tag }}
           PRERELEASE: ${{ steps.vars.outputs.prerelease }}
           NOTES_FILE: release-notes.md
+          ASSETS_DIR: release-assets
         run: bash scripts/release-milestone.sh publish
 
       # NPM PUBLISH DISABLED (owner, 2026-10-04: "do not release to npm yet, comment that step out").
       # Publishing to npm stays off until the owner says yes.
       # - name: Publish to npm
       #   if: steps.vars.outputs.release == 'true'
-      #   run: npm publish --tag ${{ steps.vars.outputs.prerelease == 'true' && 'beta' || 'latest' }}
+      #   run: npm publish "release-assets/${{ steps.pack.outputs.file }}" --tag ${{ steps.vars.outputs.prerelease == 'true' && 'beta' || 'latest' }}
       #   env:
       #     NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

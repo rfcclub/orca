@@ -357,26 +357,37 @@ describe('orca check (zero-folder issue-pr common workflow)', () => {
       expect(receipt.blocking_issues.some(b => b.rule_id === 'TW207')).toBe(true)
     }
 
-    // 5. Positive control: source + real passing test output -> SHIP
+    // 5. Positive control: source + real node --test execution (no stubbed execCommand) -> SHIP
     {
-      const root = makeBaseWithTest()
-      writeFileSync(join(root, 'math.ts'), 'export const add = (a: number, b: number) => a + b\nexport const sub = (a: number, b: number) => a - b\n')
-      writeFileSync(join(root, 'math.test.ts'), [
-        "import { expect, test } from 'vitest'",
-        "import { add, sub } from './math'",
-        "test('adds', () => { expect(add(1, 2)).toBe(3) })",
-        "test('subtracts', () => { expect(sub(5, 2)).toBe(3) })",
+      const root = setupRepo(false)
+      writeFileSync(join(root, 'math.mjs'), 'export const add = (a, b) => a + b\n')
+      writeFileSync(join(root, 'math.test.mjs'), [
+        "import assert from 'node:assert/strict'",
+        "import test from 'node:test'",
+        "import { add } from './math.mjs'",
+        "test('adds', () => { assert.equal(add(1, 2), 3) })",
         '',
       ].join('\n'))
-      execSync('git add math.ts math.test.ts && git commit -qm "add sub and test"', { cwd: root })
+      execSync('git add math.mjs math.test.mjs && git commit -qm "add math and node test"', { cwd: root })
+      execSync('git checkout -qb feat/check-103-real', { cwd: root })
+      writeFileSync(join(root, 'math.mjs'), 'export const add = (a, b) => a + b\nexport const sub = (a, b) => a - b\n')
+      writeFileSync(join(root, 'math.test.mjs'), [
+        "import assert from 'node:assert/strict'",
+        "import test from 'node:test'",
+        "import { add, sub } from './math.mjs'",
+        "test('adds', () => { assert.equal(add(1, 2), 3) })",
+        "test('subtracts', () => { assert.equal(sub(5, 2), 3) })",
+        '',
+      ].join('\n'))
+      execSync('git add math.mjs math.test.mjs && git commit -qm "add sub and real test"', { cwd: root })
       const receipt = await runIssueCheck({
         projectRoot: root,
         base: 'HEAD~1',
         formal: 'off',
-        testCmd: 'vitest run',
-        execCommand: (command) => ({ command, exit_code: 0, passed: true, output: '✓ adds\n✓ subtracts\n2 passed, 0 failed\n', duration_ms: 1 }),
+        testCmd: 'node --test math.test.mjs',
       })
       expect(receipt.decision).toBe('SHIP')
+      expect(receipt.test_run?.passed).toBe(true)
     }
   })
 })
