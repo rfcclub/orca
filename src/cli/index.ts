@@ -37,7 +37,27 @@ import { resolveSpecSource } from '../verify/spec-source.js';
 const command = process.argv[2];
 const args = process.argv.slice(3);
 
+const KNOWN_COMMANDS = new Set([
+  'loop', 'loop-watch', 'init', 'intent', 'phase', 'spec', 'design', 'plan', 'verify',
+  'check-contract', 'verify-receipt', 'spec-digest', 'record-red', 'property-probe',
+  'check-outcomes', 'review-outcome', 'archive', 'publish', 'show', 'status', 'adapt',
+  'self-check', 'gate-code', 'check', 'gate-plan', 'craft', 'gate-pipeline', 'learn',
+  'plan-json', 'task', 'issue', 'pr', 'gha', 'version',
+]);
+
+function wantsHelp(argv: string[]): boolean {
+  for (const arg of argv) {
+    if (arg === '--') return false;
+    if (arg === '--help' || arg === '-h') return true;
+  }
+  return false;
+}
+
 async function main() {
+if (command && KNOWN_COMMANDS.has(command) && wantsHelp(args)) {
+  printHelp();
+  return;
+}
 switch (command) {
   case 'loop':
     if (!args[0] || args[0].startsWith('--')) throw new Error('Usage: orca loop <name> [--config loop.config.json]');
