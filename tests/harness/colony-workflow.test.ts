@@ -70,7 +70,7 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
     expect(detectWorkspaceIsolation(ovnfsDir)).toMatchObject({ kind: 'ovnfs-legacy', isolated: false })
   })
 
-  it('validates Colony sisters roster under --sisters-only strictly from trusted host env without git-author fallback', () => {
+  it('validates actors under --sisters-only strictly from configured host env and roster without built-in identities', () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'orca-sisters-')))
     dirs.push(root)
     initGit(root, {
@@ -78,16 +78,29 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
       '.orca/sisters.json': JSON.stringify({ sisters: ['external-stranger'] }),
     }, 'aura/feat', 'external-stranger')
 
+    const rosterDir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-roster-')))
+    dirs.push(rosterDir)
+    const rosterPath = join(rosterDir, 'actors.yaml')
+    writeFileSync(rosterPath, 'agents:\n  - aura\n  - custom-sister\nreviewers:\n  - login: aria\n    kind: agent\n')
+
     // Advisory mode uses candidate rosters & --actor hint
     expect(checkColonyActor(root, { actor: 'custom-sister', sistersOnly: false })).toMatchObject({ allowed: true, source: 'actors.yaml' })
     expect(checkColonyActor(root, { actor: 'external-stranger', sistersOnly: false })).toMatchObject({ allowed: true, source: 'sisters.json' })
 
-    const prevActor = process.env.ORCA_ACTOR
-    const prevAnima = process.env.ANIMA_AGENT
-    const prevAgent = process.env.AGENT_ID
+    const saved = {
+      ORCA_ACTOR: process.env.ORCA_ACTOR,
+      AGENT_ID: process.env.AGENT_ID,
+      ORCA_ACTOR_ENV: process.env.ORCA_ACTOR_ENV,
+      ORCA_TRUSTED_ROSTER_PATH: process.env.ORCA_TRUSTED_ROSTER_PATH,
+      ANIMA_AGENT: process.env.ANIMA_AGENT,
+      CUSTOM_ACTOR_VAR: process.env.CUSTOM_ACTOR_VAR,
+    }
     delete process.env.ORCA_ACTOR
-    delete process.env.ANIMA_AGENT
     delete process.env.AGENT_ID
+    delete process.env.ORCA_ACTOR_ENV
+    delete process.env.ORCA_TRUSTED_ROSTER_PATH
+    delete process.env.ANIMA_AGENT
+    delete process.env.CUSTOM_ACTOR_VAR
     try {
       // Negative control: repo-local git config user.name = aura MUST fail closed when host env is unset
       const sisterGitOnly = realpathSync(mkdtempSync(join(tmpdir(), 'orca-sister-gitonly-')))
@@ -96,17 +109,42 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
       expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: false, source: 'missing' })
       expect(checkColonyActor(sisterGitOnly, { actor: 'aura', sistersOnly: true })).toMatchObject({ allowed: false, source: 'missing' })
 
+      // ANIMA_AGENT is not a built-in fallback unless explicitly listed in ORCA_ACTOR_ENV.
+      process.env.ANIMA_AGENT = 'aura'
+      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: false, source: 'missing' })
+      delete process.env.ANIMA_AGENT
+
+      // With no configured roster, NO built-in deployment name is trusted.
+      for (const name of ['aura', 'aria', 'chatgpt-thoor', 'agora-colony-bot', 'anima-bot', 'aura-gotako[bot]']) {
+        process.env.ORCA_ACTOR = name
+        expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: false, source: 'unrecognized' })
+      }
+
+      // With a configured host roster, listed identities pass and unlisted/mismatched identities refuse.
+      process.env.ORCA_TRUSTED_ROSTER_PATH = rosterPath
       process.env.ORCA_ACTOR = 'aura'
-      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: true, source: 'roster' })
-      expect(checkColonyActor(sisterGitOnly, { actor: 'aura', sistersOnly: true })).toMatchObject({ allowed: true, source: 'roster' })
+      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: true, source: 'trusted-roster' })
+      expect(checkColonyActor(sisterGitOnly, { actor: 'aura', sistersOnly: true })).toMatchObject({ allowed: true, source: 'trusted-roster' })
       expect(checkColonyActor(sisterGitOnly, { actor: 'coda', sistersOnly: true })).toMatchObject({ allowed: false, source: 'mismatched' })
+      process.env.ORCA_ACTOR = 'unlisted-bot'
+      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ allowed: false, source: 'unrecognized' })
+
+      // Configured fallback env variable via ORCA_ACTOR_ENV works when ORCA_ACTOR and AGENT_ID are unset.
+      delete process.env.ORCA_ACTOR
+      process.env.ORCA_ACTOR_ENV = 'CUSTOM_ACTOR_VAR'
+      process.env.CUSTOM_ACTOR_VAR = 'aria'
+      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ actor: 'aria', allowed: true, source: 'trusted-roster' })
+
+      // Built-in AGENT_ID still works without ORCA_ACTOR_ENV.
+      delete process.env.ORCA_ACTOR_ENV
+      delete process.env.CUSTOM_ACTOR_VAR
+      process.env.AGENT_ID = 'custom-sister'
+      expect(checkColonyActor(sisterGitOnly, { sistersOnly: true })).toMatchObject({ actor: 'custom-sister', allowed: true, source: 'trusted-roster' })
     } finally {
-      if (prevActor !== undefined) process.env.ORCA_ACTOR = prevActor
-      else delete process.env.ORCA_ACTOR
-      if (prevAnima !== undefined) process.env.ANIMA_AGENT = prevAnima
-      else delete process.env.ANIMA_AGENT
-      if (prevAgent !== undefined) process.env.AGENT_ID = prevAgent
-      else delete process.env.AGENT_ID
+      for (const [k, v] of Object.entries(saved)) {
+        if (v !== undefined) process.env[k] = v
+        else delete process.env[k]
+      }
     }
   })
 
@@ -159,11 +197,18 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
     initGit(root, { 'README.md': '# Hello\n' }, 'aura/docs-only', 'aura')
     writeFileSync(join(root, 'README.md'), '# Hello\n\nUpdated Colony guide.\n')
 
+    const rosterDir = realpathSync(mkdtempSync(join(tmpdir(), 'orca-cli-roster-')))
+    dirs.push(rosterDir)
+    const rosterPath = join(rosterDir, 'actors.yaml')
+    writeFileSync(rosterPath, 'agents:\n  - aura\n')
+
     const logs: string[] = []
     const origLog = console.log
     console.log = (...a: unknown[]) => logs.push(a.join(' '))
     const prevActor = process.env.ORCA_ACTOR
+    const prevRoster = process.env.ORCA_TRUSTED_ROSTER_PATH
     process.env.ORCA_ACTOR = 'aura'
+    process.env.ORCA_TRUSTED_ROSTER_PATH = rosterPath
     try {
       const code = await cmdCheck([
         '--profile', 'auto',
@@ -278,6 +323,8 @@ describe('colony-workflow (APFS CoW + sisters-only + dynamic profiles)', () => {
       console.log = origLog
       if (prevActor !== undefined) process.env.ORCA_ACTOR = prevActor
       else delete process.env.ORCA_ACTOR
+      if (prevRoster !== undefined) process.env.ORCA_TRUSTED_ROSTER_PATH = prevRoster
+      else delete process.env.ORCA_TRUSTED_ROSTER_PATH
     }
 
     // Filtered commands (-t / --testNamePattern across npm/pnpm/jest) all fail TW206

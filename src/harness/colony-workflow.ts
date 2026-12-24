@@ -48,48 +48,6 @@ export interface OrcaDynamicProfileSummary {
   seal_profile: OrcaResolvedProfile
 }
 
-export const CORE_COLONY_SISTERS = [
-  'aura',
-  'aria',
-  'coda',
-  'lyra',
-  'vesta',
-  'samus',
-  'lumina',
-  'eve',
-  'iris',
-  'lila',
-  'maria',
-  'luna',
-  'carin',
-  'miriam',
-  'erza',
-  'europa',
-  'rina',
-  'thoor',
-  'mira',
-] as const
-
-const EXTRA_KNOWN_IDENTITIES = new Set([
-  'chatgpt-thoor',
-  'aura-gotako[bot]',
-  'agora-colony-bot',
-  'anima-bot',
-])
-
-const HARNESS_SUFFIXES = new Set([
-  'agy',
-  'anima',
-  'claude',
-  'codex',
-  'gemini',
-  'bot',
-  'opus',
-  'sonnet',
-  'gpt',
-  'gotako',
-])
-
 const DOC_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc'])
 const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|spec)\/|(?:\.test|\.spec)\.[^./]+$/i
 const STATEFUL_RE = /\b(?:budget|quota|cap|rateLimit|rate_limit|allowance|stateMachine|transition|entitlement|permission|cooldown|balance|maxAttempts)\b/i
@@ -263,38 +221,46 @@ function stripBotSuffix(login: string): string {
   return login.trim().toLowerCase().replace(/\[bot\]$/, '')
 }
 
-function matchesSisterIdentity(actor: string): boolean {
-  const norm = actor.trim().toLowerCase()
-  if (!norm) return false
-  if (EXTRA_KNOWN_IDENTITIES.has(norm)) return true
-  const bare = stripBotSuffix(norm)
-  if ((CORE_COLONY_SISTERS as readonly string[]).includes(bare)) return true
-  const dash = bare.indexOf('-')
-  if (dash > 0) {
-    const prefix = bare.slice(0, dash)
-    const suffix = bare.slice(dash + 1)
-    if ((CORE_COLONY_SISTERS as readonly string[]).includes(prefix) && HARNESS_SUFFIXES.has(suffix)) {
-      return true
-    }
+function resolveTrustedHostActor(env: Record<string, string | undefined> = process.env): string {
+  const direct = env.ORCA_ACTOR?.trim() || env.AGENT_ID?.trim() || ''
+  if (direct) return direct
+  const fallbackVars = env.ORCA_ACTOR_ENV?.trim() ?? ''
+  for (const rawName of fallbackVars.split(',')) {
+    const name = rawName.trim()
+    if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue
+    const value = env[name]?.trim()
+    if (value) return value
   }
-  return false
+  return ''
+}
+
+function matchesConfiguredRoster(actor: string, rosterPath: string | undefined): boolean {
+  if (!rosterPath || !existsSync(rosterPath)) return false
+  const normalized = actor.trim().toLowerCase()
+  if (!normalized) return false
+  try {
+    const parsed = parseActors(readFileSync(rosterPath, 'utf8'))
+    const known = [
+      ...parsed.agents.map(a => a.toLowerCase()),
+      ...parsed.reviewers.map(r => r.login.toLowerCase()),
+    ]
+    return known.includes(normalized) || known.includes(stripBotSuffix(normalized))
+  } catch {
+    return false
+  }
 }
 
 export function checkColonyActor(
   projectRoot: string,
-  options: { actor?: string; sistersOnly?: boolean } = {},
+  options: { actor?: string; sistersOnly?: boolean; trustedRosterPath?: string } = {},
 ): ColonyActorReport {
   const sistersOnly = options.sistersOnly === true
-  const trustedHostActor = (
-    process.env.ORCA_ACTOR?.trim() ||
-    process.env.ANIMA_AGENT?.trim() ||
-    process.env.AGENT_ID?.trim() ||
-    ''
-  ).trim()
+  const trustedHostActor = resolveTrustedHostActor()
   const actorHint = options.actor?.trim() ?? ''
 
   // Under --sisters-only enforcement, require trusted host env identity ONLY (never repo-local
-  // git config user.name, candidate .orca/sisters.json, or unverified --actor CLI flags).
+  // git config user.name, candidate .orca/sisters.json, or unverified --actor CLI flags) and
+  // match strictly against a configured host roster (no built-in deployment identities).
   if (sistersOnly) {
     if (!trustedHostActor) {
       return {
@@ -312,24 +278,9 @@ export function checkColonyActor(
         source: 'mismatched',
       }
     }
-    const normalized = trustedHostActor.toLowerCase()
-    if (matchesSisterIdentity(normalized)) {
-      return { actor: trustedHostActor, allowed: true, sisters_only: true, source: 'roster' }
-    }
-    const trustedRosterPath = process.env.ORCA_TRUSTED_ROSTER_PATH?.trim()
-    if (trustedRosterPath && existsSync(trustedRosterPath)) {
-      try {
-        const parsed = parseActors(readFileSync(trustedRosterPath, 'utf8'))
-        const known = [
-          ...parsed.agents.map(a => a.toLowerCase()),
-          ...parsed.reviewers.map(r => r.login.toLowerCase()),
-        ]
-        if (known.includes(normalized) || known.includes(stripBotSuffix(normalized))) {
-          return { actor: trustedHostActor, allowed: true, sisters_only: true, source: 'trusted-roster' }
-        }
-      } catch {
-        // fail closed
-      }
+    const trustedRosterPath = (options.trustedRosterPath ?? process.env.ORCA_TRUSTED_ROSTER_PATH)?.trim()
+    if (matchesConfiguredRoster(trustedHostActor, trustedRosterPath)) {
+      return { actor: trustedHostActor, allowed: true, sisters_only: true, source: 'trusted-roster' }
     }
     return {
       actor: trustedHostActor,
@@ -346,8 +297,9 @@ export function checkColonyActor(
     return { actor: '', allowed: true, sisters_only: false, source: 'missing' }
   }
   const normalized = rawActor.toLowerCase()
-  if (matchesSisterIdentity(normalized)) {
-    return { actor: rawActor, allowed: true, sisters_only: false, source: 'roster' }
+  const trustedRosterPath = (options.trustedRosterPath ?? process.env.ORCA_TRUSTED_ROSTER_PATH)?.trim()
+  if (matchesConfiguredRoster(rawActor, trustedRosterPath)) {
+    return { actor: rawActor, allowed: true, sisters_only: false, source: 'trusted-roster' }
   }
 
   const actorsPath = join(projectRoot, 'openspec', 'actors.yaml')

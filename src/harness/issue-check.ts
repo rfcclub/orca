@@ -54,7 +54,7 @@ export interface IssueCheckOptions {
   profile?: OrcaProfileMode
   /** Require recognized Colony family actor (from openspec/actors.yaml, .orca/sisters.json, or sisters roster). */
   sistersOnly?: boolean
-  /** Override actor identity (defaults to ORCA_ACTOR / ANIMA_AGENT / AGENT_ID / git user.name). */
+  /** Override actor identity (defaults to ORCA_ACTOR / AGENT_ID / configured ORCA_ACTOR_ENV / git user.name). */
   actor?: string
   /** Block if workspace is not isolated (shared master/main or legacy ovnfs checkout). */
   requireIsolation?: boolean

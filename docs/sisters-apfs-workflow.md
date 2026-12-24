@@ -27,7 +27,7 @@ cd "$D"
 
 ## 3. Sisters-Only Verification (`--sisters-only`)
 
-Use `--sisters-only` (optionally `--actor <sister-id>`) when running internal Colony work so `orca check` verifies the active actor against `openspec/actors.yaml`, `.orca/sisters.json`, or the Colony sisters roster (`aura`, `aria`, `coda`, `lyra`, `vesta`, `samus`, `lumina`, `eve`, `iris`, `lila`, `maria`, `luna`, `carin`, `miriam`, `erza`, `europa`, `rina`, `mira`, `thoor`, etc.) before emitting `SHIP`.
+Use `--sisters-only` (optionally `--actor <actor-id>`) so `orca check` verifies the host identity (`ORCA_ACTOR`, `AGENT_ID`, or any variable named in `ORCA_ACTOR_ENV`) against the configured roster file (`ORCA_TRUSTED_ROSTER_PATH`) before emitting `SHIP`. Orca ships with no built-in deployment identities; with no roster configured, `--sisters-only` refuses. Advisory mode (without `--sisters-only`) also checks repo-local `openspec/actors.yaml` and `.orca/sisters.json`.
 
 ## 4. Formal Invariant Laws (`gdp-wired@0.73.0`)
 
