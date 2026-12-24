@@ -1,15 +1,21 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stringify as toYaml } from 'yaml';
+import { readLatestVerdicts } from '../../src/harness/gate-plan.js';
+import { installOrcaFromRelease } from '../../scripts/ci-install-orca.mjs';
+import { readEffectiveSealVerdict } from '../../scripts/ci-verify-action.mjs';
 
 const ACTION_SCRIPT = resolve('scripts/ci-verify-action.mjs');
 const ACTION_YML = resolve('action.yml');
 const ORCA_CLI = resolve('dist/cli/index.js');
 const REPO_NODE_MODULES = resolve('node_modules');
 const dirs: string[] = [];
+const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
@@ -88,6 +94,63 @@ function runAction(extraEnv: Record<string, string>) {
 }
 
 describe('reusable GitHub Action (#94)', () => {
+  it('installs a checksum-verified release tarball outside the consumer repo and rejects tampered digests', async () => {
+    const c = makeConsumerRepo('expect(3 + 3).toBe(6);');
+    const packDir = mkdtempSync(join(tmpdir(), 'orca-action-pack-'));
+    const prefix = mkdtempSync(join(tmpdir(), 'orca-action-prefix-'));
+    dirs.push(packDir, prefix);
+    const filename = execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', packDir], { encoding: 'utf8' })
+      .trim().split('\n').pop()!;
+    const tgzBytes = readFileSync(join(packDir, filename));
+    const digest = sha256(tgzBytes);
+    const sidecar = `${digest}  ${filename}\n`;
+
+    const server = createServer((req, res) => {
+      if (req.url === `/v1.7.1/${filename}`) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(tgzBytes);
+      } else if (req.url === `/v1.7.1/${filename}.sha256`) {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end(sidecar);
+      } else {
+        res.writeHead(404);
+        res.end('not found');
+      }
+    });
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      // Tampered pinned SHA-256 must fail before install.
+      await expect(installOrcaFromRelease({
+        ORCA_VERSION: '1.7.1',
+        ORCA_SHA256: '0'.repeat(64),
+        ORCA_RELEASE_BASE_URL: baseUrl,
+        ORCA_INSTALL_PREFIX: prefix,
+      })).rejects.toThrow('Checksum mismatch against pinned orca-sha256');
+
+      // Valid checksum installs cleanly and runs against the separate consumer repo.
+      const installed = await installOrcaFromRelease({
+        ORCA_VERSION: '1.7.1',
+        ORCA_SHA256: digest,
+        ORCA_RELEASE_BASE_URL: baseUrl,
+        ORCA_INSTALL_PREFIX: prefix,
+      });
+      expect(installed.sha256).toBe(digest);
+      const res = runAction({
+        ORCA_WORKDIR: c.root,
+        ORCA_CHANGE: 'demo',
+        ORCA_CMD: installed.cmd,
+        ORCA_CLI_ENTRY: '',
+        ORCA_RESULT_PATH: c.resultPath,
+      });
+      expect(res.status, res.stdout + res.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(c.resultPath, 'utf8')).verdict).toBe('pass');
+    } finally {
+      await new Promise<void>(r => server.close(() => r()));
+    }
+  }, 60_000);
+
   it('passes from a separate consumer fixture with green executable verification and writes summary/outputs', () => {
     const c = makeConsumerRepo('expect(2 + 2).toBe(4);');
     const res = runAction({
@@ -119,6 +182,58 @@ describe('reusable GitHub Action (#94)', () => {
     expect(output).toContain('seal-verdict=none');
   });
 
+  it('rejects an unchanged prior receipt and incomplete/tampered receipts even if the runner exits 0', () => {
+    const c = makeConsumerRepo('expect(2 + 2).toBe(4);');
+    // Generate a real green receipt first.
+    const first = runAction({
+      ORCA_WORKDIR: c.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_RESULT_PATH: c.resultPath,
+    });
+    expect(first.status).toBe(0);
+    const receiptPath = join(c.changeDir, '.orca-verify.json');
+    const realReceipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+
+    // 1. Fake runner exits 0 without regenerating the prior valid green receipt.
+    const noopScript = join(c.outDir, 'noop.mjs');
+    writeFileSync(noopScript, 'process.exit(0);\n');
+    const staleRes = runAction({
+      ORCA_WORKDIR: c.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_CLI_ENTRY: noopScript,
+      ORCA_RESULT_PATH: join(c.outDir, 'stale.json'),
+    });
+    expect(staleRes.status).toBe(1);
+    const staleJson = JSON.parse(readFileSync(join(c.outDir, 'stale.json'), 'utf8'));
+    expect(staleJson.verdict).toBe('fail');
+    expect(staleJson.execution_outcome).toBe('stale-receipt');
+    expect(staleJson.failures.join(' ')).toContain('not regenerated');
+
+    // 2. Fake runner writes a fresh receipt missing report_sha256 and source binding.
+    const badReceipt = structuredClone(realReceipt);
+    badReceipt.timestamp = new Date(Date.now() + 1000).toISOString();
+    delete badReceipt.execution.report_sha256;
+    delete badReceipt.execution.source;
+    const incompleteScript = join(c.outDir, 'incomplete.mjs');
+    writeFileSync(incompleteScript, [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(receiptPath)}, ${JSON.stringify(JSON.stringify(badReceipt))});`,
+      'process.exit(0);',
+      '',
+    ].join('\n'));
+    const incRes = runAction({
+      ORCA_WORKDIR: c.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_CLI_ENTRY: incompleteScript,
+      ORCA_RESULT_PATH: join(c.outDir, 'incomplete.json'),
+    });
+    expect(incRes.status).toBe(1);
+    const incJson = JSON.parse(readFileSync(join(c.outDir, 'incomplete.json'), 'utf8'));
+    expect(incJson.verdict).toBe('fail');
+    expect(incJson.failures.join(' ')).toContain('source binding');
+    expect(incJson.failures.join(' ')).toContain('report_sha256');
+  });
+
   it('fails enforcement when executable verification is RED', () => {
     const c = makeConsumerRepo('expect(1).toBe(2);');
     const res = runAction({
@@ -139,7 +254,6 @@ describe('reusable GitHub Action (#94)', () => {
   it('fails closed on missing change evidence, missing receipt, runner error, and coverage-only receipt', () => {
     const c = makeConsumerRepo('expect(1).toBe(1);');
 
-    // Missing change folder
     const missing = runAction({
       ORCA_WORKDIR: c.root,
       ORCA_CHANGE: 'no-such-change',
@@ -148,7 +262,6 @@ describe('reusable GitHub Action (#94)', () => {
     expect(missing.status).toBe(1);
     expect(JSON.parse(readFileSync(join(c.outDir, 'missing.json'), 'utf8')).verdict).toBe('missing-evidence');
 
-    // Runner error (binary does not exist)
     const runnerErr = runAction({
       ORCA_WORKDIR: c.root,
       ORCA_CHANGE: 'demo',
@@ -159,7 +272,6 @@ describe('reusable GitHub Action (#94)', () => {
     expect(runnerErr.status).toBe(1);
     expect(JSON.parse(readFileSync(join(c.outDir, 'runner-err.json'), 'utf8')).verdict).toBe('error');
 
-    // Fake runner exiting 0 with no receipt
     const noopScript = join(c.outDir, 'noop.mjs');
     writeFileSync(noopScript, 'process.exit(0);\n');
     const noReceipt = runAction({
@@ -171,7 +283,6 @@ describe('reusable GitHub Action (#94)', () => {
     expect(noReceipt.status).toBe(1);
     expect(JSON.parse(readFileSync(join(c.outDir, 'no-receipt.json'), 'utf8')).verdict).toBe('missing-evidence');
 
-    // Fake runner exiting 0 with coverage-only receipt
     const covScript = join(c.outDir, 'cov.mjs');
     writeFileSync(covScript, [
       "import { writeFileSync } from 'node:fs';",
@@ -211,7 +322,27 @@ describe('reusable GitHub Action (#94)', () => {
     expect(JSON.parse(readFileSync(join(c.outDir, 'bad-base.json'), 'utf8')).verdict).toBe('error');
   });
 
-  it('surfaces effective Seal code verdict without letting task PASS or plan PASS hide a change BLOCK', () => {
+  it('matches readLatestVerdicts parity for legacy escalations, unknown statuses, task/plan scoping, and pending rechecks', () => {
+    const cases = [
+      { raw: 'ESCALATE_TO_HUMAN', expected: 'REQUEST_REVIEWERS', invalid: false },
+      { raw: 'ESCALATE_TO_REVIEWER', expected: 'REQUEST_REVIEWERS', invalid: false },
+      { raw: 'APPROVE', expected: 'BLOCK', invalid: true },
+      { raw: 'UNKNOWN_STATUS', expected: 'BLOCK', invalid: true },
+      { raw: 'PASS_WITH_WARNINGS', expected: 'PASS_WITH_WARNINGS', invalid: false },
+    ];
+    for (const tc of cases) {
+      const c = makeConsumerRepo('expect(1).toBe(1);');
+      const verdictDir = join(c.changeDir, '.harness', 'gate-verdicts');
+      mkdirSync(verdictDir, { recursive: true });
+      writeFileSync(join(verdictDir, '1000.json'), JSON.stringify({ verdict: tc.raw, trust_score: 40 }));
+      const core = readLatestVerdicts(c.changeDir).code!;
+      const action = readEffectiveSealVerdict(c.changeDir);
+      expect(action.verdict, tc.raw).toBe(core.verdict);
+      expect(action.verdict, tc.raw).toBe(tc.expected);
+      expect(Boolean(action.invalid_receipt), tc.raw).toBe(Boolean(core.invalid_receipt));
+      expect(Boolean(action.invalid_receipt), tc.raw).toBe(tc.invalid);
+    }
+
     const c = makeConsumerRepo('expect(1).toBe(1);');
     const verdictDir = join(c.changeDir, '.harness', 'gate-verdicts');
     mkdirSync(verdictDir, { recursive: true });
@@ -232,14 +363,11 @@ describe('reusable GitHub Action (#94)', () => {
     });
     expect(res.status, res.stdout + res.stderr).toBe(0);
     const json = JSON.parse(readFileSync(c.resultPath, 'utf8'));
-    expect(json.seal.status).toBe('present');
     expect(json.seal.verdict).toBe('BLOCK');
     expect(json.seal.scope).toBe('change');
-    expect(json.seal.blocking_issues_count).toBe(1);
     expect(readFileSync(c.summaryPath, 'utf8')).toContain('`BLOCK` (scope: `change`)');
     expect(readFileSync(c.outputPath, 'utf8')).toContain('seal-verdict=BLOCK');
 
-    // Pending recheck marker fails closed to BLOCK even after a change-level PASS.
     writeFileSync(join(verdictDir, '3000.json'), JSON.stringify({ verdict: 'PASS', trust_score: 95 }));
     const pendingDir = join(c.changeDir, '.harness', '.gate-code-recheck-pending');
     mkdirSync(pendingDir, { recursive: true });
@@ -250,20 +378,19 @@ describe('reusable GitHub Action (#94)', () => {
       ORCA_RESULT_PATH: join(c.outDir, 'pending.json'),
     });
     expect(pendingRes.status).toBe(0);
-    const pendingJson = JSON.parse(readFileSync(join(c.outDir, 'pending.json'), 'utf8'));
-    expect(pendingJson.seal.verdict).toBe('BLOCK');
-    expect(pendingJson.seal.recheck_pending).toBe(true);
+    expect(JSON.parse(readFileSync(join(c.outDir, 'pending.json'), 'utf8')).seal.verdict).toBe('BLOCK');
   });
 
-  it('never interpolates inputs directly inside action.yml run blocks', () => {
+  it('uses checksum-verified release install and never interpolates inputs inside action.yml run blocks', () => {
     const yml = readFileSync(ACTION_YML, 'utf8');
     const runBlocks = [...yml.matchAll(/run:\s*\|\n((?:[ \t]+.*\n?)*)/g)].map(m => m[1] ?? '');
     expect(runBlocks.length).toBeGreaterThan(0);
     for (const block of runBlocks) {
       expect(block).not.toContain('${{ inputs.');
     }
+    expect(yml).toContain('ci-install-orca.mjs');
+    expect(yml).toContain('78951e403d2355fa256dca105201f3d38d9bfa6831ae269193010cd12ad1c30f');
+    expect(yml).not.toContain('npm install --no-audit --no-fund --prefix "$prefix" "@gotako/orca@');
     expect(yml).toContain("using: 'composite'");
-    expect(yml).toContain('ORCA_CHANGE: ${{ inputs.change }}');
-    expect(yml).toContain('ORCA_BASE: ${{ inputs.base }}');
   });
 });

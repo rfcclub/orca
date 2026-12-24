@@ -7,11 +7,15 @@ inputs:
     description: 'Orca change ID to verify (e.g. my-change).'
     required: true
   orca-version:
-    description: 'Pinned @gotako/orca npm version to install when orca-cmd is not provided.'
+    description: 'Pinned Orca GitHub Release version to download and verify (npm publishing is off).'
     required: false
     default: '1.7.1'
+  orca-sha256:
+    description: 'Optional pinned SHA-256 of gotako-orca-<orca-version>.tgz. Defaults to the v1.7.1 release digest when orca-version is 1.7.1; verified alongside the release .sha256 sidecar.'
+    required: false
+    default: ''
   orca-cmd:
-    description: 'Optional pre-installed Orca executable path (skips npm install when set).'
+    description: 'Optional pre-installed Orca executable path (skips GitHub Release download/install when set).'
     required: false
     default: ''
   orca-cli-entry:
@@ -65,22 +69,17 @@ runs:
       with:
         node-version: ${{ inputs.node-version }}
 
-    - name: Install pinned @gotako/orca outside the repository
+    - name: Install checksum-verified Orca release tarball outside the repository
       id: install-orca
       if: inputs.orca-cmd == ''
       shell: bash
       env:
         ORCA_VERSION: ${{ inputs.orca-version }}
+        ORCA_SHA256: ${{ inputs.orca-sha256 != '' && inputs.orca-sha256 || (inputs.orca-version == '1.7.1' && '78951e403d2355fa256dca105201f3d38d9bfa6831ae269193010cd12ad1c30f' || '') }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        if [[ ! "$ORCA_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
-          echo "::error::Invalid orca-version: must be a pinned semver version (got '$ORCA_VERSION')" >&2
-          exit 1
-        fi
-        prefix="$RUNNER_TEMP/orca-cli-prefix"
-        mkdir -p "$prefix"
-        npm install --no-audit --no-fund --prefix "$prefix" "@gotako/orca@${ORCA_VERSION}"
-        echo "cmd=$prefix/node_modules/.bin/orca" >> "$GITHUB_OUTPUT"
+        node "$ACTION_PATH/scripts/ci-install-orca.mjs"
 
     - name: Run executable Orca verification
       id: run-verify
