@@ -2,13 +2,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stringify as toYaml } from 'yaml';
 import { readLatestVerdicts } from '../../src/harness/gate-plan.js';
 import { installOrcaFromRelease } from '../../scripts/ci-install-orca.mjs';
-import { readEffectiveSealVerdict } from '../../scripts/ci-verify-action.mjs';
+import { decideActionOutcome, readEffectiveSealVerdict } from '../../scripts/ci-verify-action.mjs';
 
 const ACTION_SCRIPT = resolve('scripts/ci-verify-action.mjs');
 const ACTION_YML = resolve('action.yml');
@@ -509,15 +509,25 @@ describe('reusable GitHub Action (#94)', () => {
     expect(yml).toContain("using: 'composite'");
   });
 
-  it('matches verdicts verbatim across enforce and shadow modes while only making policy failures advisory', () => {
-    // 1. Passing fixture: identical verdict/refs/seal in both modes, never advisory.
+  it('matches verdicts verbatim across enforce and shadow modes while isolating receipts and failing closed on non-policy errors', () => {
+    // Exhaustive truth table for decideActionOutcome (mode x verdict x failureKind).
+    const kinds = ['none', 'policy', 'execution-error', 'evidence-invalid', 'missing-evidence'] as const;
+    const verdicts = ['pass', 'fail', 'missing-evidence', 'error'] as const;
+    for (const mode of ['enforce', 'shadow'] as const) {
+      for (const verdict of verdicts) {
+        for (const kind of kinds) {
+          const d = decideActionOutcome(mode, verdict, kind);
+          expect(d.wouldBlock).toBe(verdict !== 'pass');
+          const expectedAdvisory = mode === 'shadow' && verdict === 'fail' && kind === 'policy';
+          expect(d.advisory).toBe(expectedAdvisory);
+          expect(d.actionExitCode).toBe(verdict === 'pass' || expectedAdvisory ? 0 : 1);
+        }
+      }
+    }
+
+    // 1. Passing fixture: shadow observes PASS without minting a canonical receipt (empty workspace).
     const passRepo = makeConsumerRepo('expect(2 + 2).toBe(4);');
-    const passEnf = runAction({
-      ORCA_WORKDIR: passRepo.root,
-      ORCA_CHANGE: 'demo',
-      ORCA_MODE: 'enforce',
-      ORCA_RESULT_PATH: join(passRepo.outDir, 'pass-enf.json'),
-    });
+    const passReceiptPath = join(passRepo.changeDir, '.orca-verify.json');
     const passShd = runAction({
       ORCA_WORKDIR: passRepo.root,
       ORCA_CHANGE: 'demo',
@@ -525,22 +535,45 @@ describe('reusable GitHub Action (#94)', () => {
       ORCA_RESULT_PATH: join(passRepo.outDir, 'pass-shd.json'),
       GITHUB_STEP_SUMMARY: join(passRepo.outDir, 'pass-shd.md'),
     });
-    expect(passEnf.status).toBe(0);
     expect(passShd.status).toBe(0);
-    const passEnfJ = JSON.parse(readFileSync(join(passRepo.outDir, 'pass-enf.json'), 'utf8'));
+    expect(existsSync(passReceiptPath)).toBe(false);
     const passShdJ = JSON.parse(readFileSync(join(passRepo.outDir, 'pass-shd.json'), 'utf8'));
     expect(passShdJ.mode).toBe('shadow');
     expect(passShdJ.check_identity).toBe('orca-verify:shadow');
+    expect(passShdJ.failure_kind).toBe('none');
     expect(passShdJ.would_block).toBe(false);
     expect(passShdJ.advisory).toBe(false);
+    const passShdSummary = readFileSync(join(passRepo.outDir, 'pass-shd.md'), 'utf8');
+    expect(passShdSummary).toContain('[SHADOW]');
+    expect(passShdSummary).toContain('Observed PASS without minting or modifying');
+    expect(passShdSummary).not.toContain('Policy failures emit');
+
+    // Enforce creates a canonical receipt; a subsequent shadow GREEN preserves it byte-for-byte.
+    const passEnf = runAction({
+      ORCA_WORKDIR: passRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'enforce',
+      ORCA_RESULT_PATH: join(passRepo.outDir, 'pass-enf.json'),
+    });
+    expect(passEnf.status).toBe(0);
+    const priorBytes = readFileSync(passReceiptPath);
+    const passShdExisting = runAction({
+      ORCA_WORKDIR: passRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_RESULT_PATH: join(passRepo.outDir, 'pass-shd-existing.json'),
+    });
+    expect(passShdExisting.status).toBe(0);
+    expect(readFileSync(passReceiptPath)).toEqual(priorBytes);
+
+    const passEnfJ = JSON.parse(readFileSync(join(passRepo.outDir, 'pass-enf.json'), 'utf8'));
     expect(passShdJ.verdict).toBe(passEnfJ.verdict);
     expect(passShdJ.evidence_refs.diff_sha256).toBe(passEnfJ.evidence_refs.diff_sha256);
     expect(passShdJ.evidence_refs.tree_sha256).toBe(passEnfJ.evidence_refs.tree_sha256);
     expect(passShdJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(passEnfJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(readFileSync(join(passRepo.outDir, 'pass-shd.md'), 'utf8')).toContain('[SHADOW]');
 
-    // 2. Blocking fixture (RED test + Seal BLOCK with rule_id): shadow exits 0 advisory while preserving verdict/rule_ids/receipt.
+    // 2. Blocking policy fixture (validated RED assertion + Seal BLOCK with rule_id): shadow exits 0 advisory while preserving verdict/rule_ids.
     const failRepo = makeConsumerRepo('expect(1).toBe(2);');
     const verdictDir = join(failRepo.changeDir, '.harness', 'gate-verdicts');
     mkdirSync(verdictDir, { recursive: true });
@@ -555,6 +588,7 @@ describe('reusable GitHub Action (#94)', () => {
       ORCA_MODE: 'enforce',
       ORCA_RESULT_PATH: join(failRepo.outDir, 'fail-enf.json'),
     });
+    const failReceiptBeforeShadow = readFileSync(join(failRepo.changeDir, '.orca-verify.json'));
     const failShd = runAction({
       ORCA_WORKDIR: failRepo.root,
       ORCA_CHANGE: 'demo',
@@ -567,12 +601,14 @@ describe('reusable GitHub Action (#94)', () => {
     expect(failShd.status).toBe(0);
     const failEnfJ = JSON.parse(readFileSync(join(failRepo.outDir, 'fail-enf.json'), 'utf8'));
     const failShdJ = JSON.parse(readFileSync(join(failRepo.outDir, 'fail-shd.json'), 'utf8'));
+    expect(failEnfJ.failure_kind).toBe('policy');
     expect(failEnfJ.advisory).toBe(false);
+    expect(failShdJ.failure_kind).toBe('policy');
     expect(failShdJ.advisory).toBe(true);
     expect(failShdJ.would_block).toBe(true);
     expect(failShdJ.verdict).toBe('fail');
     expect(failShdJ.verdict).toBe(failEnfJ.verdict);
-    expect(failShdJ.execution_outcome).toBe(failEnfJ.execution_outcome);
+    expect(failShdJ.execution_outcome).toBe('red');
     expect(failShdJ.rule_ids).toEqual(['TW900']);
     expect(failShdJ.rule_ids).toEqual(failEnfJ.rule_ids);
     expect(failShdJ.seal).toEqual(failEnfJ.seal);
@@ -581,14 +617,74 @@ describe('reusable GitHub Action (#94)', () => {
     expect(failShdJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(failEnfJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(failShdJ.failures).toEqual(failEnfJ.failures);
-    // Receipt on disk stays failing (never minted as PASS).
-    const onDiskReceipt = JSON.parse(readFileSync(join(failRepo.changeDir, '.orca-verify.json'), 'utf8'));
-    expect(onDiskReceipt.passed).toBe(false);
-    expect(onDiskReceipt.execution_verified).toBe(false);
-    expect(readFileSync(join(failRepo.outDir, 'fail-shd.md'), 'utf8')).toContain('[SHADOW · would-block]');
+    expect(readFileSync(join(failRepo.changeDir, '.orca-verify.json'))).toEqual(failReceiptBeforeShadow);
+    const failShdSummary = readFileSync(join(failRepo.outDir, 'fail-shd.md'), 'utf8');
+    expect(failShdSummary).toContain('[SHADOW · would-block]');
+    expect(failShdSummary).toContain('Validated policy failure emitted as a non-blocking advisory outcome');
     expect(readFileSync(join(failRepo.outDir, 'fail-shd.out'), 'utf8')).toContain('check-identity=orca-verify:shadow');
 
-    // 3. Missing evidence and execution errors ALWAYS fail closed even in shadow mode.
+    // 3. Inconclusive execution error (syntax error in test file) MUST fail closed even in shadow mode.
+    const compileErrRepo = makeConsumerRepo('const broken = {{{;');
+    const compileEnf = runAction({
+      ORCA_WORKDIR: compileErrRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'enforce',
+      ORCA_RESULT_PATH: join(compileErrRepo.outDir, 'comp-enf.json'),
+    });
+    const compileShd = runAction({
+      ORCA_WORKDIR: compileErrRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_RESULT_PATH: join(compileErrRepo.outDir, 'comp-shd.json'),
+      GITHUB_STEP_SUMMARY: join(compileErrRepo.outDir, 'comp-shd.md'),
+    });
+    expect(compileEnf.status).toBe(1);
+    expect(compileShd.status).toBe(1);
+    const compShdJ = JSON.parse(readFileSync(join(compileErrRepo.outDir, 'comp-shd.json'), 'utf8'));
+    expect(compShdJ.failure_kind).toBe('execution-error');
+    expect(compShdJ.execution_outcome).toBe('inconclusive');
+    expect(compShdJ.advisory).toBe(false);
+    expect(readFileSync(join(compileErrRepo.outDir, 'comp-shd.md'), 'utf8')).toContain('fail-closed');
+
+    // 4. Evidence-integrity failures (stale prior receipt, coverage-only, forged receipt) MUST fail closed in shadow mode.
+    const noopScript = join(passRepo.outDir, 'noop.mjs');
+    writeFileSync(noopScript, 'process.exit(0);\n');
+    const staleShd = runAction({
+      ORCA_WORKDIR: passRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_CLI_ENTRY: noopScript,
+      ORCA_VALIDATOR_ROOT: resolve('.'),
+      ORCA_RESULT_PATH: join(passRepo.outDir, 'stale-shd.json'),
+    });
+    expect(staleShd.status).toBe(1);
+    const staleShdJ = JSON.parse(readFileSync(join(passRepo.outDir, 'stale-shd.json'), 'utf8'));
+    expect(staleShdJ.failure_kind).toBe('evidence-invalid');
+    expect(staleShdJ.advisory).toBe(false);
+
+    const covScript = join(passRepo.outDir, 'cov.mjs');
+    writeFileSync(covScript, [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(passReceiptPath)}, JSON.stringify({ version: 1, mode: 'coverage-only', passed: true }));`,
+      'process.exit(0);',
+      '',
+    ].join('\n'));
+    const covShd = runAction({
+      ORCA_WORKDIR: passRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_CLI_ENTRY: covScript,
+      ORCA_VALIDATOR_ROOT: resolve('.'),
+      ORCA_RESULT_PATH: join(passRepo.outDir, 'cov-shd.json'),
+    });
+    expect(covShd.status).toBe(1);
+    const covShdJ = JSON.parse(readFileSync(join(passRepo.outDir, 'cov-shd.json'), 'utf8'));
+    expect(covShdJ.failure_kind).toBe('evidence-invalid');
+    expect(covShdJ.advisory).toBe(false);
+    // Original canonical receipt stays preserved byte-for-byte after failed shadow run too.
+    expect(readFileSync(passReceiptPath)).toEqual(priorBytes);
+
+    // 5. Missing evidence and execution errors ALWAYS fail closed even in shadow mode.
     const missShd = runAction({
       ORCA_WORKDIR: failRepo.root,
       ORCA_CHANGE: 'no-such-change',
@@ -613,17 +709,19 @@ describe('reusable GitHub Action (#94)', () => {
     expect(errJ.verdict).toBe('error');
     expect(errJ.advisory).toBe(false);
 
-    // 4. Invalid mode fails closed.
+    // 6. Invalid mode fails closed without a misleading shadow footer.
     const badMode = runAction({
       ORCA_WORKDIR: failRepo.root,
       ORCA_CHANGE: 'demo',
       ORCA_MODE: 'warn',
       ORCA_RESULT_PATH: join(failRepo.outDir, 'bad-mode.json'),
+      GITHUB_STEP_SUMMARY: join(failRepo.outDir, 'bad-mode.md'),
     });
     expect(badMode.status).toBe(1);
     expect(JSON.parse(readFileSync(join(failRepo.outDir, 'bad-mode.json'), 'utf8')).verdict).toBe('error');
+    expect(readFileSync(join(failRepo.outDir, 'bad-mode.md'), 'utf8')).not.toContain('SHADOW mode:');
 
-    // 5. Untrusted repo/PR files cannot select shadow mode when ORCA_MODE is unset.
+    // 7. Repo/PR files cannot select shadow mode when ORCA_MODE is unset.
     writeFileSync(join(failRepo.root, '.orca-mode'), 'shadow\n');
     writeFileSync(join(failRepo.root, 'orca', 'config.yaml'), 'mode: shadow\n');
     git(failRepo.root, ['add', '-A']);

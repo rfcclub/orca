@@ -43,7 +43,7 @@ inputs:
     required: false
     default: ''
   mode:
-    description: 'Trusted workflow rollout mode: enforce (default) or shadow (non-blocking advisory for policy findings only; errors and missing evidence still fail). PR content cannot select this mode.'
+    description: 'Workflow rollout mode: enforce (default) or shadow (non-blocking advisory for validated policy failures only; execution errors, invalid evidence, and missing evidence still fail). Action code never reads mode from repo files; protect .github/workflows/ with CODEOWNERS or required workflows.'
     required: false
     default: 'enforce'
 

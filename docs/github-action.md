@@ -76,8 +76,9 @@ The Action writes a `schema_version: 1` JSON file (default `${{ runner.temp }}/o
 - `change`: requested change ID.
 - `checked_revision`: checked `git rev-parse HEAD` SHA (or `"unavailable"`).
 - `verdict`: `"pass"`, `"fail"`, `"missing-evidence"`, or `"error"` (never rewritten by shadow mode).
+- `failure_kind`: `"none"`, `"policy"` (validated assertion-failure RED), `"execution-error"` (runner/compile/inconclusive/config error), `"evidence-invalid"` (stale, forged, incomplete, or coverage-only receipt), or `"missing-evidence"`.
 - `would_block`: `true` whenever `verdict !== "pass"`.
-- `advisory`: `true` only when `mode === "shadow"` and `verdict === "fail"`.
+- `advisory`: `true` only when `mode === "shadow"`, `verdict === "fail"`, and `failure_kind === "policy"`.
 - `execution_outcome`: `"green"`, `"red"`, `"inconclusive"`, `"coverage-only"`, `"stale-receipt"`, `"invalid-receipt"`, or `"not-run"`.
 - `exit_code`: underlying runner exit code.
 - `action_exit_code`: `0` when `verdict === "pass"` or `advisory === true`; otherwise `1`.
@@ -90,7 +91,7 @@ The Action exits `0` only when `orca verify` exits `0` **and** `.orca-verify.jso
 
 ## Opt-in shadow mode (observation rollout)
 
-Enforcing mode (`mode: enforce`) is the default. To measure how often checks would block pull requests during a trial (for example 14 days), opt in from **trusted workflow configuration** only using a **separate check identity**:
+Enforcing mode (`mode: enforce`) is the default. To measure how often checks would block pull requests during a trial (for example 14 days), opt in from a separate workflow using a distinct job/check name:
 
 ```yaml
 name: Orca PR Verify (shadow)
@@ -115,11 +116,12 @@ jobs:
           mode: shadow
 ```
 
-Shadow-mode guarantees:
-- **Trusted input only:** `mode` is read exclusively from `ORCA_MODE` (workflow `inputs.mode`). Repository files, pull request text, commit messages, and branch names cannot select shadow mode. Invalid `mode` values fail closed with `verdict: "error"` and exit `1`.
-- **Unchanged verdicts:** `verdict`, `rule_ids`, `execution_outcome`, `seal`, `evidence_refs`, and `failures` match `enforce` mode verbatim. The summary marks `SHADOW` and `would-block` explicitly.
-- **Policy findings only:** only `verdict: "fail"` becomes a non-blocking advisory (`advisory: true`, `action_exit_code: 0`). Execution errors (`verdict: "error"`) and missing evidence (`verdict: "missing-evidence"`) always exit `1`.
-- **No false approval:** shadow mode never writes a `PASS` receipt, never advances `phase.json`, never approves a merge, and must never be configured as a required branch-protection check. Keep the check name distinct (for example `Orca PR Verify (shadow)` vs `Orca PR Verify (enforce)`).
+Shadow-mode trust boundary and guarantees:
+- **Workflow protection required:** the Action never reads `mode` from repository config or PR content (`orca/config.yaml`, `intent.md`, `.orca-mode`, etc.). However, on GitHub Actions, a `pull_request` workflow runs `.github/workflows/*.yml` from the pull request head. `check_identity` (`orca-verify:shadow` vs `orca-verify:enforce`) is **metadata**, not GitHub's required-check identity. Repository owners must protect `.github/workflows/` with `CODEOWNERS`, branch rulesets, or org-level required workflows so a pull request cannot change its own required check to `mode: shadow`.
+- **Invalid mode fails closed:** any `ORCA_MODE` other than `"enforce"` or `"shadow"` fails with `verdict: "error"`, `failure_kind: "execution-error"`, and exit `1`.
+- **Unchanged verdicts:** `verdict`, `rule_ids`, `execution_outcome`, `seal`, `evidence_refs`, and `failures` match `enforce` mode verbatim. The summary marks `[SHADOW]` or `[SHADOW · would-block]` explicitly.
+- **Policy failures only:** only validated assertion-failure policy findings (`verdict: "fail"` and `failure_kind: "policy"`) become non-blocking advisories (`advisory: true`, `action_exit_code: 0`). Inconclusive/compile/execution errors (`failure_kind: "execution-error"`), stale/forged/incomplete/coverage-only receipts (`failure_kind: "evidence-invalid"`), and missing evidence (`failure_kind: "missing-evidence"`) always exit `1`.
+- **No canonical PASS receipt:** in shadow mode, the Action restores any prior `.orca-verify.json` byte-for-byte (or removes a newly written `.orca-verify.json` if none existed before the run), so shadow mode never mints an approval-capable `PASS` receipt, never advances `phase.json`, and never approves a merge.
 
 To switch to enforcement after the trial, review the exported JSON results (`checked_revision`, `verdict`, `would_block`, `rule_ids`, `failures`), change `mode: shadow` to `mode: enforce` (or omit `mode`), rename the job/check to `Orca PR Verify (enforce)`, and require that check in branch protection rules.
 
