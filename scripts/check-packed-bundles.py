@@ -7,6 +7,8 @@ Require regular files; account only for npm's executable permission on declared 
 import hashlib
 import json
 import pathlib
+import posixpath
+import re
 import stat
 import sys
 import tarfile
@@ -95,6 +97,39 @@ def check(source, archive, installed):
         count += len(files)
         print(f"{name}: {len(files)} files match vendor paths, bytes and modes")
     print(f"Verified {count} bundled files in pack" + (" and fresh npm install" if installed else ""))
+    required_docs = ("docs/lightweight-quickstart.md", "USAGE.md")
+    for doc_path in required_docs:
+        if doc_path not in packed:
+            raise ValueError(f"missing packed doc: {doc_path}")
+        if installed is not None:
+            compare(packed[doc_path], installed_file(installed, doc_path), doc_path, "installed")
+    adapters = ("adapters/claude-code/CLAUDE.md", "adapters/codex/AGENTS.md")
+    with tarfile.open(archive, "r:gz") as tar:
+        for adapter in adapters:
+            if adapter not in packed:
+                raise ValueError(f"missing packed adapter: {adapter}")
+            adapter_text = tar.extractfile(f"package/{adapter}").read().decode("utf-8")
+            refs = []
+            for link, anchor in re.findall(r"\]\((\.\./\.\./[^)#]+)(?:#([^)]+))?\)", adapter_text):
+                refs.append((link, posixpath.normpath(posixpath.join(posixpath.dirname(adapter), link)), anchor))
+            for rel, anchor in re.findall(r"@gotako/orca/([A-Za-z0-9._/-]+)(?:#([A-Za-z0-9._-]+))?", adapter_text):
+                refs.append((f"@gotako/orca/{rel}", posixpath.normpath(rel), anchor))
+            for display, resolved, anchor in refs:
+                if resolved not in packed:
+                    raise ValueError(f"broken packed adapter link {display} -> {resolved}")
+                if installed is not None:
+                    installed_file(installed, resolved)
+                if anchor:
+                    target_text = tar.extractfile(f"package/{resolved}").read().decode("utf-8")
+                    slugs = set()
+                    for line in target_text.splitlines():
+                        heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+                        if heading:
+                            slug = re.sub(r"[^\w\s-]", "", heading.group(1).lower()).strip()
+                            slugs.add(re.sub(r"\s+", "-", slug))
+                    if anchor.lower() not in slugs:
+                        raise ValueError(f"broken packed adapter anchor {display}#{anchor}")
+    print("Verified packed docs and adapter references")
 
 
 if __name__ == "__main__":

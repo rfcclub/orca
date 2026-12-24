@@ -52,7 +52,15 @@ class PackedBundles(unittest.TestCase):
         self.installed_bundle.mkdir(parents=True)
         self.entries = [(self.prefix + k, data, mode | (0o111 if k == "cli.js" else 0))
                         for k, (data, mode) in self.files.items()]
-        self.entries += [("package/vendor/bundle-test.tgz", self.tgz.read_bytes(), 0o644)]
+        self.entries += [
+            ("package/vendor/bundle-test.tgz", self.tgz.read_bytes(), 0o644),
+            ("package/docs/lightweight-quickstart.md", b"# Lightweight quick start\n", 0o644),
+            ("package/USAGE.md", b"## Lightweight spec source\n", 0o644),
+            ("package/adapters/claude-code/CLAUDE.md",
+             b"`@gotako/orca/docs/lightweight-quickstart.md` `@gotako/orca/USAGE.md#lightweight-spec-source`\n", 0o644),
+            ("package/adapters/codex/AGENTS.md",
+             b"`@gotako/orca/docs/lightweight-quickstart.md` `@gotako/orca/USAGE.md#lightweight-spec-source`\n", 0o644),
+        ]
         for name, data, mode in self.entries:
             path = self.install / name.removeprefix("package/")
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,6 +123,24 @@ class PackedBundles(unittest.TestCase):
     def test_wrong_embedded_vendor(self):
         entries = [(p, b"wrong" if p.endswith(".tgz") else data, mode) for p, data, mode in self.entries]
         self.reject("embedded vendor mismatch", entries)
+
+    def test_missing_packed_doc(self):
+        entries = [row for row in self.entries if row[0] != "package/docs/lightweight-quickstart.md"]
+        self.reject("missing packed doc: docs/lightweight-quickstart.md", entries)
+
+    def test_missing_installed_doc(self):
+        (self.install / "docs/lightweight-quickstart.md").unlink()
+        self.reject("missing installed file: docs/lightweight-quickstart.md")
+
+    def test_broken_adapter_link(self):
+        entries = [(p, b"`@gotako/orca/docs/missing.md`\n" if p.endswith("/CLAUDE.md") else data, mode)
+                   for p, data, mode in self.entries]
+        self.reject("broken packed adapter link", entries)
+
+    def test_broken_adapter_anchor(self):
+        entries = [(p, b"`@gotako/orca/USAGE.md#missing-anchor`\n" if p.endswith("/AGENTS.md") else data, mode)
+                   for p, data, mode in self.entries]
+        self.reject("broken packed adapter anchor", entries)
 
 
 if __name__ == "__main__":

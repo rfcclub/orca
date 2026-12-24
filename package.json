@@ -42,6 +42,7 @@
     "skills/spec",
     "docs/property-seal.md",
     "docs/local-family-runtime.md",
+    "docs/lightweight-quickstart.md",
     "vendor/seal-gate-0.6.1.tgz",
     "vendor/seal-gate-0.6.1.sha256",
     "vendor/gotako-hammerhead-debug-0.5.0.tgz",

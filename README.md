@@ -85,7 +85,7 @@ high-risk, or long-lived changes. For one bounded behavior with independently
 testable criteria, opt in to the **lightweight workflow**: separate approved
 intent, one issue or local spec as the authoritative source, then the same RED
 and GREEN assertions replayed against the pre-change commit and final code.
-It does not require design or task files. See [Lightweight spec source](./USAGE.md#lightweight-spec-source).
+It does not require design or task files. See [Lightweight quick start](./docs/lightweight-quickstart.md) and [Lightweight spec source](./USAGE.md#lightweight-spec-source).
 
 ## Commands
 
