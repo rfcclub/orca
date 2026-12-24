@@ -207,11 +207,27 @@ switch (command) {
     process.exitCode = await cmdCheck(args);
     break;
   case 'gate-plan':
-    if (!args[0]) { console.error('Usage: orca gate-plan <name> [--llm [provider]]'); process.exit(1); }
+    if (!args[0]) {
+      console.error('Usage: orca gate-plan <name|plan.json> [--plan-format forge] [--parent-plan <file>] [--json] [--llm [provider]]');
+      process.exit(1);
+    }
     {
       const llmIdx = args.indexOf('--llm')
       const llm = llmIdx >= 0 ? (args[llmIdx + 1] && !args[llmIdx + 1].startsWith('-') ? args[llmIdx + 1] : '') : undefined
-      await cmdGatePlan(args[0], { llm })
+      const fmtIdx = args.indexOf('--plan-format')
+      const parentIdx = args.indexOf('--parent-plan')
+      if (fmtIdx >= 0 && (!args[fmtIdx + 1] || args[fmtIdx + 1].startsWith('-'))) {
+        console.error('Missing value for --plan-format (expected "forge").')
+        process.exit(2)
+      }
+      if (parentIdx >= 0 && (!args[parentIdx + 1] || args[parentIdx + 1].startsWith('-'))) {
+        console.error('Missing value for --parent-plan <file>.')
+        process.exit(2)
+      }
+      const planFormat = fmtIdx >= 0 ? args[fmtIdx + 1] : undefined
+      const parentPlan = parentIdx >= 0 ? args[parentIdx + 1] : undefined
+      const json = args.includes('--json')
+      await cmdGatePlan(args[0], { llm, planFormat, parentPlan, json })
     }
     break;
   case 'craft':
@@ -309,7 +325,7 @@ Harness commands:
   loop-watch             Poll local ready files (--once | --max-polls, --interval-ms)
                           --max-changes defaults to 1; same loop options apply
   self-check <name>       Scaffold self-check.md (claims, evidence, limitations)
-  gate-plan <name>        Run SEAL plan review with criteria locked from the approved intent [--llm [provider]]
+  gate-plan <name|plan>   Run SEAL plan review (openspec change folder, or --plan-format forge [--parent-plan <file>] [--json])
   gate-code <name>        Run SEAL gate on current diff [--skip-state-check] [--llm [provider]] [--formal <off|auto|required>]
   check                   Zero-folder issue-pr gate matching live PR workflows (base/HEAD diff, tests, gdp-wired, Seal)
                           [--issue owner/repo#n | --spec file] [--base ref] [--test-cmd "..."] [--build-cmd "..."]

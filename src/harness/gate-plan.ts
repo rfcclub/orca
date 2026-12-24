@@ -7,6 +7,114 @@ import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-s
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
 
 export class GatePlanError extends Error {}
+export class GatePlanInputError extends Error {}
+
+export interface ForgeGatePlanResult {
+  verdict: GateVerdict
+  plan_format: 'forge'
+  seal_plan_version: number | null
+  bound_artifact_sha256: string
+  bound_parent_sha256?: string
+  missing_fields: string[]
+  blocking_issues: Array<{ type: string; severity: string; evidence: string; rule_id?: string; criterion_ref?: string }>
+  non_blocking_issues: Array<{ type: string; severity: string; evidence: string; rule_id?: string; criterion_ref?: string }>
+  deterministic_findings: Array<{ type: string; severity: string; evidence: string; rule_id?: string; criterion_ref?: string }>
+  advisory_notes: string[]
+}
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined
+}
+
+/** Identifies which sealPlanVersion: 1 adapter fields are absent from a Forge plan payload. */
+export function detectMissingForgeAdapterFields(plan: unknown, parent?: unknown): string[] {
+  const missing: string[] = []
+  const p = asObject(plan)
+  const root = asObject(parent)
+  if (p?.sealPlanVersion !== 1) missing.push('sealPlanVersion: 1 (plan)')
+  if (root && root.sealPlanVersion !== 1) missing.push('sealPlanVersion: 1 (parent)')
+  if (root && !Array.isArray(p?.effects)) missing.push('effects (part plan)')
+  if (root && Array.isArray(p?.claims)) {
+    const outcomes = (p.claims as unknown[]).map(asObject).filter(c => c && (c.section === 'VERIFY' || c.section === 'FAILS'))
+    if (outcomes.length > 0 && outcomes.every(c => !Array.isArray(c!.covers))) {
+      missing.push('covers (child VERIFY/FAILS claims)')
+    }
+  }
+  if (root && Array.isArray(root.claims)) {
+    const preserves = (root.claims as unknown[]).map(asObject).filter(c => c && c.section === 'PRESERVE')
+    if (preserves.some(c => !asObject(c!.constraint))) {
+      missing.push('constraint (parent PRESERVE claims)')
+    }
+  }
+  return missing
+}
+
+function readJsonFile(path: string, label: string): { raw: string; parsed: unknown } {
+  if (!existsSync(path)) throw new GatePlanInputError(`${label} not found: ${path}`)
+  const raw = readFileSync(path, 'utf8')
+  try {
+    return { raw, parsed: JSON.parse(raw) }
+  } catch (err) {
+    throw new GatePlanInputError(`Invalid JSON in ${label} (${path}): ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+/** Evaluates a Forge plan JSON (and optional parent goal JSON) via Seal's structured Forge plan review. */
+export async function runForgeGatePlan(input: { planPath: string; parentPlanPath?: string }): Promise<ForgeGatePlanResult> {
+  const planFile = readJsonFile(input.planPath, 'plan')
+  const parentFile = input.parentPlanPath ? readJsonFile(input.parentPlanPath, 'parent plan') : undefined
+  const { reviewForgePlan } = await import('seal-gate')
+  let sealed: ReturnType<typeof reviewForgePlan>
+  try {
+    sealed = reviewForgePlan(planFile.parsed, parentFile?.parsed)
+  } catch (err) {
+    if (err instanceof TypeError) throw new GatePlanInputError(err.message)
+    throw err
+  }
+  const missingFields = detectMissingForgeAdapterFields(planFile.parsed, parentFile?.parsed)
+  const planObj = asObject(planFile.parsed)
+  const parentObj = asObject(parentFile?.parsed)
+  const hasV1 = planObj?.sealPlanVersion === 1 && (!parentFile || parentObj?.sealPlanVersion === 1)
+  const normalizedVerdict = normalizeGateVerdict(sealed.verdict)
+  // Fail closed: unknown verdicts map to BLOCK; native Forge JSON without sealPlanVersion: 1 can never return PASS or PASS_WITH_WARNINGS.
+  let verdict: GateVerdict = KNOWN_GATE_VERDICTS.has(normalizedVerdict)
+    ? (normalizedVerdict as GateVerdict)
+    : 'BLOCK'
+  const blocking = [...sealed.blocking_issues]
+  if (!hasV1 && (verdict === 'PASS' || verdict === 'PASS_WITH_WARNINGS')) {
+    verdict = 'REQUEST_REVIEWERS'
+    blocking.push({
+      type: 'AMBIGUITY',
+      severity: 'HIGH',
+      rule_id: 'FP008',
+      evidence: `Forge native JSON is missing version 1 Seal adapter fields: ${missingFields.join(', ')}.`,
+      is_blocking: true,
+      layer: 'L1',
+      source: 'core',
+    })
+  }
+  const advisoryNotes: string[] = []
+  if (!hasV1 || missingFields.length > 0) {
+    advisoryNotes.push(
+      `Missing sealPlanVersion: 1 adapter fields (${missingFields.join(', ')}). ` +
+      'Forge native PlanSpec does not emit these fields yet or include them in its signed digest (tracked in rfcclub/forge#468).',
+    )
+  }
+  return {
+    verdict,
+    plan_format: 'forge',
+    seal_plan_version: typeof planObj?.sealPlanVersion === 'number' ? planObj.sealPlanVersion : null,
+    bound_artifact_sha256: sha256String(planFile.raw),
+    ...(parentFile ? { bound_parent_sha256: sha256String(parentFile.raw) } : {}),
+    missing_fields: missingFields,
+    blocking_issues: blocking,
+    non_blocking_issues: sealed.non_blocking_issues,
+    deterministic_findings: sealed.deterministic_findings,
+    advisory_notes: advisoryNotes,
+  }
+}
 
 export interface LockedCriterion {
   id: string

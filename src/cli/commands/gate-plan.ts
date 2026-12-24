@@ -1,7 +1,55 @@
 import { getChangeDir, changeExists } from '../utils.js'
-import { runGatePlan, GatePlanError } from '../../harness/gate-plan.js'
+import { runGatePlan, runForgeGatePlan, GatePlanError, GatePlanInputError } from '../../harness/gate-plan.js'
 
-export async function cmdGatePlan(name: string, opts: { llm?: string } = {}): Promise<void> {
+export interface GatePlanCommandOptions {
+  llm?: string
+  planFormat?: string
+  parentPlan?: string
+  json?: boolean
+}
+
+export async function cmdGatePlan(name: string, opts: GatePlanCommandOptions = {}): Promise<void> {
+  if (opts.planFormat !== undefined && opts.planFormat !== 'forge') {
+    console.error(`✗  Invalid --plan-format "${opts.planFormat}" (expected "forge").`)
+    process.exit(2)
+  }
+  if (opts.parentPlan !== undefined && opts.planFormat !== 'forge') {
+    console.error('✗  --parent-plan requires --plan-format forge.')
+    process.exit(2)
+  }
+
+  if (opts.planFormat === 'forge') {
+    try {
+      const result = await runForgeGatePlan({ planPath: name, parentPlanPath: opts.parentPlan })
+      const ok = result.verdict === 'PASS' || result.verdict === 'PASS_WITH_WARNINGS'
+      if (opts.json) {
+        console.log(JSON.stringify(result, null, 2))
+      } else {
+        console.log(`\n${ok ? '✓' : '✗'}  Forge plan verdict: ${result.verdict}`)
+        console.log(`  Reviewed: ${name} (SHA256: ${result.bound_artifact_sha256.slice(0, 16)}...)`)
+        if (result.missing_fields.length > 0) {
+          console.log(`  Missing v1 adapter fields: ${result.missing_fields.join(', ')}`)
+        }
+        for (const issue of result.blocking_issues) {
+          console.log(`  [${issue.severity}] ${issue.rule_id ? `${issue.rule_id} ` : ''}${issue.type}: ${issue.evidence}`)
+        }
+        for (const note of result.advisory_notes) {
+          console.log(`  Note: ${note}`)
+        }
+      }
+      if (!ok) process.exit(1)
+      return
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (err instanceof GatePlanInputError) {
+        console.error(`✗  Invalid Forge plan input: ${msg}`)
+        process.exit(2)
+      }
+      console.error(`✗  Gate failed: ${msg}`)
+      process.exit(1)
+    }
+  }
+
   if (!changeExists(name)) {
     console.error(`✗  Change "${name}" not found.`)
     process.exit(1)
