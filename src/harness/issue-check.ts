@@ -506,7 +506,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
       type: 'SECURITY_RISK',
       severity: 'CRITICAL',
       rule_id: 'COLONY-ACTOR-REJECTED',
-      evidence: `--sisters-only refused identity "${colonyActor.actor || '(empty)'}" (${colonyActor.source}; requires host identity matching Colony sisters roster or ORCA_TRUSTED_ROSTER_PATH)`,
+      evidence: `--sisters-only refused identity "${colonyActor.actor || '(empty)'}" (${colonyActor.source}; set ORCA_ACTOR, AGENT_ID, or a variable listed in ORCA_ACTOR_ENV and point ORCA_TRUSTED_ROSTER_PATH to a host-owned roster YAML outside the checkout)`,
     })
   }
 

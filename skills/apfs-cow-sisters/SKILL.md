@@ -27,10 +27,14 @@ Shared internal workflow for Colony sisters working on `rfcclub/*` repositories 
    - Run `orca check` with dynamic profile escalation (`--profile auto` escalates stateful/auth diffs to `helium` rigor and runs `gdp-wired`).
 4. **Gate with `orca check` (zero-folder `issue-pr` gate):**
    ```bash
+   ORCA_ACTOR=alice \
+   ORCA_TRUSTED_ROSTER_PATH=/absolute/path/to/host-roster.yaml \
    orca check --sisters-only --profile auto --require-isolation \
      --spec issue.md --test-cmd "npm test" --build-cmd "npm run build"
    ```
-   - Uses `openspec/actors.yaml`, `.orca/sisters.json`, and the Colony sisters roster (`--sisters-only`).
+   - `--sisters-only` has no built-in identity list. Point `ORCA_TRUSTED_ROSTER_PATH` to a host-owned absolute YAML path outside the checkout (listing every allowed `agents` and `reviewers` login, including any harness aliases you use).
+   - Host identity precedence is `ORCA_ACTOR` > `AGENT_ID` > variables named in comma-separated `ORCA_ACTOR_ENV` (empty default).
+   - Repo-local `openspec/actors.yaml` and `.orca/sisters.json` are used in advisory mode only (without `--sisters-only`). See `docs/sisters-apfs-workflow.md` for the roster schema and migration example.
    - Adapts rigor (`carbon` fast-path on docs-only/trivial changes, `neon` balanced, `helium` strict + `gdp-wired` on stateful/auth code) while keeping all anti-confabulation gates active (no `0 tests ran`, no `.only()`, no filtered `--grep`/`-t`/`-k` runs).
 5. **PR, Merge & Cleanup:**
    - Open PR on the Colony branch (`agora-colony-bot` / sister identity, `--auto --squash`), cap review back-and-forth at `<= 2` rounds, and remove only your clone once merged:
