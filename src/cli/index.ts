@@ -30,6 +30,7 @@ import { cmdLoop, cmdLoopWatch } from './commands/loop.js';
 import { readFileSync } from 'node:fs';
 import { getChangeDir } from './utils.js';
 import { cmdCheckContract } from './commands/check-contract.js';
+import { cmdReport } from './commands/report.js';
 import { cmdCheck } from './commands/check.js';
 import { cmdVerifyReceipt } from './commands/verify-receipt.js';
 import { resolveSpecSource } from '../verify/spec-source.js';
@@ -39,7 +40,7 @@ const args = process.argv.slice(3);
 
 const KNOWN_COMMANDS = new Set([
   'loop', 'loop-watch', 'init', 'intent', 'phase', 'spec', 'design', 'plan', 'verify',
-  'check-contract', 'verify-receipt', 'spec-digest', 'record-red', 'property-probe',
+  'check-contract', 'report', 'verify-receipt', 'spec-digest', 'record-red', 'property-probe',
   'check-outcomes', 'review-outcome', 'archive', 'publish', 'show', 'status', 'adapt',
   'self-check', 'gate-code', 'check', 'gate-plan', 'craft', 'gate-pipeline', 'learn',
   'plan-json', 'task', 'issue', 'pr', 'gha', 'version',
@@ -105,6 +106,19 @@ switch (command) {
     }
     process.exitCode = cmdCheckContract(args[0], { json: args.includes('--json'), resolveGithub: args.includes('--resolve-github') });
     break;
+  case 'report': {
+    if (!args[0] || args[0].startsWith('-')) {
+      console.error('Usage: orca report <name> [--out <file>]');
+      process.exit(1);
+    }
+    const out = args.includes('--out') ? argumentValue(args, '--out') : undefined;
+    if (args.includes('--out') && !out) {
+      console.error('Usage: orca report <name> [--out <file>]');
+      process.exit(1);
+    }
+    process.exitCode = cmdReport(args[0], { out });
+    break;
+  }
   case 'verify-receipt': {
     const expectation = args.includes('--expect') ? argumentValue(args, '--expect') : undefined;
     if (!args[0] || args[0].startsWith('--') || !expectation) {
@@ -275,6 +289,8 @@ Workflow commands:
                           --runner-output: on failure, print the end of the runner's console (never saved)
   check-contract <name>   Read-only: list the change's obligations and every spec/mapping problem
                           [--json] [--resolve-github]; runs no tests and writes nothing
+  report <name>           Read-only: render a standalone offline HTML verification report
+                          [--out <file>] (defaults to orca/changes/<name>/report.html)
   verify-receipt <file>   Read-only: check a Seal agent-execution receipt against a trusted
                           expectation (--expect <expectation.json>) [--json]; exit 0 only if VERIFIED
                           --replay-policy <policy.json>: re-judge the recorded actions (audit only)
