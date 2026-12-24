@@ -4,9 +4,16 @@ Orca is a spec-driven design framework with TDD superpowers. This `CLAUDE.md` se
 
 ## Choose Standard or Lightweight
 
-Use the **Standard** workflow below for multi-step, cross-cutting, high-risk, or unclear changes (including any shared schema, permission, or contract edit). For one bounded, low-risk behavior with independently testable criteria, opt in to the existing **Lightweight** workflow instead of writing `proposal.md`, `design.md`, and `tasks.md`. See [docs/lightweight-quickstart.md](../../docs/lightweight-quickstart.md) (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics) and [USAGE.md](../../USAGE.md#lightweight-spec-source). Escalate to Standard if evidence expands scope, and never auto-downgrade an active Standard change.
+Use the **Standard** workflow below for multi-step, cross-cutting, high-risk, or unclear changes (including any shared schema, permission, or contract edit). For one bounded, low-risk behavior with independently testable criteria, opt in to the existing **Lightweight** workflow only after the **reviewer** answers yes to all three eligibility checks in [docs/lightweight-quickstart.md](../../docs/lightweight-quickstart.md) (not merely an agent's own low-risk assessment). See [docs/lightweight-quickstart.md](../../docs/lightweight-quickstart.md) (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics) and [USAGE.md](../../USAGE.md#lightweight-spec-source). Escalate to Standard if evidence expands scope, and never auto-downgrade an active Standard change.
 
-## Workflow Commands
+Minimal Lightweight flow (skip `proposal.md`, `design.md`, and `tasks.md`; do not mix Standard artifacts):
+1. Keep `intent.md` and one criteria source (`local:spec.md` or `github:owner/repo#n`) with `- AC-1: WHEN ... THEN ...` lines under `## Acceptance Criteria`.
+2. Run `orca spec-digest <name> <source>`; the reviewer records `Status: APPROVED`, `Spec Source:`, and `Spec SHA-256:` under `## Intent Approval`.
+3. Map each `AC-*` ID in `.traceability.yaml` to a real test assertion and run `orca record-red <name>` before implementing.
+4. Implement, then run `orca verify <name> --base <pre-change-commit>`, `orca self-check <name>`, `orca gate-code <name>` (staged diff before committing), and `orca gate-pipeline`.
+5. Archiving a Lightweight change revalidates the receipt and does not promote the spec into living specs (`orca/specs/`).
+
+## Workflow Commands (Standard)
 
 Claude Code commands (slash commands in chat):
 
@@ -37,9 +44,9 @@ Available skills:
 ## TDD Enforcement Rules
 
 - **Iron Law:** No production code without a failing test first. If code exists without a test → delete the code, write the test first.
-- **RED/GREEN/REFACTOR cycle** per requirement.
-- **Traceability:** Every test must reference a spec scenario ID (`SC-001`).
-- **Coverage gate:** All SHALL/MUST scenarios must have passing tests before archive.
+- **RED/GREEN/REFACTOR cycle** per requirement or criterion.
+- **Traceability:** Standard tests map to spec scenario IDs (`SC-001`); Lightweight tests map to `AC-*` criterion IDs in `.traceability.yaml`.
+- **Coverage gate:** Standard requires all SHALL/MUST scenarios passing before archive; Lightweight requires executable RED/GREEN replay against `--base` (`orca verify <name> --base <commit>`). Archiving a Lightweight change does not merge specs into `orca/specs/`.
 
 ## Project Structure
 
@@ -75,5 +82,6 @@ orca/                     # config + workflow
 
 1. Run `bash adapters/claude-code/generate-skills.sh` to install skills
 2. Ensure `orca/config.yaml` exists (or create with defaults)
-3. Use `/lk:brainstorm` to start a new feature
-4. Follow the workflow: brainstorm → spec → design → plan → apply → verify → archive
+3. Choose the mode above:
+   - **Standard:** use `/lk:brainstorm` and follow brainstorm → spec → design → plan → apply → verify → archive
+   - **Lightweight (reviewer-approved opt-in):** follow the minimal `spec-digest` → `record-red` → `verify --base` → `self-check` → `gate-code` → `gate-pipeline` flow above (no `proposal.md`, `design.md`, `tasks.md`, or living-spec merge)

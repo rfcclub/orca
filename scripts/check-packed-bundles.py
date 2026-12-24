@@ -7,6 +7,8 @@ Require regular files; account only for npm's executable permission on declared 
 import hashlib
 import json
 import pathlib
+import posixpath
+import re
 import stat
 import sys
 import tarfile
@@ -95,6 +97,24 @@ def check(source, archive, installed):
         count += len(files)
         print(f"{name}: {len(files)} files match vendor paths, bytes and modes")
     print(f"Verified {count} bundled files in pack" + (" and fresh npm install" if installed else ""))
+    required_docs = ("docs/lightweight-quickstart.md", "USAGE.md")
+    for doc_path in required_docs:
+        if doc_path not in packed:
+            raise ValueError(f"missing packed doc: {doc_path}")
+        if installed is not None:
+            compare(packed[doc_path], installed_file(installed, doc_path), doc_path, "installed")
+    claude_adapter = "adapters/claude-code/CLAUDE.md"
+    if claude_adapter not in packed:
+        raise ValueError(f"missing packed adapter: {claude_adapter}")
+    with tarfile.open(archive, "r:gz") as tar:
+        adapter_text = tar.extractfile(f"package/{claude_adapter}").read().decode("utf-8")
+    for link in re.findall(r"\]\((\.\./\.\./[^)#]+)", adapter_text):
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(claude_adapter), link))
+        if resolved not in packed:
+            raise ValueError(f"broken packed adapter link {link} -> {resolved}")
+        if installed is not None:
+            installed_file(installed, resolved)
+    print("Verified packed docs and adapter relative links")
 
 
 if __name__ == "__main__":
