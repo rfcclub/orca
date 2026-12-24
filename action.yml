@@ -1,0 +1,97 @@
+name: 'Orca Verify Change'
+description: 'Run executable Orca verification for an approved change on a pull request and emit a check summary and JSON result.'
+author: 'Orca'
+
+inputs:
+  change:
+    description: 'Orca change ID to verify (e.g. my-change).'
+    required: true
+  orca-version:
+    description: 'Pinned Orca GitHub Release version to download and verify (npm publishing is off).'
+    required: false
+    default: '1.7.1'
+  orca-sha256:
+    description: 'Optional pinned SHA-256 of gotako-orca-<orca-version>.tgz. Defaults to the v1.7.1 release digest when orca-version is 1.7.1; verified alongside the release .sha256 sidecar.'
+    required: false
+    default: ''
+  orca-cmd:
+    description: 'Optional pre-installed Orca executable path (skips GitHub Release download/install when set).'
+    required: false
+    default: ''
+  orca-cli-entry:
+    description: 'Optional CLI script path passed as the first argument to orca-cmd (e.g. dist/cli/index.js when orca-cmd is node).'
+    required: false
+    default: ''
+  base:
+    description: 'Optional pre-change commit SHA/ref passed as --base for Lightweight RED/GREEN replay.'
+    required: false
+    default: ''
+  node-version:
+    description: 'Node.js version to configure when setup-node is true.'
+    required: false
+    default: '22.23.0'
+  setup-node:
+    description: 'Whether to run actions/setup-node@v4 inside this action.'
+    required: false
+    default: 'true'
+  working-directory:
+    description: 'Path to the consuming repository root.'
+    required: false
+    default: '.'
+  result-path:
+    description: 'Output path for the machine-readable JSON result. Defaults to a file under runner.temp (outside the repository).'
+    required: false
+    default: ''
+
+outputs:
+  verdict:
+    description: 'Verification verdict: pass, fail, missing-evidence, or error.'
+    value: ${{ steps.run-verify.outputs.verdict }}
+  result-path:
+    description: 'Path to the machine-readable JSON result file.'
+    value: ${{ steps.run-verify.outputs.result-path }}
+  checked-revision:
+    description: 'Checked Git HEAD commit SHA (or unavailable).'
+    value: ${{ steps.run-verify.outputs.checked-revision }}
+  change:
+    description: 'Verified Orca change ID.'
+    value: ${{ steps.run-verify.outputs.change }}
+  seal-verdict:
+    description: 'Effective Seal code verdict when present under .harness/gate-verdicts/, otherwise none.'
+    value: ${{ steps.run-verify.outputs.seal-verdict }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Node.js
+      if: inputs.setup-node == 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Install checksum-verified Orca release tarball outside the repository
+      id: install-orca
+      if: inputs.orca-cmd == ''
+      shell: bash
+      env:
+        ORCA_VERSION: ${{ inputs.orca-version }}
+        ORCA_SHA256: ${{ inputs.orca-sha256 != '' && inputs.orca-sha256 || (inputs.orca-version == '1.7.1' && '78951e403d2355fa256dca105201f3d38d9bfa6831ae269193010cd12ad1c30f' || '') }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        node "$ACTION_PATH/scripts/ci-install-orca.mjs"
+
+    - name: Run executable Orca verification
+      id: run-verify
+      shell: bash
+      env:
+        ORCA_CHANGE: ${{ inputs.change }}
+        ORCA_BASE: ${{ inputs.base }}
+        ORCA_WORKDIR: ${{ inputs.working-directory }}
+        ORCA_RESULT_PATH: ${{ inputs.result-path }}
+        ORCA_CMD: ${{ inputs.orca-cmd != '' && inputs.orca-cmd || steps.install-orca.outputs.cmd }}
+        ORCA_CLI_ENTRY: ${{ inputs.orca-cli-entry }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        node "$ACTION_PATH/scripts/ci-verify-action.mjs"
