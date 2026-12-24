@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -164,12 +165,68 @@ describe('orca gate-plan --plan-format forge (#100)', () => {
     expect(JSON.parse(badFails.stdout).blocking_issues.some((i: { rule_id?: string }) => i.rule_id === 'FP009')).toBe(true)
   })
 
-  it('exits 2 on invalid --plan-format, stray --parent-plan, or malformed JSON', () => {
+  it('exits 2 on invalid --plan-format, stray --parent-plan, --llm with forge, or malformed JSON', () => {
     const dir = makeDir()
     const badJson = join(dir, 'bad.json')
+    const validGoal = join(dir, 'goal.json')
     writeFileSync(badJson, '{not-json')
+    writeFileSync(validGoal, JSON.stringify(goalV1))
     expect(spawnSync(process.execPath, [cliEntry, 'gate-plan', badJson, '--plan-format', 'unknown'], { encoding: 'utf8' }).status).toBe(2)
     expect(spawnSync(process.execPath, [cliEntry, 'gate-plan', 'demo', '--parent-plan', badJson], { encoding: 'utf8' }).status).toBe(2)
     expect(spawnSync(process.execPath, [cliEntry, 'gate-plan', badJson, '--plan-format', 'forge'], { encoding: 'utf8' }).status).toBe(2)
+    const llmRes = spawnSync(process.execPath, [cliEntry, 'gate-plan', validGoal, '--plan-format', 'forge', '--llm'], { encoding: 'utf8' })
+    expect(llmRes.status).toBe(2)
+    expect(llmRes.stderr).toContain('--llm')
+  })
+
+  it('rejects invalid UTF-8 bytes in plan or parent with exit 2 and binds exact raw file SHA-256 for valid Unicode', () => {
+    const dir = makeDir()
+    const badBytes = Buffer.concat([
+      Buffer.from('{"sealPlanVersion":1,"goalId":"g1","feature":"'),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('","claims":[]}'),
+    ])
+    const validGoalBytes = Buffer.from(JSON.stringify({ ...goalV1, feature: 'Export CSV — café 日本語' }), 'utf8')
+    const validPartBytes = Buffer.from(JSON.stringify({ ...partV1Pass, feature: 'Part — résumé 漢字' }), 'utf8')
+    const badPlanPath = join(dir, 'bad-utf8-plan.json')
+    const badParentPath = join(dir, 'bad-utf8-parent.json')
+    const goalPath = join(dir, 'unicode-goal.json')
+    const partPath = join(dir, 'unicode-part.json')
+    writeFileSync(badPlanPath, badBytes)
+    writeFileSync(badParentPath, badBytes)
+    writeFileSync(goalPath, validGoalBytes)
+    writeFileSync(partPath, validPartBytes)
+
+    const badPlanRes = spawnSync(process.execPath, [cliEntry, 'gate-plan', badPlanPath, '--plan-format', 'forge'], { encoding: 'utf8' })
+    expect(badPlanRes.status).toBe(2)
+    expect(badPlanRes.stderr).toContain('Invalid UTF-8')
+
+    const badParentRes = spawnSync(process.execPath, [cliEntry, 'gate-plan', partPath, '--plan-format', 'forge', '--parent-plan', badParentPath], { encoding: 'utf8' })
+    expect(badParentRes.status).toBe(2)
+    expect(badParentRes.stderr).toContain('Invalid UTF-8')
+
+    const okRes = spawnSync(process.execPath, [cliEntry, 'gate-plan', partPath, '--plan-format', 'forge', '--parent-plan', goalPath, '--json'], { encoding: 'utf8' })
+    expect(okRes.status).toBe(0)
+    const out = JSON.parse(okRes.stdout)
+    expect(out.bound_artifact_sha256).toBe(createHash('sha256').update(validPartBytes).digest('hex'))
+    expect(out.bound_parent_sha256).toBe(createHash('sha256').update(validGoalBytes).digest('hex'))
+  })
+
+  it('prints non-blocking warning rule IDs and evidence in non-JSON output for PASS_WITH_WARNINGS', () => {
+    const dir = makeDir()
+    const warnGoalPath = join(dir, 'warn-goal.json')
+    writeFileSync(warnGoalPath, JSON.stringify({
+      sealPlanVersion: 1,
+      goalId: 'g-warn',
+      feature: 'Goal with unverifiable claim',
+      claims: [
+        { id: 'v1', section: 'VERIFY', text: 'output looks tidy', task: 't1', checks: [] },
+      ],
+    }))
+    const res = spawnSync(process.execPath, [cliEntry, 'gate-plan', warnGoalPath, '--plan-format', 'forge'], { encoding: 'utf8' })
+    expect(res.status).toBe(0)
+    expect(res.stdout).toContain('PASS_WITH_WARNINGS')
+    expect(res.stdout).toMatch(/FP00[45]/)
+    expect(res.stdout).toContain('warning/')
   })
 })

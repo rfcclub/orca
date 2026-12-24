@@ -1,5 +1,6 @@
 import { getChangeDir, changeExists } from '../utils.js'
-import { runGatePlan, runForgeGatePlan, GatePlanError, GatePlanInputError } from '../../harness/gate-plan.js'
+import { runGatePlan, runForgeGatePlan, forgeVerdictToCode, GatePlanError, GatePlanInputError } from '../../harness/gate-plan.js'
+import { forgeGateExitCode } from '../../harness/forge-gate-decision.js'
 
 export interface GatePlanCommandOptions {
   llm?: string
@@ -19,9 +20,14 @@ export async function cmdGatePlan(name: string, opts: GatePlanCommandOptions = {
   }
 
   if (opts.planFormat === 'forge') {
+    if (opts.llm !== undefined) {
+      console.error('✗  --llm is not supported with --plan-format forge.')
+      process.exit(2)
+    }
     try {
       const result = await runForgeGatePlan({ planPath: name, parentPlanPath: opts.parentPlan })
-      const ok = result.verdict === 'PASS' || result.verdict === 'PASS_WITH_WARNINGS'
+      const exitCode = forgeGateExitCode(forgeVerdictToCode(result.verdict))
+      const ok = exitCode === 0
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2))
       } else {
@@ -33,11 +39,14 @@ export async function cmdGatePlan(name: string, opts: GatePlanCommandOptions = {
         for (const issue of result.blocking_issues) {
           console.log(`  [${issue.severity}] ${issue.rule_id ? `${issue.rule_id} ` : ''}${issue.type}: ${issue.evidence}`)
         }
+        for (const issue of result.non_blocking_issues) {
+          console.log(`  [warning/${issue.severity}] ${issue.rule_id ? `${issue.rule_id} ` : ''}${issue.type}: ${issue.evidence}`)
+        }
         for (const note of result.advisory_notes) {
           console.log(`  Note: ${note}`)
         }
       }
-      if (!ok) process.exit(1)
+      if (exitCode !== 0) process.exit(exitCode)
       return
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)

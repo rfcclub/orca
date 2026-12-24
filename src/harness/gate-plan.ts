@@ -1,7 +1,9 @@
+import { createHash } from 'crypto'
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { sha256String } from './phase-json.js'
 import { GATE_VERDICTS, normalizeGateVerdict, type GateVerdict, type PlanJson } from './types.js'
+import { decideForgeGateVerdict } from './forge-gate-decision.js'
 import { validatePlanGraph } from './plan-graph.js'
 import { readApprovedSpecSource, type SpecSourceBinding } from '../verify/spec-source.js'
 import { BUG_APPROVAL_EXEMPT_STATUS, BUG_INTENT_PREAMBLE } from '../issue/folder.js'
@@ -51,11 +53,26 @@ export function detectMissingForgeAdapterFields(plan: unknown, parent?: unknown)
   return missing
 }
 
-function readJsonFile(path: string, label: string): { raw: string; parsed: unknown } {
+const CODE_TO_GATE_VERDICT: readonly GateVerdict[] = ['PASS', 'PASS_WITH_WARNINGS', 'REVISE', 'REQUEST_REVIEWERS', 'BLOCK']
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true })
+
+/** Maps a normalized GateVerdict to its integer code; unknown names return -1 (fails closed to BLOCK). */
+export function forgeVerdictToCode(verdict: string): number {
+  return CODE_TO_GATE_VERDICT.indexOf(verdict as GateVerdict)
+}
+
+function readJsonFile(path: string, label: string): { sha256: string; parsed: unknown } {
   if (!existsSync(path)) throw new GatePlanInputError(`${label} not found: ${path}`)
-  const raw = readFileSync(path, 'utf8')
+  const bytes = readFileSync(path)
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  let text: string
   try {
-    return { raw, parsed: JSON.parse(raw) }
+    text = STRICT_UTF8.decode(bytes)
+  } catch (err) {
+    throw new GatePlanInputError(`Invalid UTF-8 in ${label} (${path}): ${err instanceof Error ? err.message : String(err)}`)
+  }
+  try {
+    return { sha256, parsed: JSON.parse(text) }
   } catch (err) {
     throw new GatePlanInputError(`Invalid JSON in ${label} (${path}): ${err instanceof Error ? err.message : String(err)}`)
   }
@@ -78,13 +95,12 @@ export async function runForgeGatePlan(input: { planPath: string; parentPlanPath
   const parentObj = asObject(parentFile?.parsed)
   const hasV1 = planObj?.sealPlanVersion === 1 && (!parentFile || parentObj?.sealPlanVersion === 1)
   const normalizedVerdict = normalizeGateVerdict(sealed.verdict)
-  // Fail closed: unknown verdicts map to BLOCK; native Forge JSON without sealPlanVersion: 1 can never return PASS or PASS_WITH_WARNINGS.
-  let verdict: GateVerdict = KNOWN_GATE_VERDICTS.has(normalizedVerdict)
-    ? (normalizedVerdict as GateVerdict)
-    : 'BLOCK'
+  const sealCode = forgeVerdictToCode(normalizedVerdict)
+  // Proven in forge-gate-decision.ts: unknown -> BLOCK (4); missing v1 escalates PASS/PASS_WITH_WARNINGS -> REQUEST_REVIEWERS (3).
+  const finalCode = decideForgeGateVerdict(sealCode, hasV1 ? 1 : 0)
+  const verdict: GateVerdict = CODE_TO_GATE_VERDICT[finalCode] ?? 'BLOCK'
   const blocking = [...sealed.blocking_issues]
-  if (!hasV1 && (verdict === 'PASS' || verdict === 'PASS_WITH_WARNINGS')) {
-    verdict = 'REQUEST_REVIEWERS'
+  if (!hasV1 && (sealCode === 0 || sealCode === 1)) {
     blocking.push({
       type: 'AMBIGUITY',
       severity: 'HIGH',
@@ -106,8 +122,8 @@ export async function runForgeGatePlan(input: { planPath: string; parentPlanPath
     verdict,
     plan_format: 'forge',
     seal_plan_version: typeof planObj?.sealPlanVersion === 'number' ? planObj.sealPlanVersion : null,
-    bound_artifact_sha256: sha256String(planFile.raw),
-    ...(parentFile ? { bound_parent_sha256: sha256String(parentFile.raw) } : {}),
+    bound_artifact_sha256: planFile.sha256,
+    ...(parentFile ? { bound_parent_sha256: parentFile.sha256 } : {}),
     missing_fields: missingFields,
     blocking_issues: blocking,
     non_blocking_issues: sealed.non_blocking_issues,
