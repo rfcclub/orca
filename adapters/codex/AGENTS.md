@@ -2,7 +2,11 @@
 
 ## Overview
 
-Orca is a spec-driven design framework with TDD enforcement. Follow the workflow phases in order.
+Orca is a spec-driven design framework with TDD enforcement. Follow the workflow phases required for the chosen mode.
+
+## Choose Standard or Lightweight
+
+Use **Standard** (all phases below) for multi-step, cross-cutting, high-risk, or unclear changes, including any edit to stored schemas, permissions, or shared contracts. For one bounded, low-risk behavior with independently testable criteria, opt in to **Lightweight** instead of creating `proposal.md`, `design.md`, and `tasks.md`. See `docs/lightweight-quickstart.md` (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics) and `USAGE.md#lightweight-spec-source`. Load optional planning, debugging, and subagent skills only when needed. Escalate to Standard if scope expands; never auto-downgrade active Standard work.
 
 ## Workflow
 

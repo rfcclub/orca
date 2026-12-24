@@ -2,6 +2,10 @@
 
 Orca is a spec-driven design framework with TDD superpowers. This `CLAUDE.md` sets project-level instructions for Claude Code.
 
+## Choose Standard or Lightweight
+
+Use the **Standard** workflow below for multi-step, cross-cutting, high-risk, or unclear changes (including any shared schema, permission, or contract edit). For one bounded, low-risk behavior with independently testable criteria, opt in to the existing **Lightweight** workflow instead of writing `proposal.md`, `design.md`, and `tasks.md`. See [docs/lightweight-quickstart.md](../../docs/lightweight-quickstart.md) (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics) and [USAGE.md](../../USAGE.md#lightweight-spec-source). Escalate to Standard if evidence expands scope, and never auto-downgrade an active Standard change.
+
 ## Workflow Commands
 
 Claude Code commands (slash commands in chat):
