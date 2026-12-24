@@ -125,6 +125,20 @@ Shadow-mode trust boundary and guarantees:
 
 To switch to enforcement after the trial, review the exported JSON results (`checked_revision`, `verdict`, `would_block`, `rule_ids`, `failures`), change `mode: shadow` to `mode: enforce` (or omit `mode`), rename the job/check to `Orca PR Verify (enforce)`, and require that check in branch protection rules.
 
+### Required-check deployment checklist
+
+A required check name alone is insufficient: a PR can edit its own `pull_request` workflow, retain the expected job name, and switch the Action to shadow mode. The resulting advisory exit code can satisfy GitHub's check even when assertions are RED.
+
+Before relying on the enforce check, a repository administrator should choose and verify an owner-controlled workflow policy:
+
+- For a repository-local workflow, protect `.github/workflows/**` and the ownership policy itself with a trusted CODEOWNERS team and required code-owner approval. Require fresh approval after relevant pushes, and restrict bypass privileges. Protect any caller or reusable workflow that controls the mode, change selection or test command.
+- Where available, use an organization or enterprise ruleset with a required workflow sourced from a protected default branch. Pin the Orca Action to an immutable commit SHA and use enforce mode in that trusted workflow. A distinct shadow job can remain advisory.
+- If evaluating `pull_request_target`, use it only for trusted-base policy checks. Do not build, install from, or execute PR-head code in a privileged context with secrets or write permissions. Run untrusted tests separately with read-only permissions and without secrets; bind any evidence to the exact candidate revision.
+
+Validate the policy on a disposable test repository before enabling it for production: submit a PR with a failing assertion and a change from enforce to shadow under the same check name. The required enforcement path must remain blocked, or merging must require trusted workflow-owner approval. Repeat with an unchanged workflow and a passing assertion to establish the positive control. Inspect the actual required-check source and branch policy in addition to the Action's JSON result.
+
+The shadow workspace does not isolate dependency caches because `node_modules` is shared. Use an isolated disposable runner/cache when test code is untrusted or cache mutations must be contained.
+
 ## Separate features
 
 - Offline HTML report rendering (`orca report`, see `docs/html-report.md`) is separate from this verification Action.

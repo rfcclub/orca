@@ -1,0 +1,4 @@
+scenarios:
+  - scenario: workflow-owner-guidance-required-check-enforcement
+    test: tests/ci/trusted-workflow-docs.test.ts
+    assertion: documents trusted enforce workflow controls and acceptance probe
