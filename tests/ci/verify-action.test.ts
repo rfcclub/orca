@@ -552,7 +552,8 @@ describe('reusable GitHub Action (#94)', () => {
     const passShdSummary = readFileSync(join(passRepo.outDir, 'pass-shd.md'), 'utf8');
     expect(passShdSummary).toContain('[SHADOW]');
     expect(passShdSummary).toContain('Observed PASS without minting or modifying');
-    expect(passShdSummary).not.toContain('Policy failures emit');
+    expect(passShdSummary).not.toContain('Validated policy failure emitted');
+    expect(passShdSummary).not.toContain('SHADOW mode (fail-closed)');
 
     // Enforce creates a canonical receipt; a subsequent shadow GREEN preserves it byte-for-byte.
     const passEnf = runAction({
@@ -578,6 +579,51 @@ describe('reusable GitHub Action (#94)', () => {
     expect(passShdJ.evidence_refs.tree_sha256).toBe(passEnfJ.evidence_refs.tree_sha256);
     expect(passShdJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(passEnfJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
+
+    // 1b. Directory-alias symlink escaping the disposable copy fails closed without writing the original receipt.
+    const aliasBase = mkdtempSync(join(tmpdir(), 'orca-alias-target-'));
+    dirs.push(aliasBase);
+    const aliasOrcaTarget = join(aliasBase, 'orca-config');
+    const aliasChangeDir = join(aliasOrcaTarget, 'changes', 'demo');
+    mkdirSync(aliasChangeDir, { recursive: true });
+    writeFileSync(join(aliasChangeDir, '.traceability.yaml'), readFileSync(join(passRepo.changeDir, '.traceability.yaml')));
+    mkdirSync(join(aliasChangeDir, 'specs'), { recursive: true });
+    writeFileSync(join(aliasChangeDir, 'specs', 'spec.md'), '# demo\n');
+    const aliasRepo = makeConsumerRepo('expect(2 + 2).toBe(4);');
+    rmSync(join(aliasRepo.root, 'orca'), { recursive: true, force: true });
+    symlinkSync(aliasOrcaTarget, join(aliasRepo.root, 'orca'));
+    const aliasReceipt = join(aliasChangeDir, '.orca-verify.json');
+    const aliasShd = runAction({
+      ORCA_WORKDIR: aliasRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_RESULT_PATH: join(aliasRepo.outDir, 'alias-shd.json'),
+    });
+    expect(aliasShd.status).toBe(1);
+    const aliasShdJ = JSON.parse(readFileSync(join(aliasRepo.outDir, 'alias-shd.json'), 'utf8'));
+    expect(aliasShdJ.verdict).toBe('error');
+    expect(aliasShdJ.failure_kind).toBe('execution-error');
+    expect(aliasShdJ.advisory).toBe(false);
+    expect(aliasShdJ.failures.join(' ')).toContain('escapes disposable copy via symlink');
+    expect(existsSync(aliasReceipt)).toBe(false);
+
+    // 1c. Dangling receipt symlink pointing outside the disposable copy also fails closed.
+    const danglingRepo = makeConsumerRepo('expect(2 + 2).toBe(4);');
+    const danglingTarget = join(aliasBase, 'never-created.orca-verify.json');
+    symlinkSync(danglingTarget, join(danglingRepo.changeDir, '.orca-verify.json'));
+    const danglingShd = runAction({
+      ORCA_WORKDIR: danglingRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_RESULT_PATH: join(danglingRepo.outDir, 'dangling-shd.json'),
+    });
+    expect(danglingShd.status).toBe(1);
+    const danglingShdJ = JSON.parse(readFileSync(join(danglingRepo.outDir, 'dangling-shd.json'), 'utf8'));
+    expect(danglingShdJ.verdict).toBe('error');
+    expect(danglingShdJ.failure_kind).toBe('execution-error');
+    expect(danglingShdJ.advisory).toBe(false);
+    expect(danglingShdJ.failures.join(' ')).toContain('dangling symlink');
+    expect(existsSync(danglingTarget)).toBe(false);
 
     // 2. Blocking policy fixture (validated RED assertion + Seal BLOCK with rule_id): shadow exits 0 advisory while preserving verdict/rule_ids.
     const failRepo = makeConsumerRepo('expect(1).toBe(2);');

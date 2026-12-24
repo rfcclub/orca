@@ -458,6 +458,37 @@ function renderSummary(result) {
   return lines.join('\n') + '\n';
 }
 
+function assertPathInsideShadow(shadowDir, relPath) {
+  if (!relPath || isAbsolute(relPath) || relPath.startsWith('..')) {
+    throw new Error(`Shadow workspace path escapes disposable copy: ${relPath}`);
+  }
+  const realShadow = realpathSync(shadowDir);
+  const parts = relPath.split(/[\\/]/).filter(Boolean);
+  let cur = realShadow;
+  for (const part of parts) {
+    cur = join(cur, part);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      let targetReal;
+      try {
+        targetReal = realpathSync(cur);
+      } catch {
+        throw new Error(`Shadow workspace path contains dangling symlink: ${relPath}`);
+      }
+      const relTarget = relative(realShadow, targetReal);
+      if (relTarget.startsWith('..') || isAbsolute(relTarget)) {
+        throw new Error(`Shadow workspace path escapes disposable copy via symlink: ${relPath}`);
+      }
+    }
+  }
+}
+
 function createShadowWorkspace(workdir, tempRoot) {
   const shadowDir = mkdtempSync(join(tempRoot, 'orca-shadow-ws-'));
   const realWorkdir = realpathSync(workdir);
@@ -604,10 +635,15 @@ export async function runCiVerifyAction(env = process.env) {
   let receiptReadError = null;
   try {
     if (mode === 'shadow') {
-      // Never write to the original workspace in shadow mode, not even transiently.
+      // Never write canonical receipts to the original workspace in shadow mode, not even transiently.
+      const relChange = relative(workdir, changeDir);
       shadowDir = createShadowWorkspace(workdir, tempRoot);
+      assertPathInsideShadow(shadowDir, relChange);
+      assertPathInsideShadow(shadowDir, join(relChange, '.orca-verify.json'));
+      assertPathInsideShadow(shadowDir, join(relChange, 'phase.json'));
+      assertPathInsideShadow(shadowDir, join(relChange, '.harness'));
       execRoot = shadowDir;
-      execChangeDir = join(shadowDir, relative(workdir, changeDir));
+      execChangeDir = join(shadowDir, relChange);
       execReceiptPath = join(execChangeDir, '.orca-verify.json');
     }
     run = spawnSync(orcaCmd, cmdArgs, {
@@ -645,6 +681,11 @@ export async function runCiVerifyAction(env = process.env) {
         }
       }
     }
+  } catch (err) {
+    result.verdict = 'error';
+    result.failure_kind = 'execution-error';
+    result.failures.push(`Shadow workspace isolation failed: ${(err instanceof Error ? err.message : String(err))}`);
+    return finish();
   } finally {
     if (shadowDir) {
       rmSync(shadowDir, { recursive: true, force: true });
