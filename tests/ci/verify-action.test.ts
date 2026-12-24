@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stringify as toYaml } from 'yaml';
@@ -525,9 +525,13 @@ describe('reusable GitHub Action (#94)', () => {
       }
     }
 
-    // 1. Passing fixture: shadow observes PASS without minting a canonical receipt (empty workspace).
+    // 1. Passing fixture: shadow runs in an isolated workspace so .orca-verify.json NEVER appears even transiently.
     const passRepo = makeConsumerRepo('expect(2 + 2).toBe(4);');
     const passReceiptPath = join(passRepo.changeDir, '.orca-verify.json');
+    const seenReceiptEvents: string[] = [];
+    const watcher = watch(passRepo.changeDir, (_ev, filename) => {
+      if (filename === '.orca-verify.json') seenReceiptEvents.push(String(_ev));
+    });
     const passShd = runAction({
       ORCA_WORKDIR: passRepo.root,
       ORCA_CHANGE: 'demo',
@@ -535,7 +539,9 @@ describe('reusable GitHub Action (#94)', () => {
       ORCA_RESULT_PATH: join(passRepo.outDir, 'pass-shd.json'),
       GITHUB_STEP_SUMMARY: join(passRepo.outDir, 'pass-shd.md'),
     });
+    watcher.close();
     expect(passShd.status).toBe(0);
+    expect(seenReceiptEvents).toEqual([]);
     expect(existsSync(passReceiptPath)).toBe(false);
     const passShdJ = JSON.parse(readFileSync(join(passRepo.outDir, 'pass-shd.json'), 'utf8'));
     expect(passShdJ.mode).toBe('shadow');
@@ -665,7 +671,7 @@ describe('reusable GitHub Action (#94)', () => {
     const covScript = join(passRepo.outDir, 'cov.mjs');
     writeFileSync(covScript, [
       "import { writeFileSync } from 'node:fs';",
-      `writeFileSync(${JSON.stringify(passReceiptPath)}, JSON.stringify({ version: 1, mode: 'coverage-only', passed: true }));`,
+      "writeFileSync('orca/changes/demo/.orca-verify.json', JSON.stringify({ version: 1, mode: 'coverage-only', passed: true }));",
       'process.exit(0);',
       '',
     ].join('\n'));
@@ -683,6 +689,30 @@ describe('reusable GitHub Action (#94)', () => {
     expect(covShdJ.advisory).toBe(false);
     // Original canonical receipt stays preserved byte-for-byte after failed shadow run too.
     expect(readFileSync(passReceiptPath)).toEqual(priorBytes);
+
+    // 4b. Unexpected runner exit status (2) on a RED receipt stays execution-error (never advisory).
+    const redReceiptBytes = failReceiptBeforeShadow.toString('utf8');
+    const badExitScript = join(failRepo.outDir, 'bad-exit.mjs');
+    writeFileSync(badExitScript, [
+      "import { writeFileSync } from 'node:fs';",
+      `const r = ${JSON.stringify(JSON.parse(redReceiptBytes))};`,
+      'r.timestamp = new Date(Date.now() + 1000).toISOString();',
+      "writeFileSync('orca/changes/demo/.orca-verify.json', JSON.stringify(r));",
+      'process.exit(2);',
+      '',
+    ].join('\n'));
+    const badExitShd = runAction({
+      ORCA_WORKDIR: failRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_CLI_ENTRY: badExitScript,
+      ORCA_VALIDATOR_ROOT: resolve('.'),
+      ORCA_RESULT_PATH: join(failRepo.outDir, 'bad-exit.json'),
+    });
+    expect(badExitShd.status).toBe(1);
+    const badExitJ = JSON.parse(readFileSync(join(failRepo.outDir, 'bad-exit.json'), 'utf8'));
+    expect(badExitJ.failure_kind).toBe('execution-error');
+    expect(badExitJ.advisory).toBe(false);
 
     // 5. Missing evidence and execution errors ALWAYS fail closed even in shadow mode.
     const missShd = runAction({

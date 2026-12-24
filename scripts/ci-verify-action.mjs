@@ -1,18 +1,21 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   accessSync,
   appendFileSync,
   constants,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -455,17 +458,23 @@ function renderSummary(result) {
   return lines.join('\n') + '\n';
 }
 
-function restoreReceiptAtomically(receiptPath, priorBytes) {
-  if (priorBytes === null) {
-    rmSync(receiptPath, { force: true });
-    return;
-  }
-  const tmpPath = join(dirname(receiptPath), `.orca-restore-${process.pid}-${randomUUID()}.tmp`);
+function createShadowWorkspace(workdir, tempRoot) {
+  const shadowDir = mkdtempSync(join(tempRoot, 'orca-shadow-ws-'));
+  const realWorkdir = realpathSync(workdir);
   try {
-    writeFileSync(tmpPath, priorBytes, { mode: 0o644 });
-    renameSync(tmpPath, receiptPath);
+    for (const name of readdirSync(realWorkdir)) {
+      const src = join(realWorkdir, name);
+      const dst = join(shadowDir, name);
+      if (name === 'node_modules') {
+        const st = lstatSync(src);
+        symlinkSync(st.isSymbolicLink() ? readlinkSync(src) : src, dst);
+        continue;
+      }
+      cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
+    }
+    return shadowDir;
   } catch (err) {
-    rmSync(tmpPath, { force: true });
+    rmSync(shadowDir, { recursive: true, force: true });
     throw err;
   }
 }
@@ -569,8 +578,8 @@ export async function runCiVerifyAction(env = process.env) {
     return finish();
   }
 
-  const receiptPath = join(changeDir, '.orca-verify.json');
-  const priorReceiptBytes = existsSync(receiptPath) ? readFileSync(receiptPath) : null;
+  const origReceiptPath = join(changeDir, '.orca-verify.json');
+  const priorReceiptBytes = existsSync(origReceiptPath) ? readFileSync(origReceiptPath) : null;
   const beforeHash = priorReceiptBytes ? sha256(priorReceiptBytes) : null;
   const startedAtMs = Date.now();
 
@@ -581,24 +590,64 @@ export async function runCiVerifyAction(env = process.env) {
   cmdArgs.push('verify', change);
   if (base) cmdArgs.push('--base', base);
 
+  let shadowDir = null;
+  let execRoot = workdir;
+  let execChangeDir = changeDir;
+  let execReceiptPath = origReceiptPath;
   let run;
   let receiptBytes = null;
   let afterHash = null;
+  let validators = null;
+  let greenErrors = [];
+  let redErrors = [];
+  let parsedReceipt = null;
+  let receiptReadError = null;
   try {
+    if (mode === 'shadow') {
+      // Never write to the original workspace in shadow mode, not even transiently.
+      shadowDir = createShadowWorkspace(workdir, tempRoot);
+      execRoot = shadowDir;
+      execChangeDir = join(shadowDir, relative(workdir, changeDir));
+      execReceiptPath = join(execChangeDir, '.orca-verify.json');
+    }
     run = spawnSync(orcaCmd, cmdArgs, {
-      cwd: workdir,
+      cwd: execRoot,
       encoding: 'utf8',
       timeout: 300_000,
       maxBuffer: 16 * 1024 * 1024,
     });
-    if (!run.error && existsSync(receiptPath)) {
-      receiptBytes = readFileSync(receiptPath);
+    if (!run.error && existsSync(execReceiptPath)) {
+      receiptBytes = readFileSync(execReceiptPath);
       afterHash = sha256(receiptBytes);
+      try {
+        parsedReceipt = JSON.parse(receiptBytes.toString('utf8'));
+      } catch (e) {
+        receiptReadError = e;
+      }
+      if (isPlainObject(parsedReceipt) && parsedReceipt.mode !== 'coverage-only') {
+        validators = await loadOrcaValidators(orcaCmd, orcaCliEntry, validatorRoot);
+        greenErrors = checkFreshReceiptBindings(execRoot, execChangeDir, change, checkedRevision, parsedReceipt, {
+          beforeHash,
+          afterHash,
+          startedAtMs,
+          validators,
+          expectOutcome: 'green',
+        });
+        const execObj = isPlainObject(parsedReceipt.execution) ? parsedReceipt.execution : null;
+        if (execObj?.outcome === 'red') {
+          redErrors = checkFreshReceiptBindings(execRoot, execChangeDir, change, checkedRevision, parsedReceipt, {
+            beforeHash,
+            afterHash,
+            startedAtMs,
+            validators,
+            expectOutcome: 'red',
+          });
+        }
+      }
     }
   } finally {
-    // Shadow mode never mints or mutates a canonical .orca-verify.json receipt inside the workspace.
-    if (mode === 'shadow') {
-      restoreReceiptAtomically(receiptPath, priorReceiptBytes);
+    if (shadowDir) {
+      rmSync(shadowDir, { recursive: true, force: true });
     }
   }
 
@@ -619,10 +668,7 @@ export async function runCiVerifyAction(env = process.env) {
     return finish();
   }
 
-  let receipt;
-  try {
-    receipt = JSON.parse(receiptBytes.toString('utf8'));
-  } catch {
+  if (receiptReadError) {
     result.verdict = 'fail';
     result.failure_kind = 'evidence-invalid';
     result.execution_outcome = 'invalid-receipt';
@@ -630,6 +676,7 @@ export async function runCiVerifyAction(env = process.env) {
     return finish();
   }
 
+  const receipt = parsedReceipt;
   if (!isPlainObject(receipt)) {
     result.verdict = 'fail';
     result.failure_kind = 'evidence-invalid';
@@ -669,18 +716,7 @@ export async function runCiVerifyAction(env = process.env) {
     }
   }
 
-  const validators = await loadOrcaValidators(orcaCmd, orcaCliEntry, validatorRoot);
-
-  // Check if this is a genuine validated green pass.
-  const greenErrors = checkFreshReceiptBindings(workdir, changeDir, change, checkedRevision, receipt, {
-    beforeHash,
-    afterHash,
-    startedAtMs,
-    validators,
-    expectOutcome: 'green',
-  });
-
-  if (run.status === 0 && greenErrors.length === 0) {
+  if (run.signal === null && run.status === 0 && greenErrors.length === 0) {
     result.verdict = 'pass';
     result.failure_kind = 'none';
     result.exit_code = 0;
@@ -689,22 +725,15 @@ export async function runCiVerifyAction(env = process.env) {
 
   // Otherwise fail. Classify strictly so shadow mode ONLY makes validated policy failures advisory.
   result.verdict = 'fail';
-  if (beforeHash !== null && afterHash === beforeHash) {
+  if (run.signal !== null || (run.status !== 0 && run.status !== 1)) {
+    result.failure_kind = 'execution-error';
+  } else if (beforeHash !== null && afterHash === beforeHash) {
     result.failure_kind = 'evidence-invalid';
     result.execution_outcome = 'stale-receipt';
-  } else if (exec?.outcome === 'red') {
-    const redErrors = checkFreshReceiptBindings(workdir, changeDir, change, checkedRevision, receipt, {
-      beforeHash,
-      afterHash,
-      startedAtMs,
-      validators,
-      expectOutcome: 'red',
-    });
+  } else if (run.status === 1 && exec?.outcome === 'red') {
     result.failure_kind = redErrors.length === 0 ? 'policy' : 'evidence-invalid';
-    if (redErrors.length > 0) {
-      for (const err of redErrors) {
-        if (!result.failures.includes(err)) result.failures.push(err);
-      }
+    for (const err of redErrors) {
+      if (!result.failures.includes(err)) result.failures.push(err);
     }
   } else if (exec?.outcome === 'inconclusive' || exec === null) {
     result.failure_kind = 'execution-error';
