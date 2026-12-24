@@ -225,6 +225,7 @@ describe('reusable GitHub Action (#94)', () => {
       ORCA_WORKDIR: c.root,
       ORCA_CHANGE: 'demo',
       ORCA_CLI_ENTRY: incompleteScript,
+      ORCA_VALIDATOR_ROOT: resolve('.'),
       ORCA_RESULT_PATH: join(c.outDir, 'incomplete.json'),
     });
     expect(incRes.status).toBe(1);
@@ -232,7 +233,119 @@ describe('reusable GitHub Action (#94)', () => {
     expect(incJson.verdict).toBe('fail');
     expect(incJson.failures.join(' ')).toContain('source binding');
     expect(incJson.failures.join(' ')).toContain('report_sha256');
+
+    // 3. Fresh receipt with syntactically valid 64-hex diff_sha256 and forged report JSON matching report_sha256 must fail canonical checks.
+    const forged = structuredClone(realReceipt);
+    forged.timestamp = new Date(Date.now() + 2000).toISOString();
+    forged.execution.source.diff_sha256 = 'f'.repeat(64);
+    forged.execution.report = JSON.stringify({ success: true, numTotalTests: 0, testResults: [] });
+    forged.execution.report_sha256 = sha256(forged.execution.report);
+    const forgedScript = join(c.outDir, 'forged.mjs');
+    writeFileSync(forgedScript, [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(receiptPath)}, ${JSON.stringify(JSON.stringify(forged))});`,
+      'process.exit(0);',
+      '',
+    ].join('\n'));
+    const forgedRes = runAction({
+      ORCA_WORKDIR: c.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_CLI_ENTRY: forgedScript,
+      ORCA_VALIDATOR_ROOT: resolve('.'),
+      ORCA_RESULT_PATH: join(c.outDir, 'forged.json'),
+    });
+    expect(forgedRes.status).toBe(1);
+    const forgedJson = JSON.parse(readFileSync(join(c.outDir, 'forged.json'), 'utf8'));
+    expect(forgedJson.verdict).toBe('fail');
+    expect(forgedJson.failures.join(' ')).toContain('validateExecutionReceipt');
+    expect(forgedJson.failures.join(' ')).toContain('sourceBinding');
   });
+
+  it('executes direct script entrypoints when invoked through a symlinked directory (never silent exit 0)', () => {
+    const linkParent = mkdtempSync(join(tmpdir(), 'orca-action-sym-'));
+    dirs.push(linkParent);
+    const symDir = join(linkParent, 'scripts-link');
+    symlinkSync(resolve('scripts'), symDir);
+
+    const installRun = spawnSync(process.execPath, [join(symDir, 'ci-install-orca.mjs')], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '', ORCA_VERSION: '' },
+    });
+    expect(installRun.status).toBe(1);
+    expect(installRun.stderr).toContain('Invalid ORCA_VERSION');
+
+    const outPath = join(linkParent, 'sym-result.json');
+    const verifyRun = spawnSync(process.execPath, [join(symDir, 'ci-verify-action.mjs')], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '', ORCA_CHANGE: '../bad', ORCA_RESULT_PATH: outPath },
+    });
+    expect(verifyRun.status).toBe(1);
+    expect(JSON.parse(readFileSync(outPath, 'utf8')).verdict).toBe('error');
+  });
+
+  it('respects tdd.accept_method_pass opt-in policy for a real Go consumer and refuses method-pass without opt-in', () => {
+    const hasGo = spawnSync('go', ['version'], { encoding: 'utf8' }).status === 0;
+    if (!hasGo) return;
+
+    const root = mkdtempSync(join(tmpdir(), 'orca-action-go-'));
+    const outDir = mkdtempSync(join(tmpdir(), 'orca-action-go-out-'));
+    dirs.push(root, outDir);
+    const changeDir = join(root, 'orca', 'changes', 'demo');
+    mkdirSync(join(changeDir, 'specs', 'sample'), { recursive: true });
+    writeFileSync(join(root, 'go.mod'), 'module example.com/demo\n\ngo 1.22\n');
+    writeFileSync(join(root, 'demo_test.go'), [
+      'package demo',
+      '',
+      'import "testing"',
+      '',
+      'func TestDemoWorks(t *testing.T) {',
+      '\tif 2+2 != 4 {',
+      '\t\tt.Fatalf("bad math")',
+      '\t}',
+      '}',
+      '',
+    ].join('\n'));
+    writeFileSync(join(root, 'orca', 'config.yaml'), 'tdd:\n  framework: go-test\n  accept_method_pass: true\n');
+    writeFileSync(join(changeDir, 'intent.md'), '# Intent\n\n## Intent Approval\nStatus: APPROVED\n');
+    writeFileSync(join(changeDir, 'specs', 'sample', 'spec.md'), [
+      '### Requirement: Demo',
+      'The system SHALL work.',
+      '',
+      '#### Scenario: works',
+      '- **WHEN** invoked',
+      '- **THEN** it succeeds',
+      '',
+    ].join('\n'));
+    writeFileSync(join(changeDir, '.traceability.yaml'), toYaml({
+      scenarios: [{ scenario: 'demo-works', test: 'demo_test.go', assertion: 'TestDemoWorks' }],
+    }));
+    git(root, ['init', '-b', 'main']);
+    git(root, ['add', '-A']);
+    git(root, ['commit', '-m', 'init']);
+
+    // With accept_method_pass: true -> PASS
+    const optIn = runAction({
+      ORCA_WORKDIR: root,
+      ORCA_CHANGE: 'demo',
+      ORCA_RESULT_PATH: join(outDir, 'go-pass.json'),
+    });
+    expect(optIn.status, optIn.stdout + optIn.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(join(outDir, 'go-pass.json'), 'utf8')).verdict).toBe('pass');
+
+    // Without accept_method_pass: true -> FAIL with method-pass refusal
+    writeFileSync(join(root, 'orca', 'config.yaml'), 'tdd:\n  framework: go-test\n');
+    git(root, ['add', '-A']);
+    git(root, ['commit', '-m', 'disable opt-in']);
+    const optOut = runAction({
+      ORCA_WORKDIR: root,
+      ORCA_CHANGE: 'demo',
+      ORCA_RESULT_PATH: join(outDir, 'go-fail.json'),
+    });
+    expect(optOut.status).toBe(1);
+    const failJson = JSON.parse(readFileSync(join(outDir, 'go-fail.json'), 'utf8'));
+    expect(failJson.verdict).toBe('fail');
+    expect(failJson.failures.join(' ')).toContain('method-pass');
+  }, 60_000);
 
   it('fails enforcement when executable verification is RED', () => {
     const c = makeConsumerRepo('expect(1).toBe(2);');
