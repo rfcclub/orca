@@ -504,6 +504,138 @@ describe('reusable GitHub Action (#94)', () => {
     expect(yml).toContain('ci-install-orca.mjs');
     expect(yml).toContain('78951e403d2355fa256dca105201f3d38d9bfa6831ae269193010cd12ad1c30f');
     expect(yml).not.toContain('npm install --no-audit --no-fund --prefix "$prefix" "@gotako/orca@');
+    expect(yml).toContain('ORCA_MODE: ${{ inputs.mode }}');
+    expect(yml).toContain("default: 'enforce'");
     expect(yml).toContain("using: 'composite'");
   });
+
+  it('matches verdicts verbatim across enforce and shadow modes while only making policy failures advisory', () => {
+    // 1. Passing fixture: identical verdict/refs/seal in both modes, never advisory.
+    const passRepo = makeConsumerRepo('expect(2 + 2).toBe(4);');
+    const passEnf = runAction({
+      ORCA_WORKDIR: passRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'enforce',
+      ORCA_RESULT_PATH: join(passRepo.outDir, 'pass-enf.json'),
+    });
+    const passShd = runAction({
+      ORCA_WORKDIR: passRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_RESULT_PATH: join(passRepo.outDir, 'pass-shd.json'),
+      GITHUB_STEP_SUMMARY: join(passRepo.outDir, 'pass-shd.md'),
+    });
+    expect(passEnf.status).toBe(0);
+    expect(passShd.status).toBe(0);
+    const passEnfJ = JSON.parse(readFileSync(join(passRepo.outDir, 'pass-enf.json'), 'utf8'));
+    const passShdJ = JSON.parse(readFileSync(join(passRepo.outDir, 'pass-shd.json'), 'utf8'));
+    expect(passShdJ.mode).toBe('shadow');
+    expect(passShdJ.check_identity).toBe('orca-verify:shadow');
+    expect(passShdJ.would_block).toBe(false);
+    expect(passShdJ.advisory).toBe(false);
+    expect(passShdJ.verdict).toBe(passEnfJ.verdict);
+    expect(passShdJ.evidence_refs.diff_sha256).toBe(passEnfJ.evidence_refs.diff_sha256);
+    expect(passShdJ.evidence_refs.tree_sha256).toBe(passEnfJ.evidence_refs.tree_sha256);
+    expect(passShdJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(passEnfJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(readFileSync(join(passRepo.outDir, 'pass-shd.md'), 'utf8')).toContain('[SHADOW]');
+
+    // 2. Blocking fixture (RED test + Seal BLOCK with rule_id): shadow exits 0 advisory while preserving verdict/rule_ids/receipt.
+    const failRepo = makeConsumerRepo('expect(1).toBe(2);');
+    const verdictDir = join(failRepo.changeDir, '.harness', 'gate-verdicts');
+    mkdirSync(verdictDir, { recursive: true });
+    writeFileSync(join(verdictDir, '1000.json'), JSON.stringify({
+      verdict: 'BLOCK',
+      trust_score: 40,
+      blocking_issues: [{ rule_id: 'TW900', severity: 'HIGH', evidence: 'blocker' }],
+    }));
+    const failEnf = runAction({
+      ORCA_WORKDIR: failRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'enforce',
+      ORCA_RESULT_PATH: join(failRepo.outDir, 'fail-enf.json'),
+    });
+    const failShd = runAction({
+      ORCA_WORKDIR: failRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_RESULT_PATH: join(failRepo.outDir, 'fail-shd.json'),
+      GITHUB_STEP_SUMMARY: join(failRepo.outDir, 'fail-shd.md'),
+      GITHUB_OUTPUT: join(failRepo.outDir, 'fail-shd.out'),
+    });
+    expect(failEnf.status).toBe(1);
+    expect(failShd.status).toBe(0);
+    const failEnfJ = JSON.parse(readFileSync(join(failRepo.outDir, 'fail-enf.json'), 'utf8'));
+    const failShdJ = JSON.parse(readFileSync(join(failRepo.outDir, 'fail-shd.json'), 'utf8'));
+    expect(failEnfJ.advisory).toBe(false);
+    expect(failShdJ.advisory).toBe(true);
+    expect(failShdJ.would_block).toBe(true);
+    expect(failShdJ.verdict).toBe('fail');
+    expect(failShdJ.verdict).toBe(failEnfJ.verdict);
+    expect(failShdJ.execution_outcome).toBe(failEnfJ.execution_outcome);
+    expect(failShdJ.rule_ids).toEqual(['TW900']);
+    expect(failShdJ.rule_ids).toEqual(failEnfJ.rule_ids);
+    expect(failShdJ.seal).toEqual(failEnfJ.seal);
+    expect(failShdJ.evidence_refs.diff_sha256).toBe(failEnfJ.evidence_refs.diff_sha256);
+    expect(failShdJ.evidence_refs.tree_sha256).toBe(failEnfJ.evidence_refs.tree_sha256);
+    expect(failShdJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(failEnfJ.evidence_refs.report_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(failShdJ.failures).toEqual(failEnfJ.failures);
+    // Receipt on disk stays failing (never minted as PASS).
+    const onDiskReceipt = JSON.parse(readFileSync(join(failRepo.changeDir, '.orca-verify.json'), 'utf8'));
+    expect(onDiskReceipt.passed).toBe(false);
+    expect(onDiskReceipt.execution_verified).toBe(false);
+    expect(readFileSync(join(failRepo.outDir, 'fail-shd.md'), 'utf8')).toContain('[SHADOW · would-block]');
+    expect(readFileSync(join(failRepo.outDir, 'fail-shd.out'), 'utf8')).toContain('check-identity=orca-verify:shadow');
+
+    // 3. Missing evidence and execution errors ALWAYS fail closed even in shadow mode.
+    const missShd = runAction({
+      ORCA_WORKDIR: failRepo.root,
+      ORCA_CHANGE: 'no-such-change',
+      ORCA_MODE: 'shadow',
+      ORCA_RESULT_PATH: join(failRepo.outDir, 'miss-shd.json'),
+    });
+    expect(missShd.status).toBe(1);
+    const missJ = JSON.parse(readFileSync(join(failRepo.outDir, 'miss-shd.json'), 'utf8'));
+    expect(missJ.verdict).toBe('missing-evidence');
+    expect(missJ.advisory).toBe(false);
+
+    const errShd = runAction({
+      ORCA_WORKDIR: failRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'shadow',
+      ORCA_CMD: join(failRepo.outDir, 'missing-bin'),
+      ORCA_CLI_ENTRY: '',
+      ORCA_RESULT_PATH: join(failRepo.outDir, 'err-shd.json'),
+    });
+    expect(errShd.status).toBe(1);
+    const errJ = JSON.parse(readFileSync(join(failRepo.outDir, 'err-shd.json'), 'utf8'));
+    expect(errJ.verdict).toBe('error');
+    expect(errJ.advisory).toBe(false);
+
+    // 4. Invalid mode fails closed.
+    const badMode = runAction({
+      ORCA_WORKDIR: failRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_MODE: 'warn',
+      ORCA_RESULT_PATH: join(failRepo.outDir, 'bad-mode.json'),
+    });
+    expect(badMode.status).toBe(1);
+    expect(JSON.parse(readFileSync(join(failRepo.outDir, 'bad-mode.json'), 'utf8')).verdict).toBe('error');
+
+    // 5. Untrusted repo/PR files cannot select shadow mode when ORCA_MODE is unset.
+    writeFileSync(join(failRepo.root, '.orca-mode'), 'shadow\n');
+    writeFileSync(join(failRepo.root, 'orca', 'config.yaml'), 'mode: shadow\n');
+    git(failRepo.root, ['add', '-A']);
+    git(failRepo.root, ['commit', '-m', 'attempt shadow override']);
+    const untrusted = runAction({
+      ORCA_WORKDIR: failRepo.root,
+      ORCA_CHANGE: 'demo',
+      ORCA_RESULT_PATH: join(failRepo.outDir, 'untrusted.json'),
+    });
+    expect(untrusted.status).toBe(1);
+    const untrustedJ = JSON.parse(readFileSync(join(failRepo.outDir, 'untrusted.json'), 'utf8'));
+    expect(untrustedJ.mode).toBe('enforce');
+    expect(untrustedJ.advisory).toBe(false);
+  }, 60_000);
 });

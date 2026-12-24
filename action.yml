@@ -42,11 +42,27 @@ inputs:
     description: 'Output path for the machine-readable JSON result. Defaults to a file under runner.temp (outside the repository).'
     required: false
     default: ''
+  mode:
+    description: 'Trusted workflow rollout mode: enforce (default) or shadow (non-blocking advisory for policy findings only; errors and missing evidence still fail). PR content cannot select this mode.'
+    required: false
+    default: 'enforce'
 
 outputs:
   verdict:
-    description: 'Verification verdict: pass, fail, missing-evidence, or error.'
+    description: 'Verification verdict: pass, fail, missing-evidence, or error (preserved verbatim in shadow mode).'
     value: ${{ steps.run-verify.outputs.verdict }}
+  mode:
+    description: 'Rollout mode used: enforce or shadow.'
+    value: ${{ steps.run-verify.outputs.mode }}
+  would-block:
+    description: 'Whether this run would block enforcement (true for fail, missing-evidence, or error).'
+    value: ${{ steps.run-verify.outputs.would-block }}
+  advisory:
+    description: 'Whether a non-blocking advisory outcome was emitted (true only in shadow mode on policy failure).'
+    value: ${{ steps.run-verify.outputs.advisory }}
+  check-identity:
+    description: 'Distinct check identity (orca-verify:enforce or orca-verify:shadow).'
+    value: ${{ steps.run-verify.outputs.check-identity }}
   result-path:
     description: 'Path to the machine-readable JSON result file.'
     value: ${{ steps.run-verify.outputs.result-path }}
@@ -87,6 +103,7 @@ runs:
       env:
         ORCA_CHANGE: ${{ inputs.change }}
         ORCA_BASE: ${{ inputs.base }}
+        ORCA_MODE: ${{ inputs.mode }}
         ORCA_WORKDIR: ${{ inputs.working-directory }}
         ORCA_RESULT_PATH: ${{ inputs.result-path }}
         ORCA_CMD: ${{ inputs.orca-cmd != '' && inputs.orca-cmd || steps.install-orca.outputs.cmd }}

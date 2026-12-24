@@ -111,12 +111,16 @@ export function readEffectiveSealVerdict(changeDir) {
       const normalized = typeof raw.verdict === 'string' ? normalizeGateVerdict(raw.verdict) : undefined;
       const known = normalized !== undefined && KNOWN_VERDICTS.has(normalized);
       const scope = typeof raw.task_id === 'string' && raw.task_id ? `task:${raw.task_id}` : 'change';
+      const ruleIds = Array.isArray(raw.blocking_issues)
+        ? [...new Set(raw.blocking_issues.map(i => (isPlainObject(i) && typeof i.rule_id === 'string' ? i.rule_id : '')).filter(Boolean))].sort()
+        : [];
       const effective = known
         ? {
             verdict: normalized,
             ...(typeof raw.trust_score === 'number' ? { trust_score: raw.trust_score } : {}),
             scope,
             blocking_issues_count: Array.isArray(raw.blocking_issues) ? raw.blocking_issues.length : 0,
+            rule_ids: ruleIds,
             invalid_receipt: false,
           }
         : {
@@ -124,6 +128,7 @@ export function readEffectiveSealVerdict(changeDir) {
             trust_score: 0,
             scope,
             blocking_issues_count: Array.isArray(raw.blocking_issues) ? raw.blocking_issues.length : 0,
+            rule_ids: ruleIds,
             invalid_receipt: true,
           };
       const failing = effective.verdict !== 'PASS' && effective.verdict !== 'PASS_WITH_WARNINGS';
@@ -393,17 +398,30 @@ function writeGithubOutput(outputFile, entries) {
 }
 
 function renderSummary(result) {
+  const heading = result.mode === 'shadow'
+    ? result.would_block
+      ? `## Orca Verification [SHADOW · would-block]: \`${result.verdict}\``
+      : `## Orca Verification [SHADOW]: \`${result.verdict}\``
+    : `## Orca Verification: \`${result.verdict}\``;
   const lines = [
-    `## Orca Verification: \`${result.verdict}\``,
+    heading,
     '',
     '| Field | Value |',
     '| --- | --- |',
+    `| Mode | \`${result.mode}\`${result.mode === 'shadow' ? ' (observation only; never satisfies required enforcement)' : ''} |`,
+    `| Check identity | \`${result.check_identity}\` |`,
     `| Change | \`${result.change}\` |`,
     `| Checked revision | \`${result.checked_revision}\` |`,
+    `| Verdict | \`${result.verdict}\` |`,
+    `| Would block | \`${result.would_block}\` |`,
+    `| Advisory | \`${result.advisory}\` |`,
     `| Execution outcome | \`${result.execution_outcome}\` |`,
     `| Seal gate verdict | \`${result.seal.verdict}\`${result.seal.scope ? ` (scope: \`${result.seal.scope}\`)` : ''} |`,
     `| Exit code | \`${result.exit_code}\` |`,
   ];
+  if (result.rule_ids.length > 0) {
+    lines.push(`| Rule IDs | ${result.rule_ids.map(r => `\`${r}\``).join(', ')} |`);
+  }
   const refs = Object.entries(result.evidence_refs).filter(([, v]) => Boolean(v));
   if (refs.length > 0) {
     lines.push('', '### Evidence references');
@@ -413,6 +431,9 @@ function renderSummary(result) {
     lines.push('', '### Failures');
     for (const f of result.failures) lines.push(`- ${f}`);
   }
+  if (result.mode === 'shadow') {
+    lines.push('', '> **SHADOW mode:** This run observes the exact verdict above. Policy failures emit a non-blocking advisory outcome; execution errors and missing evidence still fail. A shadow check never mints a PASS receipt, advances phase, or satisfies a required enforcement check.');
+  }
   return lines.join('\n') + '\n';
 }
 
@@ -420,6 +441,10 @@ export async function runCiVerifyAction(env = process.env) {
   const workdir = resolve(env.ORCA_WORKDIR || process.cwd());
   const change = (env.ORCA_CHANGE || '').trim();
   const base = (env.ORCA_BASE || '').trim();
+  // Mode comes strictly from trusted workflow env; PR files and repository config cannot select shadow mode.
+  const rawMode = (env.ORCA_MODE ?? '').trim();
+  const modeValid = rawMode === '' || rawMode === 'enforce' || rawMode === 'shadow';
+  const mode = rawMode === 'shadow' ? 'shadow' : 'enforce';
   const orcaCmd = (env.ORCA_CMD || '').trim();
   const orcaCliEntry = (env.ORCA_CLI_ENTRY || '').trim();
   const validatorRoot = (env.ORCA_VALIDATOR_ROOT || '').trim();
@@ -432,17 +457,31 @@ export async function runCiVerifyAction(env = process.env) {
   const checkedRevision = readCheckedRevision(workdir);
   const result = {
     schema_version: 1,
+    mode,
+    check_identity: `orca-verify:${mode}`,
     change,
     checked_revision: checkedRevision,
     verdict: 'error',
+    would_block: true,
+    advisory: false,
     execution_outcome: 'not-run',
     exit_code: 1,
+    action_exit_code: 1,
+    rule_ids: [],
     evidence_refs: {},
     seal: { status: 'none', verdict: 'none' },
     failures: [],
   };
 
   const finish = () => {
+    result.rule_ids = Array.isArray(result.seal.rule_ids) ? [...result.seal.rule_ids] : [];
+    result.would_block = result.verdict !== 'pass';
+    // Only policy failures (verdict === 'fail') become non-blocking advisories in shadow mode.
+    // Execution errors ('error') and missing evidence ('missing-evidence') ALWAYS fail closed.
+    result.advisory = mode === 'shadow' && result.verdict === 'fail';
+    const actionExitCode = result.verdict === 'pass' || result.advisory ? 0 : 1;
+    result.action_exit_code = actionExitCode;
+
     const safeOut = assertSafeResultPath(workdir, resultPath);
     mkdirSync(dirname(safeOut), { recursive: true });
     writeFileSync(safeOut, JSON.stringify(result, null, 2) + '\n', 'utf8');
@@ -451,13 +490,23 @@ export async function runCiVerifyAction(env = process.env) {
     }
     writeGithubOutput(env.GITHUB_OUTPUT, {
       verdict: result.verdict,
+      mode: result.mode,
+      'would-block': String(result.would_block),
+      advisory: String(result.advisory),
+      'check-identity': result.check_identity,
       'result-path': safeOut,
       'checked-revision': result.checked_revision,
       change: result.change,
       'seal-verdict': result.seal.verdict,
     });
-    return { exitCode: result.verdict === 'pass' ? 0 : 1, result, resultPath: safeOut };
+    return { exitCode: actionExitCode, result, resultPath: safeOut };
   };
+
+  if (!modeValid) {
+    result.verdict = 'error';
+    result.failures.push(`Invalid ORCA_MODE: "${rawMode}" (expected "enforce" or "shadow")`);
+    return finish();
+  }
 
   if (!change || !CHANGE_ID_RE.test(change)) {
     result.verdict = 'error';

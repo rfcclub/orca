@@ -71,18 +71,58 @@ With Node 22+, Git, and Vitest installed:
 
 The Action writes a `schema_version: 1` JSON file (default `${{ runner.temp }}/orca-verify-<change>.json`, outside the repository) with:
 
+- `mode`: `"enforce"` (default) or `"shadow"`.
+- `check_identity`: `"orca-verify:enforce"` or `"orca-verify:shadow"`.
 - `change`: requested change ID.
 - `checked_revision`: checked `git rev-parse HEAD` SHA (or `"unavailable"`).
-- `verdict`: `"pass"`, `"fail"`, `"missing-evidence"`, or `"error"`.
+- `verdict`: `"pass"`, `"fail"`, `"missing-evidence"`, or `"error"` (never rewritten by shadow mode).
+- `would_block`: `true` whenever `verdict !== "pass"`.
+- `advisory`: `true` only when `mode === "shadow"` and `verdict === "fail"`.
 - `execution_outcome`: `"green"`, `"red"`, `"inconclusive"`, `"coverage-only"`, `"stale-receipt"`, `"invalid-receipt"`, or `"not-run"`.
-- `exit_code`: runner exit code.
+- `exit_code`: underlying runner exit code.
+- `action_exit_code`: `0` when `verdict === "pass"` or `advisory === true`; otherwise `1`.
+- `rule_ids`: unique Seal rule IDs from the effective code verdict's `blocking_issues`.
 - `evidence_refs`: `report_sha256`, `diff_sha256`, `tree_sha256`, and optional `spec_source`, `spec_sha256`, `replay_base`.
-- `seal`: effective read-only Seal code verdict matching `readLatestVerdicts` from `.harness/gate-verdicts/` (`status: "present"` with `verdict`, `scope`, `trust_score`, `blocking_issues_count`, or `status: "none"`). Plan verdicts (`kind: "plan"`) are ignored; legacy `ESCALATE_TO_HUMAN` and `ESCALATE_TO_REVIEWER` normalize to `REQUEST_REVIEWERS`; a task-only `PASS` never conceals a change-level `BLOCK`; corrupt/unrecognized receipts, pending rechecks, and unwritable `.harness` fail closed to `BLOCK`.
+- `seal`: effective read-only Seal code verdict matching `readLatestVerdicts` from `.harness/gate-verdicts/` (`status: "present"` with `verdict`, `scope`, `trust_score`, `blocking_issues_count`, `rule_ids`, or `status: "none"`). Plan verdicts (`kind: "plan"`) are ignored; legacy `ESCALATE_TO_HUMAN` and `ESCALATE_TO_REVIEWER` normalize to `REQUEST_REVIEWERS`; a task-only `PASS` never conceals a change-level `BLOCK`; corrupt/unrecognized receipts, pending rechecks, and unwritable `.harness` fail closed to `BLOCK`.
 - `failures`: explicit failure reasons.
 
 The Action exits `0` only when `orca verify` exits `0` **and** `.orca-verify.json` was freshly written by this invocation and passes Orca's canonical offline validators (`validateExecutionReceipt`, `methodPassRefusal` respecting `tdd.accept_method_pass: true`, live `sourceBinding` comparison, `compileContract` inputs/selection/`spec_source` comparison, test file hashes, `report_sha256 === sha256(report)`, and passing `replay` when `spec_source` is set). Coverage-only bookkeeping, unchanged prior receipts, missing receipts, runner errors, and invalid inputs always exit `1`.
 
+## Opt-in shadow mode (observation rollout)
+
+Enforcing mode (`mode: enforce`) is the default. To measure how often checks would block pull requests during a trial (for example 14 days), opt in from **trusted workflow configuration** only using a **separate check identity**:
+
+```yaml
+name: Orca PR Verify (shadow)
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-shadow:
+    name: Orca PR Verify (shadow)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: npm ci
+      - uses: rfcclub/orca@<PINNED_COMMIT_SHA>
+        with:
+          change: my-change
+          mode: shadow
+```
+
+Shadow-mode guarantees:
+- **Trusted input only:** `mode` is read exclusively from `ORCA_MODE` (workflow `inputs.mode`). Repository files, pull request text, commit messages, and branch names cannot select shadow mode. Invalid `mode` values fail closed with `verdict: "error"` and exit `1`.
+- **Unchanged verdicts:** `verdict`, `rule_ids`, `execution_outcome`, `seal`, `evidence_refs`, and `failures` match `enforce` mode verbatim. The summary marks `SHADOW` and `would-block` explicitly.
+- **Policy findings only:** only `verdict: "fail"` becomes a non-blocking advisory (`advisory: true`, `action_exit_code: 0`). Execution errors (`verdict: "error"`) and missing evidence (`verdict: "missing-evidence"`) always exit `1`.
+- **No false approval:** shadow mode never writes a `PASS` receipt, never advances `phase.json`, never approves a merge, and must never be configured as a required branch-protection check. Keep the check name distinct (for example `Orca PR Verify (shadow)` vs `Orca PR Verify (enforce)`).
+
+To switch to enforcement after the trial, review the exported JSON results (`checked_revision`, `verdict`, `would_block`, `rule_ids`, `failures`), change `mode: shadow` to `mode: enforce` (or omit `mode`), rename the job/check to `Orca PR Verify (enforce)`, and require that check in branch protection rules.
+
 ## Separate features
 
-- Offline HTML report rendering (`orca report`, see `docs/html-report.md`) is separate from this enforcing verification step.
-- Opt-in shadow / non-blocking rollout (`#96`) is tracked separately.
+- Offline HTML report rendering (`orca report`, see `docs/html-report.md`) is separate from this verification Action.
