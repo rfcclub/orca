@@ -4,13 +4,18 @@ import {
   accessSync,
   appendFileSync,
   constants,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,6 +42,18 @@ function isPlainObject(v) {
 /** Exact parity with normalizeGateVerdict in src/harness/types.ts. */
 function normalizeGateVerdict(value) {
   return LEGACY_ESCALATIONS.has(value) ? 'REQUEST_REVIEWERS' : value;
+}
+
+/**
+ * Pure rollout decision rule:
+ * - Only validated policy failures (verdict === 'fail' && failureKind === 'policy') become advisory in shadow mode.
+ * - Execution errors, invalid/stale/incomplete evidence, and missing evidence ALWAYS fail closed (exit 1).
+ */
+export function decideActionOutcome(mode, verdict, failureKind) {
+  const wouldBlock = verdict !== 'pass';
+  const advisory = mode === 'shadow' && verdict === 'fail' && failureKind === 'policy';
+  const actionExitCode = verdict === 'pass' || advisory ? 0 : 1;
+  return { wouldBlock, advisory, actionExitCode };
 }
 
 function verdictSeverity(v) {
@@ -93,30 +110,34 @@ export function readEffectiveSealVerdict(changeDir) {
       names = readdirSync(verdictDir);
     } catch {
       names = [];
-      code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, scope: 'change' };
+      code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, rule_ids: [], scope: 'change' };
     }
     for (const file of names.filter(f => f.endsWith('.json')).sort(compareVerdictFiles)) {
       let raw;
       try {
         raw = JSON.parse(readFileSync(join(verdictDir, file), 'utf8'));
       } catch {
-        code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, scope: 'change' };
+        code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, rule_ids: [], scope: 'change' };
         continue;
       }
       if (!isPlainObject(raw)) {
-        code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, scope: 'change' };
+        code = { verdict: 'BLOCK', trust_score: 0, invalid_receipt: true, rule_ids: [], scope: 'change' };
         continue;
       }
       if (raw.kind === 'plan') continue;
       const normalized = typeof raw.verdict === 'string' ? normalizeGateVerdict(raw.verdict) : undefined;
       const known = normalized !== undefined && KNOWN_VERDICTS.has(normalized);
       const scope = typeof raw.task_id === 'string' && raw.task_id ? `task:${raw.task_id}` : 'change';
+      const ruleIds = Array.isArray(raw.blocking_issues)
+        ? [...new Set(raw.blocking_issues.map(i => (isPlainObject(i) && typeof i.rule_id === 'string' ? i.rule_id : '')).filter(Boolean))].sort()
+        : [];
       const effective = known
         ? {
             verdict: normalized,
             ...(typeof raw.trust_score === 'number' ? { trust_score: raw.trust_score } : {}),
             scope,
             blocking_issues_count: Array.isArray(raw.blocking_issues) ? raw.blocking_issues.length : 0,
+            rule_ids: ruleIds,
             invalid_receipt: false,
           }
         : {
@@ -124,6 +145,7 @@ export function readEffectiveSealVerdict(changeDir) {
             trust_score: 0,
             scope,
             blocking_issues_count: Array.isArray(raw.blocking_issues) ? raw.blocking_issues.length : 0,
+            rule_ids: ruleIds,
             invalid_receipt: true,
           };
       const failing = effective.verdict !== 'PASS' && effective.verdict !== 'PASS_WITH_WARNINGS';
@@ -136,10 +158,10 @@ export function readEffectiveSealVerdict(changeDir) {
     }
   }
   if (hasPendingRecheck(changeDir)) {
-    code = { verdict: 'BLOCK', trust_score: 0, scope: 'change', blocking_issues_count: 1, recheck_pending: true };
+    code = { verdict: 'BLOCK', trust_score: 0, scope: 'change', blocking_issues_count: 1, rule_ids: [], recheck_pending: true };
   }
   if (code && harnessUnwritable(changeDir)) {
-    code = { verdict: 'BLOCK', trust_score: 0, scope: 'change', blocking_issues_count: 1, harness_unwritable: true };
+    code = { verdict: 'BLOCK', trust_score: 0, scope: 'change', blocking_issues_count: 1, rule_ids: [], harness_unwritable: true };
   }
   if (!code) return { status: 'none', verdict: 'none' };
   return { status: 'present', ...code };
@@ -197,7 +219,6 @@ async function loadOrcaValidators(orcaCmd, orcaCliEntry, explicitRoot) {
     if (!entry) continue;
     try {
       const real = realpathSync(entry);
-      // <pkg>/dist/cli/index.js -> <pkg>
       candidates.push(resolve(dirname(real), '..', '..'));
     } catch {
       // Ignore unresolvable candidate
@@ -229,9 +250,9 @@ async function loadOrcaValidators(orcaCmd, orcaCliEntry, explicitRoot) {
   return null;
 }
 
-async function validateFreshExecutableReceipt(workdir, changeDir, change, checkedRevision, receipt, opts) {
+function checkFreshReceiptBindings(workdir, changeDir, change, checkedRevision, receipt, opts) {
   const errors = [];
-  const { beforeHash, afterHash, startedAtMs, validators } = opts;
+  const { beforeHash, afterHash, startedAtMs, validators, expectOutcome } = opts;
 
   if (beforeHash !== null && afterHash === beforeHash) {
     errors.push('Verification receipt (.orca-verify.json) was not regenerated by this invocation');
@@ -244,7 +265,7 @@ async function validateFreshExecutableReceipt(workdir, changeDir, change, checke
   if (receipt.version !== 1) errors.push(`Expected receipt version 1 (got ${String(receipt.version)})`);
   if (receipt.mode !== 'executable') errors.push(`Expected executable receipt mode (got ${String(receipt.mode)})`);
   if (receipt.change !== change) errors.push(`Receipt change "${String(receipt.change)}" does not match "${change}"`);
-  if (receipt.passed !== true || receipt.execution_verified !== true) {
+  if (expectOutcome === 'green' && (receipt.passed !== true || receipt.execution_verified !== true)) {
     errors.push('Receipt does not confirm passed=true and execution_verified=true');
   }
   if (!isPlainObject(receipt.inputs)) {
@@ -258,11 +279,11 @@ async function validateFreshExecutableReceipt(workdir, changeDir, change, checke
   }
 
   if (exec.version !== 1) errors.push(`Expected execution version 1 (got ${String(exec.version)})`);
-  if (exec.outcome !== 'green') errors.push(`Execution outcome is "${String(exec.outcome)}", not "green"`);
+  if (exec.outcome !== expectOutcome) errors.push(`Execution outcome is "${String(exec.outcome)}", expected "${expectOutcome}"`);
   if (!Array.isArray(exec.reasons) || exec.reasons.length > 0) {
     errors.push('Execution receipt contains unresolved reasons or is missing reasons array');
   }
-  if (!isPlainObject(exec.command) || exec.command.exit_code !== 0) {
+  if (expectOutcome === 'green' && (!isPlainObject(exec.command) || exec.command.exit_code !== 0)) {
     errors.push('Execution command exit_code must be 0');
   }
 
@@ -308,7 +329,7 @@ async function validateFreshExecutableReceipt(workdir, changeDir, change, checke
     errors.push('Execution report_sha256 does not match recorded reporter payload');
   }
 
-  if (receipt.spec_source !== undefined) {
+  if (expectOutcome === 'green' && receipt.spec_source !== undefined) {
     const r = receipt.replay;
     if (!isPlainObject(r) || r.passed !== true ||
         typeof r.base_revision !== 'string' || !HEX_REV_RE.test(r.base_revision) ||
@@ -322,8 +343,7 @@ async function validateFreshExecutableReceipt(workdir, changeDir, change, checke
     return errors;
   }
 
-  // Canonical offline validation from Orca core (no test re-execution, no network).
-  if (Array.isArray(exec.assertions)) {
+  if (expectOutcome === 'green' && Array.isArray(exec.assertions)) {
     const refusal = validators.methodPassRefusal(workdir, exec);
     if (refusal) errors.push(refusal);
   }
@@ -357,7 +377,6 @@ async function validateFreshExecutableReceipt(workdir, changeDir, change, checke
     }
   }
 
-  // Contract comparison (skipping only offline-unresolvable github: spec_source diagnostics).
   const compiled = validators.compileContract(workdir, changeDir, change, { network: false });
   const unresolvedGithub = compiled.result.diagnostics.some(d => d.code === 'ORCA_SOURCE_UNRESOLVED');
   if (!unresolvedGithub) {
@@ -393,17 +412,31 @@ function writeGithubOutput(outputFile, entries) {
 }
 
 function renderSummary(result) {
+  const heading = result.mode === 'shadow'
+    ? result.would_block
+      ? `## Orca Verification [SHADOW · would-block]: \`${result.verdict}\``
+      : `## Orca Verification [SHADOW]: \`${result.verdict}\``
+    : `## Orca Verification: \`${result.verdict}\``;
   const lines = [
-    `## Orca Verification: \`${result.verdict}\``,
+    heading,
     '',
     '| Field | Value |',
     '| --- | --- |',
+    `| Mode | \`${result.mode}\`${result.mode === 'shadow' ? ' (observation only; never satisfies required enforcement)' : ''} |`,
+    `| Check identity | \`${result.check_identity}\` |`,
     `| Change | \`${result.change}\` |`,
     `| Checked revision | \`${result.checked_revision}\` |`,
+    `| Verdict | \`${result.verdict}\` |`,
+    `| Failure kind | \`${result.failure_kind}\` |`,
+    `| Would block | \`${result.would_block}\` |`,
+    `| Advisory | \`${result.advisory}\` |`,
     `| Execution outcome | \`${result.execution_outcome}\` |`,
     `| Seal gate verdict | \`${result.seal.verdict}\`${result.seal.scope ? ` (scope: \`${result.seal.scope}\`)` : ''} |`,
     `| Exit code | \`${result.exit_code}\` |`,
   ];
+  if (result.rule_ids.length > 0) {
+    lines.push(`| Rule IDs | ${result.rule_ids.map(r => `\`${r}\``).join(', ')} |`);
+  }
   const refs = Object.entries(result.evidence_refs).filter(([, v]) => Boolean(v));
   if (refs.length > 0) {
     lines.push('', '### Evidence references');
@@ -413,13 +446,78 @@ function renderSummary(result) {
     lines.push('', '### Failures');
     for (const f of result.failures) lines.push(`- ${f}`);
   }
+  if (result.mode === 'shadow') {
+    if (result.advisory) {
+      lines.push('', '> **SHADOW mode:** Validated policy failure emitted as a non-blocking advisory outcome. No canonical PASS receipt was minted and no phase was advanced.');
+    } else if (result.verdict === 'pass') {
+      lines.push('', '> **SHADOW mode:** Observed PASS without minting or modifying any canonical `.orca-verify.json` receipt or advancing phase.');
+    } else {
+      lines.push('', '> **SHADOW mode (fail-closed):** Execution error, invalid evidence, or missing evidence exited non-zero and was not converted into an advisory pass.');
+    }
+  }
   return lines.join('\n') + '\n';
+}
+
+function assertPathInsideShadow(shadowDir, relPath) {
+  if (!relPath || isAbsolute(relPath) || relPath.startsWith('..')) {
+    throw new Error(`Shadow workspace path escapes disposable copy: ${relPath}`);
+  }
+  const realShadow = realpathSync(shadowDir);
+  const parts = relPath.split(/[\\/]/).filter(Boolean);
+  let cur = realShadow;
+  for (const part of parts) {
+    cur = join(cur, part);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      let targetReal;
+      try {
+        targetReal = realpathSync(cur);
+      } catch {
+        throw new Error(`Shadow workspace path contains dangling symlink: ${relPath}`);
+      }
+      const relTarget = relative(realShadow, targetReal);
+      if (relTarget.startsWith('..') || isAbsolute(relTarget)) {
+        throw new Error(`Shadow workspace path escapes disposable copy via symlink: ${relPath}`);
+      }
+    }
+  }
+}
+
+function createShadowWorkspace(workdir, tempRoot) {
+  const shadowDir = mkdtempSync(join(tempRoot, 'orca-shadow-ws-'));
+  const realWorkdir = realpathSync(workdir);
+  try {
+    for (const name of readdirSync(realWorkdir)) {
+      const src = join(realWorkdir, name);
+      const dst = join(shadowDir, name);
+      if (name === 'node_modules') {
+        const st = lstatSync(src);
+        symlinkSync(st.isSymbolicLink() ? readlinkSync(src) : src, dst);
+        continue;
+      }
+      cpSync(src, dst, { recursive: true, verbatimSymlinks: true });
+    }
+    return shadowDir;
+  } catch (err) {
+    rmSync(shadowDir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 export async function runCiVerifyAction(env = process.env) {
   const workdir = resolve(env.ORCA_WORKDIR || process.cwd());
   const change = (env.ORCA_CHANGE || '').trim();
   const base = (env.ORCA_BASE || '').trim();
+  // Mode is read only from ORCA_MODE (never from repo files). Protect .github/workflows/ with CODEOWNERS / required workflows.
+  const rawMode = (env.ORCA_MODE ?? '').trim();
+  const modeValid = rawMode === '' || rawMode === 'enforce' || rawMode === 'shadow';
+  const mode = rawMode === 'shadow' ? 'shadow' : 'enforce';
   const orcaCmd = (env.ORCA_CMD || '').trim();
   const orcaCliEntry = (env.ORCA_CLI_ENTRY || '').trim();
   const validatorRoot = (env.ORCA_VALIDATOR_ROOT || '').trim();
@@ -432,17 +530,30 @@ export async function runCiVerifyAction(env = process.env) {
   const checkedRevision = readCheckedRevision(workdir);
   const result = {
     schema_version: 1,
+    mode,
+    check_identity: `orca-verify:${mode}`,
     change,
     checked_revision: checkedRevision,
     verdict: 'error',
+    failure_kind: 'execution-error',
+    would_block: true,
+    advisory: false,
     execution_outcome: 'not-run',
     exit_code: 1,
+    action_exit_code: 1,
+    rule_ids: [],
     evidence_refs: {},
     seal: { status: 'none', verdict: 'none' },
     failures: [],
   };
 
   const finish = () => {
+    result.rule_ids = Array.isArray(result.seal.rule_ids) ? [...result.seal.rule_ids] : [];
+    const decision = decideActionOutcome(result.mode, result.verdict, result.failure_kind);
+    result.would_block = decision.wouldBlock;
+    result.advisory = decision.advisory;
+    result.action_exit_code = decision.actionExitCode;
+
     const safeOut = assertSafeResultPath(workdir, resultPath);
     mkdirSync(dirname(safeOut), { recursive: true });
     writeFileSync(safeOut, JSON.stringify(result, null, 2) + '\n', 'utf8');
@@ -451,26 +562,40 @@ export async function runCiVerifyAction(env = process.env) {
     }
     writeGithubOutput(env.GITHUB_OUTPUT, {
       verdict: result.verdict,
+      mode: result.mode,
+      'failure-kind': result.failure_kind,
+      'would-block': String(result.would_block),
+      advisory: String(result.advisory),
+      'check-identity': result.check_identity,
       'result-path': safeOut,
       'checked-revision': result.checked_revision,
       change: result.change,
       'seal-verdict': result.seal.verdict,
     });
-    return { exitCode: result.verdict === 'pass' ? 0 : 1, result, resultPath: safeOut };
+    return { exitCode: decision.actionExitCode, result, resultPath: safeOut };
   };
 
+  if (!modeValid) {
+    result.verdict = 'error';
+    result.failure_kind = 'execution-error';
+    result.failures.push(`Invalid ORCA_MODE: "${rawMode}" (expected "enforce" or "shadow")`);
+    return finish();
+  }
   if (!change || !CHANGE_ID_RE.test(change)) {
     result.verdict = 'error';
+    result.failure_kind = 'execution-error';
     result.failures.push(`Invalid change ID: "${change}" (expected [A-Za-z0-9][A-Za-z0-9._-]*)`);
     return finish();
   }
   if (base && (base.startsWith('-') || !BASE_REF_RE.test(base))) {
     result.verdict = 'error';
+    result.failure_kind = 'execution-error';
     result.failures.push(`Invalid base ref: "${base}"`);
     return finish();
   }
   if (!orcaCmd) {
     result.verdict = 'error';
+    result.failure_kind = 'execution-error';
     result.failures.push('ORCA_CMD is required');
     return finish();
   }
@@ -479,12 +604,14 @@ export async function runCiVerifyAction(env = process.env) {
   const changeDir = join(workspaceDir, 'changes', change);
   if (!existsSync(changeDir) || !statSync(changeDir).isDirectory()) {
     result.verdict = 'missing-evidence';
+    result.failure_kind = 'missing-evidence';
     result.failures.push(`Change directory not found: ${relative(workdir, changeDir)}`);
     return finish();
   }
 
-  const receiptPath = join(changeDir, '.orca-verify.json');
-  const beforeHash = existsSync(receiptPath) ? sha256(readFileSync(receiptPath)) : null;
+  const origReceiptPath = join(changeDir, '.orca-verify.json');
+  const priorReceiptBytes = existsSync(origReceiptPath) ? readFileSync(origReceiptPath) : null;
+  const beforeHash = priorReceiptBytes ? sha256(priorReceiptBytes) : null;
   const startedAtMs = Date.now();
 
   result.seal = readEffectiveSealVerdict(changeDir);
@@ -494,15 +621,80 @@ export async function runCiVerifyAction(env = process.env) {
   cmdArgs.push('verify', change);
   if (base) cmdArgs.push('--base', base);
 
-  const run = spawnSync(orcaCmd, cmdArgs, {
-    cwd: workdir,
-    encoding: 'utf8',
-    timeout: 300_000,
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  let shadowDir = null;
+  let execRoot = workdir;
+  let execChangeDir = changeDir;
+  let execReceiptPath = origReceiptPath;
+  let run;
+  let receiptBytes = null;
+  let afterHash = null;
+  let validators = null;
+  let greenErrors = [];
+  let redErrors = [];
+  let parsedReceipt = null;
+  let receiptReadError = null;
+  try {
+    if (mode === 'shadow') {
+      // Never write canonical receipts to the original workspace in shadow mode, not even transiently.
+      const relChange = relative(workdir, changeDir);
+      shadowDir = createShadowWorkspace(workdir, tempRoot);
+      assertPathInsideShadow(shadowDir, relChange);
+      assertPathInsideShadow(shadowDir, join(relChange, '.orca-verify.json'));
+      assertPathInsideShadow(shadowDir, join(relChange, 'phase.json'));
+      assertPathInsideShadow(shadowDir, join(relChange, '.harness'));
+      execRoot = shadowDir;
+      execChangeDir = join(shadowDir, relChange);
+      execReceiptPath = join(execChangeDir, '.orca-verify.json');
+    }
+    run = spawnSync(orcaCmd, cmdArgs, {
+      cwd: execRoot,
+      encoding: 'utf8',
+      timeout: 300_000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (!run.error && existsSync(execReceiptPath)) {
+      receiptBytes = readFileSync(execReceiptPath);
+      afterHash = sha256(receiptBytes);
+      try {
+        parsedReceipt = JSON.parse(receiptBytes.toString('utf8'));
+      } catch (e) {
+        receiptReadError = e;
+      }
+      if (isPlainObject(parsedReceipt) && parsedReceipt.mode !== 'coverage-only') {
+        validators = await loadOrcaValidators(orcaCmd, orcaCliEntry, validatorRoot);
+        greenErrors = checkFreshReceiptBindings(execRoot, execChangeDir, change, checkedRevision, parsedReceipt, {
+          beforeHash,
+          afterHash,
+          startedAtMs,
+          validators,
+          expectOutcome: 'green',
+        });
+        const execObj = isPlainObject(parsedReceipt.execution) ? parsedReceipt.execution : null;
+        if (execObj?.outcome === 'red') {
+          redErrors = checkFreshReceiptBindings(execRoot, execChangeDir, change, checkedRevision, parsedReceipt, {
+            beforeHash,
+            afterHash,
+            startedAtMs,
+            validators,
+            expectOutcome: 'red',
+          });
+        }
+      }
+    }
+  } catch (err) {
+    result.verdict = 'error';
+    result.failure_kind = 'execution-error';
+    result.failures.push(`Shadow workspace isolation failed: ${(err instanceof Error ? err.message : String(err))}`);
+    return finish();
+  } finally {
+    if (shadowDir) {
+      rmSync(shadowDir, { recursive: true, force: true });
+    }
+  }
 
   if (run.error) {
     result.verdict = 'error';
+    result.failure_kind = 'execution-error';
     result.failures.push(`Failed to execute Orca runner: ${run.error.message}`);
     return finish();
   }
@@ -510,27 +702,25 @@ export async function runCiVerifyAction(env = process.env) {
   result.exit_code = typeof run.status === 'number' ? run.status : 1;
   result.seal = readEffectiveSealVerdict(changeDir);
 
-  if (!existsSync(receiptPath)) {
+  if (receiptBytes === null) {
     result.verdict = 'missing-evidence';
+    result.failure_kind = 'missing-evidence';
     result.failures.push('Missing verification receipt (.orca-verify.json) after running orca verify');
     return finish();
   }
 
-  let receiptBytes;
-  let receipt;
-  try {
-    receiptBytes = readFileSync(receiptPath);
-    receipt = JSON.parse(receiptBytes.toString('utf8'));
-  } catch {
+  if (receiptReadError) {
     result.verdict = 'fail';
+    result.failure_kind = 'evidence-invalid';
     result.execution_outcome = 'invalid-receipt';
     result.failures.push('Verification receipt (.orca-verify.json) is invalid JSON');
     return finish();
   }
-  const afterHash = sha256(receiptBytes);
 
+  const receipt = parsedReceipt;
   if (!isPlainObject(receipt)) {
     result.verdict = 'fail';
+    result.failure_kind = 'evidence-invalid';
     result.execution_outcome = 'invalid-receipt';
     result.failures.push('Verification receipt (.orca-verify.json) root must be an object');
     return finish();
@@ -538,6 +728,7 @@ export async function runCiVerifyAction(env = process.env) {
 
   if (receipt.mode === 'coverage-only') {
     result.verdict = 'fail';
+    result.failure_kind = 'evidence-invalid';
     result.execution_outcome = 'coverage-only';
     result.failures.push('Coverage-only bookkeeping receipt is rejected; executable verification is required');
     return finish();
@@ -566,28 +757,36 @@ export async function runCiVerifyAction(env = process.env) {
     }
   }
 
-  const validators = await loadOrcaValidators(orcaCmd, orcaCliEntry, validatorRoot);
-  const validationErrors = await validateFreshExecutableReceipt(workdir, changeDir, change, checkedRevision, receipt, {
-    beforeHash,
-    afterHash,
-    startedAtMs,
-    validators,
-  });
-
-  if (run.status === 0 && validationErrors.length === 0) {
+  if (run.signal === null && run.status === 0 && greenErrors.length === 0) {
     result.verdict = 'pass';
+    result.failure_kind = 'none';
     result.exit_code = 0;
-  } else {
-    result.verdict = 'fail';
-    if (beforeHash !== null && afterHash === beforeHash) {
-      result.execution_outcome = 'stale-receipt';
-    }
-    for (const err of validationErrors) {
+    return finish();
+  }
+
+  // Otherwise fail. Classify strictly so shadow mode ONLY makes validated policy failures advisory.
+  result.verdict = 'fail';
+  if (run.signal !== null || (run.status !== 0 && run.status !== 1)) {
+    result.failure_kind = 'execution-error';
+  } else if (beforeHash !== null && afterHash === beforeHash) {
+    result.failure_kind = 'evidence-invalid';
+    result.execution_outcome = 'stale-receipt';
+  } else if (run.status === 1 && exec?.outcome === 'red') {
+    result.failure_kind = redErrors.length === 0 ? 'policy' : 'evidence-invalid';
+    for (const err of redErrors) {
       if (!result.failures.includes(err)) result.failures.push(err);
     }
-    if (result.failures.length === 0) {
-      result.failures.push(`Executable verification did not establish GREEN (exit=${result.exit_code}, mode=${String(receipt.mode)}, outcome=${result.execution_outcome})`);
-    }
+  } else if (exec?.outcome === 'inconclusive' || exec === null) {
+    result.failure_kind = 'execution-error';
+  } else {
+    result.failure_kind = 'evidence-invalid';
+  }
+
+  for (const err of greenErrors) {
+    if (!result.failures.includes(err)) result.failures.push(err);
+  }
+  if (result.failures.length === 0) {
+    result.failures.push(`Executable verification did not establish GREEN (exit=${result.exit_code}, mode=${String(receipt.mode)}, outcome=${result.execution_outcome})`);
   }
 
   return finish();
