@@ -4,7 +4,13 @@ Orca is a spec-driven design framework with TDD superpowers. This `CLAUDE.md` se
 
 ## Choose Standard or Lightweight
 
-Use the **Standard** workflow below for multi-step, cross-cutting, high-risk, or unclear changes (including any shared schema, permission, or contract edit). For one bounded, low-risk behavior with independently testable criteria, opt in to the existing **Lightweight** workflow only after the **reviewer** answers yes to all three eligibility checks in [docs/lightweight-quickstart.md](../../docs/lightweight-quickstart.md) (not merely an agent's own low-risk assessment). See [docs/lightweight-quickstart.md](../../docs/lightweight-quickstart.md) (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics) and [USAGE.md](../../USAGE.md#lightweight-spec-source). Escalate to Standard if evidence expands scope, and never auto-downgrade an active Standard change.
+Use the **Standard** workflow below for multi-step, cross-cutting, high-risk, or unclear changes (including any shared schema, permission, or contract edit). For one bounded, low-risk behavior with independently testable criteria, opt in to the existing **Lightweight** workflow only after the **reviewer** answers **yes** to all three checks (not merely an agent's own low-risk assessment):
+
+1. Both sides can agree on observable behavior before coding and map each criterion to an assertion that fails on the pre-change code.
+2. The change is independent and can be reverted without a coordinated rollback.
+3. Stored schemas, permissions, and shared contracts stay unchanged.
+
+If any answer is no or unknown, use **Standard**. Escalate to Standard if evidence expands scope, and never auto-downgrade an active Standard change. Full guide in the installed Orca package: `@gotako/orca/docs/lightweight-quickstart.md` and `@gotako/orca/USAGE.md#lightweight-spec-source` (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics).
 
 Minimal Lightweight flow (skip `proposal.md`, `design.md`, and `tasks.md`; do not mix Standard artifacts):
 1. Keep `intent.md` and one criteria source (`local:spec.md` or `github:owner/repo#n`) with `- AC-1: WHEN ... THEN ...` lines under `## Acceptance Criteria`.

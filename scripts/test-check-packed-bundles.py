@@ -57,7 +57,9 @@ class PackedBundles(unittest.TestCase):
             ("package/docs/lightweight-quickstart.md", b"# Lightweight quick start\n", 0o644),
             ("package/USAGE.md", b"## Lightweight spec source\n", 0o644),
             ("package/adapters/claude-code/CLAUDE.md",
-             b"[Guide](../../docs/lightweight-quickstart.md) [Usage](../../USAGE.md#lightweight-spec-source)\n", 0o644),
+             b"`@gotako/orca/docs/lightweight-quickstart.md` `@gotako/orca/USAGE.md#lightweight-spec-source`\n", 0o644),
+            ("package/adapters/codex/AGENTS.md",
+             b"`@gotako/orca/docs/lightweight-quickstart.md` `@gotako/orca/USAGE.md#lightweight-spec-source`\n", 0o644),
         ]
         for name, data, mode in self.entries:
             path = self.install / name.removeprefix("package/")
@@ -131,12 +133,12 @@ class PackedBundles(unittest.TestCase):
         self.reject("missing installed file: docs/lightweight-quickstart.md")
 
     def test_broken_adapter_link(self):
-        entries = [(p, b"[Missing](../../docs/missing.md)\n" if p.endswith("/CLAUDE.md") else data, mode)
+        entries = [(p, b"`@gotako/orca/docs/missing.md`\n" if p.endswith("/CLAUDE.md") else data, mode)
                    for p, data, mode in self.entries]
         self.reject("broken packed adapter link", entries)
 
     def test_broken_adapter_anchor(self):
-        entries = [(p, b"[Bad](../../USAGE.md#missing-anchor)\n" if p.endswith("/CLAUDE.md") else data, mode)
+        entries = [(p, b"`@gotako/orca/USAGE.md#missing-anchor`\n" if p.endswith("/AGENTS.md") else data, mode)
                    for p, data, mode in self.entries]
         self.reject("broken packed adapter anchor", entries)
 

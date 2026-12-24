@@ -103,28 +103,33 @@ def check(source, archive, installed):
             raise ValueError(f"missing packed doc: {doc_path}")
         if installed is not None:
             compare(packed[doc_path], installed_file(installed, doc_path), doc_path, "installed")
-    claude_adapter = "adapters/claude-code/CLAUDE.md"
-    if claude_adapter not in packed:
-        raise ValueError(f"missing packed adapter: {claude_adapter}")
+    adapters = ("adapters/claude-code/CLAUDE.md", "adapters/codex/AGENTS.md")
     with tarfile.open(archive, "r:gz") as tar:
-        adapter_text = tar.extractfile(f"package/{claude_adapter}").read().decode("utf-8")
-        for link, anchor in re.findall(r"\]\((\.\./\.\./[^)#]+)(?:#([^)]+))?\)", adapter_text):
-            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(claude_adapter), link))
-            if resolved not in packed:
-                raise ValueError(f"broken packed adapter link {link} -> {resolved}")
-            if installed is not None:
-                installed_file(installed, resolved)
-            if anchor:
-                target_text = tar.extractfile(f"package/{resolved}").read().decode("utf-8")
-                slugs = set()
-                for line in target_text.splitlines():
-                    heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
-                    if heading:
-                        slug = re.sub(r"[^\w\s-]", "", heading.group(1).lower()).strip()
-                        slugs.add(re.sub(r"\s+", "-", slug))
-                if anchor.lower() not in slugs:
-                    raise ValueError(f"broken packed adapter anchor {link}#{anchor}")
-    print("Verified packed docs and adapter relative links")
+        for adapter in adapters:
+            if adapter not in packed:
+                raise ValueError(f"missing packed adapter: {adapter}")
+            adapter_text = tar.extractfile(f"package/{adapter}").read().decode("utf-8")
+            refs = []
+            for link, anchor in re.findall(r"\]\((\.\./\.\./[^)#]+)(?:#([^)]+))?\)", adapter_text):
+                refs.append((link, posixpath.normpath(posixpath.join(posixpath.dirname(adapter), link)), anchor))
+            for rel, anchor in re.findall(r"@gotako/orca/([A-Za-z0-9._/-]+)(?:#([A-Za-z0-9._-]+))?", adapter_text):
+                refs.append((f"@gotako/orca/{rel}", posixpath.normpath(rel), anchor))
+            for display, resolved, anchor in refs:
+                if resolved not in packed:
+                    raise ValueError(f"broken packed adapter link {display} -> {resolved}")
+                if installed is not None:
+                    installed_file(installed, resolved)
+                if anchor:
+                    target_text = tar.extractfile(f"package/{resolved}").read().decode("utf-8")
+                    slugs = set()
+                    for line in target_text.splitlines():
+                        heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+                        if heading:
+                            slug = re.sub(r"[^\w\s-]", "", heading.group(1).lower()).strip()
+                            slugs.add(re.sub(r"\s+", "-", slug))
+                    if anchor.lower() not in slugs:
+                        raise ValueError(f"broken packed adapter anchor {display}#{anchor}")
+    print("Verified packed docs and adapter references")
 
 
 if __name__ == "__main__":

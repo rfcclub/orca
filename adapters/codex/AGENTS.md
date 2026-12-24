@@ -6,7 +6,13 @@ Orca is a spec-driven design framework with TDD enforcement. Follow the workflow
 
 ## Choose Standard or Lightweight
 
-Use **Standard** (all phases below) for multi-step, cross-cutting, high-risk, or unclear changes, including any edit to stored schemas, permissions, or shared contracts. For one bounded, low-risk behavior with independently testable criteria, opt in to **Lightweight** only after the **reviewer** answers yes to all three eligibility checks in `docs/lightweight-quickstart.md` (not merely an agent's own low-risk assessment). See `docs/lightweight-quickstart.md` (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics) and `USAGE.md#lightweight-spec-source`. Load optional planning, debugging, and subagent skills only when needed. Escalate to Standard if scope expands; never auto-downgrade active Standard work.
+Use **Standard** (all phases below) for multi-step, cross-cutting, high-risk, or unclear changes, including any edit to stored schemas, permissions, or shared contracts. For one bounded, low-risk behavior with independently testable criteria, opt in to **Lightweight** only after the **reviewer** answers **yes** to all three checks (not merely an agent's own low-risk assessment):
+
+1. Both sides can agree on observable behavior before coding and map each criterion to an assertion that fails on the pre-change code.
+2. The change is independent and can be reverted without a coordinated rollback.
+3. Stored schemas, permissions, and shared contracts stay unchanged.
+
+If any answer is no or unknown, use **Standard**. Load optional planning, debugging, and subagent skills only when needed. Escalate to Standard if scope expands; never auto-downgrade active Standard work. Full guide in the installed Orca package: `@gotako/orca/docs/lightweight-quickstart.md` and `@gotako/orca/USAGE.md#lightweight-spec-source` (Cynefin decision aid, progressive disclosure, hard guarantees vs optional heuristics).
 
 ### Lightweight Quick Path (opt-in)
 
