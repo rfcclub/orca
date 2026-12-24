@@ -25,9 +25,34 @@ cd "$D"
 | `neon` | Regular bugfixes and non-stateful code | Balanced `auto` formal + `auto` test/build checks |
 | `helium` | Stateful (`budget`, `cap`, `quota`, `rateLimit`, `transition`, `permission`) or auth/security changes | Escalates formal verification (`gdp-wired` `required` when stateful rules appear) + full rigor |
 
-## 3. Sisters-Only Verification (`--sisters-only`)
+## 3. Configured Actor Verification (`--sisters-only`)
 
-Use `--sisters-only` (optionally `--actor <sister-id>`) when running internal Colony work so `orca check` verifies the active actor against `openspec/actors.yaml`, `.orca/sisters.json`, or the Colony sisters roster (`aura`, `aria`, `coda`, `lyra`, `vesta`, `samus`, `lumina`, `eve`, `iris`, `lila`, `maria`, `luna`, `carin`, `miriam`, `erza`, `europa`, `rina`, `mira`, `thoor`, etc.) before emitting `SHIP`.
+Orca ships with no built-in deployment identities or rosters. Under `--sisters-only`, `orca check` enforces two host inputs:
+
+1. **Host identity precedence:** `ORCA_ACTOR` > `AGENT_ID` > any variable listed in comma-separated `ORCA_ACTOR_ENV` (empty by default). Repo-local `git config user.name` and unverified `--actor` flags never supply identity under `--sisters-only`.
+2. **Host-owned roster (`ORCA_TRUSTED_ROSTER_PATH`):** an absolute path outside the candidate checkout pointing to a YAML file using the `openspec/actors.yaml` schema. List every identity you want trusted, including any harness-qualified aliases (for example, `alice-cli` alongside `alice`). A missing file or omitted name refuses with `COLONY-ACTOR-REJECTED`.
+
+Example host roster (`/abs/path/to/host-roster.yaml`):
+
+```yaml
+agents:
+  - alice
+  - alice-cli
+reviewers:
+  - login: reviewer-bot
+    kind: agent
+```
+
+Migration smoke example (using generic identities):
+
+```bash
+ORCA_ACTOR=alice \
+ORCA_TRUSTED_ROSTER_PATH=/abs/path/to/host-roster.yaml \
+orca check --sisters-only --profile auto --require-isolation \
+  --test-cmd "npm test" --build-cmd "npm run build"
+```
+
+If an existing launcher sets a custom env variable instead of `ORCA_ACTOR` or `AGENT_ID`, opt it in explicitly with `ORCA_ACTOR_ENV=MY_AGENT_VAR`. Without `--sisters-only`, advisory mode also checks repo-local `openspec/actors.yaml` and `.orca/sisters.json`, which are never trusted for enforcement.
 
 ## 4. Formal Invariant Laws (`gdp-wired@0.73.0`)
 
@@ -40,5 +65,7 @@ Whenever adding or modifying stateful logic, annotate the invariant directly in 
 Then verify locally:
 
 ```bash
+ORCA_ACTOR=alice \
+ORCA_TRUSTED_ROSTER_PATH=/abs/path/to/host-roster.yaml \
 orca check --sisters-only --profile auto --test-cmd "npm test" --build-cmd "npm run build"
 ```

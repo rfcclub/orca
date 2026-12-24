@@ -54,7 +54,7 @@ export interface IssueCheckOptions {
   profile?: OrcaProfileMode
   /** Require recognized Colony family actor (from openspec/actors.yaml, .orca/sisters.json, or sisters roster). */
   sistersOnly?: boolean
-  /** Override actor identity (defaults to ORCA_ACTOR / ANIMA_AGENT / AGENT_ID / git user.name). */
+  /** Override actor identity (defaults to ORCA_ACTOR / AGENT_ID / configured ORCA_ACTOR_ENV / git user.name). */
   actor?: string
   /** Block if workspace is not isolated (shared master/main or legacy ovnfs checkout). */
   requireIsolation?: boolean
@@ -506,7 +506,7 @@ export async function runIssueCheck(opts: IssueCheckOptions = {}): Promise<Issue
       type: 'SECURITY_RISK',
       severity: 'CRITICAL',
       rule_id: 'COLONY-ACTOR-REJECTED',
-      evidence: `--sisters-only refused identity "${colonyActor.actor || '(empty)'}" (${colonyActor.source}; requires host identity matching Colony sisters roster or ORCA_TRUSTED_ROSTER_PATH)`,
+      evidence: `--sisters-only refused identity "${colonyActor.actor || '(empty)'}" (${colonyActor.source}; set ORCA_ACTOR, AGENT_ID, or a variable listed in ORCA_ACTOR_ENV and point ORCA_TRUSTED_ROSTER_PATH to a host-owned roster YAML outside the checkout)`,
     })
   }
 
