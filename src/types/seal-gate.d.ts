@@ -143,6 +143,16 @@ declare module 'seal-gate' {
     ): Promise<unknown>;
   };
 
+  export function reviewForgePlan(
+    input: unknown,
+    parentInput?: unknown,
+  ): {
+    verdict: 'PASS' | 'PASS_WITH_WARNINGS' | 'ESCALATE_TO_REVIEWER' | 'BLOCK';
+    blocking_issues: SealIssue[];
+    non_blocking_issues: SealIssue[];
+    deterministic_findings: SealIssue[];
+  };
+
   export const Seal: {
     withTrustMemory(memory: TrustMemory): void;
     withLLM(adapter: unknown): void;

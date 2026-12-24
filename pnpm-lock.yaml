@@ -18,8 +18,8 @@ importers:
         specifier: 4.10.2
         version: 4.10.2
       seal-gate:
-        specifier: file:vendor/seal-gate-0.6.1.tgz
-        version: file:vendor/seal-gate-0.6.1.tgz
+        specifier: file:vendor/seal-gate-0.6.1-ad2146e.tgz
+        version: file:vendor/seal-gate-0.6.1-ad2146e.tgz
       yaml:
         specifier: ^2.8.3
         version: 2.9.0
@@ -353,8 +353,8 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
 
-  seal-gate@file:vendor/seal-gate-0.6.1.tgz:
-    resolution: {integrity: sha512-DIm9g7iNlIxxSMPoicXNWjPYbMxwldC+nSjvOf9QzvXSx3hQCl3FjZh/Bb+U+UIjKF4ve5mZWe8n/v+B+BugQw==, tarball: file:vendor/seal-gate-0.6.1.tgz}
+  seal-gate@file:vendor/seal-gate-0.6.1-ad2146e.tgz:
+    resolution: {integrity: sha512-D0w/GZEpVIcoUKG1d/wTvjnS81pWApQ/slzTOQ5NUg5CiBKyjlFPvFEuw66OHBFT2+wp8dWMaljLESRCNZ1fkQ==, tarball: file:vendor/seal-gate-0.6.1-ad2146e.tgz}
     version: 0.6.1
     engines: {node: '>=22.5.0'}
     hasBin: true
@@ -722,7 +722,7 @@ snapshots:
       '@rolldown/binding-win32-arm64-msvc': 1.2.3
       '@rolldown/binding-win32-x64-msvc': 1.2.3
 
-  seal-gate@file:vendor/seal-gate-0.6.1.tgz: {}
+  seal-gate@file:vendor/seal-gate-0.6.1-ad2146e.tgz: {}
 
   siginfo@2.0.0: {}
 

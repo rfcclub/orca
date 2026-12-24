@@ -45,8 +45,8 @@
     "docs/lightweight-quickstart.md",
     "docs/html-report.md",
     "docs/github-action.md",
-    "vendor/seal-gate-0.6.1.tgz",
-    "vendor/seal-gate-0.6.1.sha256",
+    "vendor/seal-gate-0.6.1-ad2146e.tgz",
+    "vendor/seal-gate-0.6.1-ad2146e.sha256",
     "vendor/gotako-hammerhead-debug-0.5.0.tgz",
     "vendor/gotako-hammerhead-debug-0.5.0.sha256",
     "vendor/gotako-pilotfish-0.2.0.tgz",
@@ -70,7 +70,7 @@
   "dependencies": {
     "@gotako/hammerhead-debug": "file:vendor/gotako-hammerhead-debug-0.5.0.tgz",
     "fast-check": "4.10.2",
-    "seal-gate": "file:vendor/seal-gate-0.6.1.tgz",
+    "seal-gate": "file:vendor/seal-gate-0.6.1-ad2146e.tgz",
     "yaml": "^2.8.3",
     "zod": "^4.3.6",
     "@gotako/pilotfish": "file:vendor/gotako-pilotfish-0.2.0.tgz"
