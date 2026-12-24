@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { stringify as toYaml } from 'yaml';
 import { compileContract } from '../../src/contract/compile.js';
+import { reviewedCodeDiff } from '../../src/harness/code-diff.js';
 import { sourceBinding } from '../../src/verify/execution.js';
 import { buildVerificationReportData, renderVerificationHtml } from '../../src/verify/html-report.js';
 
@@ -218,12 +219,19 @@ describe('offline HTML verification report (#95)', () => {
     const verify = runCli(p.root, ['verify', 'demo', '--skip-state-check']);
     expect(verify.status, verify.stdout + verify.stderr).toBe(0);
 
-    // Default excluded path: orca/changes/demo/report.html
+    // Default machine-artifact path: orca/changes/demo/.harness/report.html
+    // Confirm Lightweight reviewedCodeDiff stays clean before and after default render in a tracked repo.
+    const diffBefore = reviewedCodeDiff(p.change, { lightweight: true });
+    expect(diffBefore).toBe('');
     expect(runCli(p.root, ['report', 'demo']).status).toBe(0);
     expect(runCli(p.root, ['report', 'demo']).status).toBe(0);
+    expect(reviewedCodeDiff(p.change, { lightweight: true })).toBe('');
     const afterDefault = buildVerificationReportData(p.root, p.change, 'demo');
     expect(afterDefault.receiptState).toBe('executable');
     expect(afterDefault.summary.passed).toBe(1);
+    // Other files inside the change directory (including old report.html and non-report .harness paths) are refused.
+    expect(runCli(p.root, ['report', 'demo', '--out', join(p.change, 'report.html')]).status).toBe(1);
+    expect(runCli(p.root, ['report', 'demo', '--out', join(p.change, '.harness', 'other.html')]).status).toBe(1);
 
     // Outside-project path
     const outsideDir = mkdtempSync(join(tmpdir(), 'orca-html-out-'));
@@ -347,23 +355,41 @@ describe('offline HTML verification report (#95)', () => {
     expect(mutated.receiptReasons.join(' ')).toContain('test file changed: tests/custom.test.ts');
   });
 
-  it('orders numeric Seal verdicts, ignores plan verdicts, and fails closed on corrupt newest verdict or pending recheck', () => {
+  it('orders numeric Seal verdicts, prevents task PASS from hiding change BLOCK, ignores plan verdicts, and fails closed', () => {
     const p = makeProject('demo');
     const verdictDir = join(p.change, '.harness', 'gate-verdicts');
     mkdirSync(verdictDir, { recursive: true });
+
+    // Task-only PASS with no change-level verdict does not become a change-level PASS.
+    writeFileSync(join(verdictDir, '500.json'), JSON.stringify({ task_id: 'T1', verdict: 'PASS', trust_score: 100, blocking_issues: [] }));
+    expect(buildVerificationReportData(p.root, p.change, 'demo', { skipGitCheck: true }).seal).toBeNull();
+    rmSync(join(verdictDir, '500.json'));
+
     writeFileSync(join(verdictDir, '2.json'), JSON.stringify({ verdict: 'PASS', trust_score: 90, blocking_issues: [] }));
     writeFileSync(join(verdictDir, '10.json'), JSON.stringify({ verdict: 'REVISE', trust_score: 70, blocking_issues: [] }));
     writeFileSync(join(verdictDir, '999999-plan.json'), JSON.stringify({ kind: 'plan', artifact: 'plan.json', verdict: 'PASS' }));
 
     const ordered = buildVerificationReportData(p.root, p.change, 'demo', { skipGitCheck: true });
-    expect(ordered.seal?.file).toBe('10.json');
+    expect(ordered.seal?.scope).toBe('change');
     expect(ordered.seal?.verdict).toBe('REVISE');
 
-    // Corrupt newest numeric verdict fails closed to BLOCK (does not fall back to 10.json or 2.json).
-    writeFileSync(join(verdictDir, '20.json'), '{not-json');
+    // Change-level BLOCK followed by a task-only PASS must keep reporting BLOCK (never green PASS).
+    writeFileSync(join(verdictDir, '1000.json'), JSON.stringify({
+      verdict: 'BLOCK',
+      trust_score: 40,
+      blocking_issues: [{ rule_id: 'TW900', type: 'evidence', severity: 'HIGH', evidence: 'Blocking change issue' }],
+    }));
+    writeFileSync(join(verdictDir, '2000.json'), JSON.stringify({ task_id: 'T2', verdict: 'PASS', trust_score: 100, blocking_issues: [] }));
+    const blocked = buildVerificationReportData(p.root, p.change, 'demo', { skipGitCheck: true });
+    expect(blocked.seal?.verdict).toBe('BLOCK');
+    expect(blocked.seal?.scope).toBe('change');
+    expect(blocked.seal?.blocking_issues[0]?.rule_id).toBe('TW900');
+
+    // Corrupt verdict fails closed to BLOCK (does not fall back to older verdicts).
+    writeFileSync(join(verdictDir, '3000.json'), '{not-json');
     const corrupt = buildVerificationReportData(p.root, p.change, 'demo', { skipGitCheck: true });
-    expect(corrupt.seal?.file).toBe('20.json');
     expect(corrupt.seal?.verdict).toBe('BLOCK');
+    expect(corrupt.seal?.blocking_issues[0]?.type).toBe('invalid-verdict');
 
     // Pending recheck marker fails closed to BLOCK.
     const pendingDir = join(p.change, '.harness', '.gate-code-recheck-pending');

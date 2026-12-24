@@ -59,7 +59,9 @@ function isInside(base: string, target: string): boolean {
 
 function assertSafeOutputPath(root: string, changeDir: string, outPath: string): string {
   const absOut = resolve(outPath);
-  const defaultReport = join(realpathSync(changeDir), 'report.html');
+  const changeReal = realpathSync(changeDir);
+  const harnessDir = join(changeReal, '.harness');
+  const defaultReport = join(harnessDir, 'report.html');
 
   // Reject symlinks directly at the target path (including broken symlinks) so --out cannot alias evidence.
   let existingStat: ReturnType<typeof lstatSync> | null = null;
@@ -75,19 +77,33 @@ function assertSafeOutputPath(root: string, changeDir: string, outPath: string):
     throw new Error(`Refusing to write report to non-regular file target: ${absOut}`);
   }
 
+  // Reject symlinked .harness directory when targeting the default report location.
+  let harnessIsSymlink = false;
+  try {
+    harnessIsSymlink = lstatSync(harnessDir).isSymbolicLink();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  if (harnessIsSymlink && absOut.toLowerCase() === defaultReport.toLowerCase()) {
+    throw new Error(`Refusing to write report through symlinked .harness directory: ${absOut}`);
+  }
+
   const rootReal = realpathSync(root);
-  const changeReal = realpathSync(changeDir);
   const canonicalOut = resolveWithExistingAncestor(absOut);
   const outLower = canonicalOut.toLowerCase();
   const baseLower = basename(canonicalOut).toLowerCase();
+  const isDefaultReport = !harnessIsSymlink && outLower === defaultReport.toLowerCase();
 
   if (PROTECTED_BASENAMES.has(baseLower)) {
     throw new Error(`Refusing to write report to protected file path: ${absOut}`);
   }
 
   const parts = canonicalOut.split(/[\\/]/).map(s => s.toLowerCase());
-  if (parts.includes('.harness') || parts.includes('.git')) {
-    throw new Error(`Refusing to write report inside protected directory: ${absOut}`);
+  if (parts.includes('.git')) {
+    throw new Error(`Refusing to write report inside protected directory (.git): ${absOut}`);
+  }
+  if (parts.includes('.harness') && !isDefaultReport) {
+    throw new Error(`Refusing to write report inside protected directory (.harness): ${absOut}`);
   }
 
   if (isInside(rootReal, canonicalOut)) {
@@ -98,8 +114,8 @@ function assertSafeOutputPath(root: string, changeDir: string, outPath: string):
     }
   }
 
-  if (isInside(changeReal, canonicalOut) && outLower !== defaultReport.toLowerCase()) {
-    throw new Error(`Refusing to write report to protected change path (only report.html is allowed inside a change directory): ${absOut}`);
+  if (isInside(changeReal, canonicalOut) && !isDefaultReport) {
+    throw new Error(`Refusing to write report to protected change path (only .harness/report.html is allowed inside a change directory): ${absOut}`);
   }
 
   // If the target already exists, only overwrite a previously generated Orca offline HTML report.
@@ -133,7 +149,7 @@ export function cmdReport(name: string, opts: ReportCommandOptions = {}): number
   }
   const root = getProjectRoot();
   const changeDir = getChangeDir(name);
-  const outPath = opts.out ? resolve(opts.out) : join(changeDir, 'report.html');
+  const outPath = opts.out ? resolve(opts.out) : join(changeDir, '.harness', 'report.html');
   try {
     const safeOut = assertSafeOutputPath(root, changeDir, outPath);
     const data = buildVerificationReportData(root, changeDir, name);

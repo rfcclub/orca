@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { compileContract, type Diagnostic, type Obligation } from '../contract/compile.js';
-import { hasPendingRecheck } from '../harness/gate-plan.js';
+import { hasPendingRecheck, readLatestVerdicts } from '../harness/gate-plan.js';
 import { VERIFY_FILE } from '../legacy.js';
 import { hashBytes, methodPassRefusal, selectedFile, sourceBinding, validateExecutionReceipt,
   type ExecutionReceipt } from './execution.js';
@@ -44,6 +44,7 @@ export interface ReportSealFinding {
 
 export interface ReportSealSummary {
   file: string;
+  scope?: string;
   verdict: string;
   trust_score?: number;
   risk_level?: string;
@@ -213,26 +214,16 @@ function readLatestSealVerdict(changeDir: string): ReportSealSummary | null {
       'A gate-code recheck is pending or did not finish; verdict fails closed to BLOCK.',
     );
   }
-  const verdictDir = join(changeDir, '.harness', 'gate-verdicts');
-  if (!existsSync(verdictDir)) return null;
-  let files: string[];
-  try {
-    files = readdirSync(verdictDir)
-      .filter(f => /^(\d+)\.json$/.test(f))
-      .sort((a, b) => BigInt(b.slice(0, -5)) > BigInt(a.slice(0, -5)) ? 1 : BigInt(b.slice(0, -5)) < BigInt(a.slice(0, -5)) ? -1 : 0);
-  } catch {
-    return failClosedSeal('gate-verdicts', 'verdict-dir-unreadable', 'Seal verdict directory could not be read; fails closed to BLOCK.');
-  }
-  if (files.length === 0) return null;
+  const latest = readLatestVerdicts(changeDir);
+  if (!latest.code) return null;
 
-  const file = files[0]!;
-  const parsed = readJsonFile(join(verdictDir, file));
-  if (!parsed.ok || !isPlainObject(parsed.value)) {
-    return failClosedSeal(file, 'corrupt-verdict', `Latest Seal verdict ${file} could not be parsed; fails closed to BLOCK.`);
-  }
-  const obj = parsed.value;
-  if (obj.kind === 'plan' || obj.artifact === 'plan.json') {
-    return failClosedSeal(file, 'unexpected-plan-verdict', `Latest numeric verdict file ${file} is a plan record; fails closed to BLOCK.`);
+  const obj = latest.code as Record<string, unknown>;
+  if (obj.harness_unwritable === true) {
+    return failClosedSeal(
+      '.harness',
+      'harness-unwritable',
+      'Seal .harness directory is not writable; verdict fails closed to BLOCK.',
+    );
   }
   const rawIssues = Array.isArray(obj.blocking_issues)
     ? obj.blocking_issues
@@ -248,9 +239,28 @@ function readLatestSealVerdict(changeDir: string): ReportSealSummary | null {
   const advisory_notes = Array.isArray(obj.advisory_notes)
     ? obj.advisory_notes.filter((n): n is string => typeof n === 'string')
     : [];
+
+  if (obj.invalid_receipt === true) {
+    const rawDetail = typeof obj.raw_verdict === 'string' ? ` (raw verdict: ${obj.raw_verdict})` : '';
+    return {
+      file: 'invalid-verdict',
+      verdict: 'BLOCK',
+      blocking_issues: [
+        {
+          type: 'invalid-verdict',
+          severity: 'HIGH',
+          evidence: `A Seal verdict receipt is corrupt or unrecognized${rawDetail}; fails closed to BLOCK.`,
+        },
+        ...blocking_issues,
+      ],
+      advisory_notes,
+    };
+  }
+  const taskId = typeof obj.task_id === 'string' && obj.task_id.length > 0 ? obj.task_id : undefined;
   return {
-    file,
-    verdict: typeof obj.verdict === 'string' ? obj.verdict : 'UNKNOWN',
+    file: taskId ? `task:${taskId}` : 'effective-code-verdict',
+    scope: taskId ? `task:${taskId}` : 'change',
+    verdict: typeof obj.verdict === 'string' ? obj.verdict : 'BLOCK',
     ...(typeof obj.trust_score === 'number' ? { trust_score: obj.trust_score } : {}),
     ...(typeof obj.risk_level === 'string' ? { risk_level: obj.risk_level } : {}),
     ...(typeof obj.timestamp === 'string' ? { timestamp: obj.timestamp } : {}),
@@ -665,6 +675,7 @@ export function renderVerificationHtml(data: VerificationReportData): string {
 <p><span class="badge ${sealVerdictClass(data.seal.verdict)}">${e(data.seal.verdict)}</span>
 ${data.seal.trust_score !== undefined ? ` trust_score=${e(String(data.seal.trust_score))}` : ''}
 ${data.seal.risk_level ? ` · risk=${e(data.seal.risk_level)}` : ''}
+${data.seal.scope ? ` · scope=${e(data.seal.scope)}` : ''}
 · <span class="mono muted">${e(data.seal.file)}</span></p>
 ${data.seal.blocking_issues.length === 0
   ? '<p class="muted">No blocking issues recorded.</p>'
