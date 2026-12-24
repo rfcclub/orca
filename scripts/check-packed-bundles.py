@@ -108,12 +108,22 @@ def check(source, archive, installed):
         raise ValueError(f"missing packed adapter: {claude_adapter}")
     with tarfile.open(archive, "r:gz") as tar:
         adapter_text = tar.extractfile(f"package/{claude_adapter}").read().decode("utf-8")
-    for link in re.findall(r"\]\((\.\./\.\./[^)#]+)", adapter_text):
-        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(claude_adapter), link))
-        if resolved not in packed:
-            raise ValueError(f"broken packed adapter link {link} -> {resolved}")
-        if installed is not None:
-            installed_file(installed, resolved)
+        for link, anchor in re.findall(r"\]\((\.\./\.\./[^)#]+)(?:#([^)]+))?\)", adapter_text):
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(claude_adapter), link))
+            if resolved not in packed:
+                raise ValueError(f"broken packed adapter link {link} -> {resolved}")
+            if installed is not None:
+                installed_file(installed, resolved)
+            if anchor:
+                target_text = tar.extractfile(f"package/{resolved}").read().decode("utf-8")
+                slugs = set()
+                for line in target_text.splitlines():
+                    heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+                    if heading:
+                        slug = re.sub(r"[^\w\s-]", "", heading.group(1).lower()).strip()
+                        slugs.add(re.sub(r"\s+", "-", slug))
+                if anchor.lower() not in slugs:
+                    raise ValueError(f"broken packed adapter anchor {link}#{anchor}")
     print("Verified packed docs and adapter relative links")
 
 
