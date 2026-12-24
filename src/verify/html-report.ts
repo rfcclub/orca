@@ -1,8 +1,13 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { z } from 'zod';
 import { compileContract, type Diagnostic, type Obligation } from '../contract/compile.js';
+import { hasPendingRecheck } from '../harness/gate-plan.js';
 import { VERIFY_FILE } from '../legacy.js';
-import { hashBytes, selectedFile, sourceBinding, type ExecutionReceipt } from './execution.js';
+import { hashBytes, methodPassRefusal, selectedFile, sourceBinding, validateExecutionReceipt,
+  type ExecutionReceipt } from './execution.js';
+
+export const HTML_REPORT_MARKER = '<!-- orca-offline-html-report:v1 -->';
 
 export type ObligationResultStatus =
   | 'passed'
@@ -94,6 +99,68 @@ const SAFE_CLASSES = new Set([
   'executable', 'missing', 'invalid', 'pass', 'revise', 'block', 'escalate', 'other',
 ]);
 
+const sourceBindingSchema = z.object({
+  head: z.string().min(1),
+  diff_sha256: z.string().min(1),
+  tree_sha256: z.string().min(1),
+});
+
+const runnerSchema = z.object({
+  entry: z.string().min(1),
+  sha256: z.string().min(1),
+  version: z.string().min(1),
+  node_version: z.string().min(1),
+  framework: z.enum([
+    'bun', 'python-unittest', 'junit-maven', 'go-test',
+    'cargo-test', 'dotnet-test', 'cmake-gtest', 'godot-gut',
+  ]).optional(),
+});
+
+const replaySchema = z.object({
+  passed: z.literal(true),
+  base_revision: z.string().regex(/^[a-f0-9]{40,64}$/),
+  setup: z.object({ harness: z.record(z.string(), z.string()) }),
+});
+
+const executableReceiptSchema = z.object({
+  version: z.literal(1),
+  mode: z.literal('executable'),
+  change: z.string(),
+  passed: z.boolean(),
+  execution_verified: z.boolean(),
+  inputs: z.record(z.string(), z.string().nullable()),
+  execution: z.object({
+    version: z.literal(1),
+    outcome: z.enum(['green', 'red', 'inconclusive']),
+    source: sourceBindingSchema,
+    tests: z.record(z.string(), z.string()),
+    runner: runnerSchema,
+    selection: z.array(z.unknown()),
+    command: z.object({
+      executable: z.string(),
+      args: z.array(z.string()),
+      exit_code: z.number().int().nullable(),
+      stdout: z.string(),
+      stderr: z.string(),
+    }),
+    report: z.string(),
+    report_sha256: z.string().min(1),
+    assertions: z.array(z.object({
+      id: z.string(),
+      test: z.string(),
+      name: z.string(),
+      status: z.string(),
+      failures: z.array(z.string()),
+      evidence: z.literal('method-pass').optional(),
+    })),
+    reasons: z.array(z.string()),
+    started_at: z.string(),
+    finished_at: z.string(),
+  }).passthrough(),
+  spec_source: z.object({ source: z.string(), sha256: z.string() }).optional(),
+  replay: replaySchema.nullable().optional(),
+});
+
 export function escapeHtml(raw: string): string {
   return raw
     .replaceAll('&', '&amp;')
@@ -117,52 +184,79 @@ function sealVerdictClass(verdict: string): string {
   return 'other';
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function readJsonFile(path: string): { ok: true; value: unknown } | { ok: false; error: string } {
   try {
     return { ok: true, value: JSON.parse(readFileSync(path, 'utf8')) };
   } catch {
-    return { ok: false, error: 'Receipt JSON could not be parsed' };
+    return { ok: false, error: 'JSON could not be parsed' };
   }
 }
 
+function failClosedSeal(file: string, type: string, evidence: string): ReportSealSummary {
+  return {
+    file,
+    verdict: 'BLOCK',
+    blocking_issues: [{ type, severity: 'HIGH', evidence }],
+    advisory_notes: [],
+  };
+}
+
 function readLatestSealVerdict(changeDir: string): ReportSealSummary | null {
+  if (hasPendingRecheck(changeDir)) {
+    return failClosedSeal(
+      '.gate-code-recheck-pending',
+      'recheck-pending',
+      'A gate-code recheck is pending or did not finish; verdict fails closed to BLOCK.',
+    );
+  }
   const verdictDir = join(changeDir, '.harness', 'gate-verdicts');
   if (!existsSync(verdictDir)) return null;
   let files: string[];
   try {
-    files = readdirSync(verdictDir).filter(f => f.endsWith('.json')).sort().reverse();
+    files = readdirSync(verdictDir)
+      .filter(f => /^(\d+)\.json$/.test(f))
+      .sort((a, b) => BigInt(b.slice(0, -5)) > BigInt(a.slice(0, -5)) ? 1 : BigInt(b.slice(0, -5)) < BigInt(a.slice(0, -5)) ? -1 : 0);
   } catch {
-    return null;
+    return failClosedSeal('gate-verdicts', 'verdict-dir-unreadable', 'Seal verdict directory could not be read; fails closed to BLOCK.');
   }
-  for (const file of files) {
-    const parsed = readJsonFile(join(verdictDir, file));
-    if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) continue;
-    const obj = parsed.value as Record<string, unknown>;
-    const rawIssues = Array.isArray(obj.blocking_issues)
-      ? obj.blocking_issues
-      : Array.isArray(obj.blockingIssues) ? obj.blockingIssues : [];
-    const blocking_issues: ReportSealFinding[] = rawIssues
-      .filter((i): i is Record<string, unknown> => Boolean(i) && typeof i === 'object' && !Array.isArray(i))
-      .map(i => ({
-        type: typeof i.type === 'string' ? i.type : 'finding',
-        severity: typeof i.severity === 'string' ? i.severity : 'UNKNOWN',
-        evidence: typeof i.evidence === 'string' ? i.evidence : '',
-        ...(typeof i.rule_id === 'string' ? { rule_id: i.rule_id } : {}),
-      }));
-    const advisory_notes = Array.isArray(obj.advisory_notes)
-      ? obj.advisory_notes.filter((n): n is string => typeof n === 'string')
-      : [];
-    return {
-      file,
-      verdict: typeof obj.verdict === 'string' ? obj.verdict : 'UNKNOWN',
-      ...(typeof obj.trust_score === 'number' ? { trust_score: obj.trust_score } : {}),
-      ...(typeof obj.risk_level === 'string' ? { risk_level: obj.risk_level } : {}),
-      ...(typeof obj.timestamp === 'string' ? { timestamp: obj.timestamp } : {}),
-      blocking_issues,
-      advisory_notes,
-    };
+  if (files.length === 0) return null;
+
+  const file = files[0]!;
+  const parsed = readJsonFile(join(verdictDir, file));
+  if (!parsed.ok || !isPlainObject(parsed.value)) {
+    return failClosedSeal(file, 'corrupt-verdict', `Latest Seal verdict ${file} could not be parsed; fails closed to BLOCK.`);
   }
-  return null;
+  const obj = parsed.value;
+  if (obj.kind === 'plan' || obj.artifact === 'plan.json') {
+    return failClosedSeal(file, 'unexpected-plan-verdict', `Latest numeric verdict file ${file} is a plan record; fails closed to BLOCK.`);
+  }
+  const rawIssues = Array.isArray(obj.blocking_issues)
+    ? obj.blocking_issues
+    : Array.isArray(obj.blockingIssues) ? obj.blockingIssues : [];
+  const blocking_issues: ReportSealFinding[] = rawIssues
+    .filter(isPlainObject)
+    .map(i => ({
+      type: typeof i.type === 'string' ? i.type : 'finding',
+      severity: typeof i.severity === 'string' ? i.severity : 'UNKNOWN',
+      evidence: typeof i.evidence === 'string' ? i.evidence : '',
+      ...(typeof i.rule_id === 'string' ? { rule_id: i.rule_id } : {}),
+    }));
+  const advisory_notes = Array.isArray(obj.advisory_notes)
+    ? obj.advisory_notes.filter((n): n is string => typeof n === 'string')
+    : [];
+  return {
+    file,
+    verdict: typeof obj.verdict === 'string' ? obj.verdict : 'UNKNOWN',
+    ...(typeof obj.trust_score === 'number' ? { trust_score: obj.trust_score } : {}),
+    ...(typeof obj.risk_level === 'string' ? { risk_level: obj.risk_level } : {}),
+    ...(typeof obj.timestamp === 'string' ? { timestamp: obj.timestamp } : {}),
+    blocking_issues,
+    advisory_notes,
+  };
 }
 
 function classifyObligation(
@@ -170,8 +264,12 @@ function classifyObligation(
   root: string,
   missingMappingIds: Set<string>,
   receiptState: ReceiptState,
+  receiptOutcome: string | undefined,
   execution: ExecutionReceipt | null,
 ): { status: ObligationResultStatus; note?: string; evidenceRef?: string } {
+  if (!o.mandatory && !o.selection) {
+    return { status: 'unverified', note: `Optional obligation (${o.strength}); no test mapping required` };
+  }
   if (!o.selection || missingMappingIds.has(o.id) || (o.selection.mapping === 'default' && !existsSync(join(root, o.selection.test)))) {
     return { status: 'missing-mapping', note: 'No test mapping in .traceability.yaml' };
   }
@@ -181,8 +279,11 @@ function classifyObligation(
   if (receiptState === 'stale') {
     return { status: 'stale', note: 'Receipt no longer matches current contract, source, or tests' };
   }
-  if (receiptState === 'missing' || receiptState === 'invalid' || !execution) {
-    return { status: 'unverified', note: receiptState === 'invalid' ? 'Receipt is invalid JSON' : 'No verification receipt found' };
+  if (receiptState === 'invalid') {
+    return { status: 'unverified', note: 'Receipt failed offline validation; cannot credit execution results' };
+  }
+  if (receiptState === 'missing' || !execution) {
+    return { status: 'unverified', note: 'No verification receipt found' };
   }
 
   const matched = Array.isArray(execution.assertions)
@@ -206,8 +307,14 @@ function classifyObligation(
   }
   const allPassed = matched.every(a => a.status === 'passed');
   if (allPassed) {
+    if (receiptOutcome !== 'green' && receiptOutcome !== 'red') {
+      return { status: 'unverified', note: `Execution outcome is ${receiptOutcome ?? 'unknown'}; not credited as passed` };
+    }
     const ref = execution.report_sha256 ? `report:${execution.report_sha256.slice(0, 12)}` : undefined;
-    return { status: 'passed', note: `${matched.length} executed assertion${matched.length === 1 ? '' : 's'} passed`, evidenceRef: ref };
+    const note = receiptOutcome === 'red'
+      ? `${matched.length} executed assertion${matched.length === 1 ? '' : 's'} passed (overall run is red)`
+      : `${matched.length} executed assertion${matched.length === 1 ? '' : 's'} passed`;
+    return { status: 'passed', note, evidenceRef: ref };
   }
   return { status: 'unverified', note: 'Unrecognized assertion status' };
 }
@@ -215,7 +322,7 @@ function classifyObligation(
 /**
  * Pure read-only aggregation of the #44 contract inventory, existing verification receipt
  * (.orca-verify.json), and latest Seal verdict (.harness/gate-verdicts/*.json).
- * Never executes tests, writes files, or alters verdicts/receipts.
+ * Never executes tests, makes network requests, writes files, or alters verdicts/receipts.
  */
 export function buildVerificationReportData(
   root: string,
@@ -254,72 +361,115 @@ export function buildVerificationReportData(
       .filter(d => d.phase === 'mapping' && d.severity === 'error' && typeof d.obligation_id === 'string')
       .map(d => d.obligation_id!),
   );
-  const validSelection = compiled.selection.filter(s => {
-    if (missingMappingIds.has(s.id)) return false;
-    const o = result.obligations.find(item => item.id === s.id);
-    return !(o?.selection?.mapping === 'default' && !existsSync(join(root, s.test)));
-  });
 
   if (existsSync(verifyPath)) {
     const parsed = readJsonFile(verifyPath);
     if (!parsed.ok) {
       receiptState = 'invalid';
-      receiptReasons.push(parsed.error);
-    } else if (!parsed.value || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+      receiptReasons.push(`Receipt ${parsed.error}`);
+    } else if (!isPlainObject(parsed.value)) {
       receiptState = 'invalid';
       receiptReasons.push('Receipt root is not an object');
     } else {
-      const rec = parsed.value as Record<string, unknown>;
-      const isExecutable = rec.mode === 'executable' && rec.execution_verified === true && rec.execution && typeof rec.execution === 'object';
-      if (!isExecutable) {
+      const rec = parsed.value;
+      const isCoverageOnly = rec.mode === 'coverage-only' || (rec.mode !== 'executable' && !isPlainObject(rec.execution));
+      if (isCoverageOnly) {
         receiptState = 'coverage-only';
         receiptReasons.push('Receipt is coverage-only or lacks verified execution metadata; never counted as executed pass.');
+      } else if (rec.mode !== 'executable' || !isPlainObject(rec.execution)) {
+        receiptState = 'invalid';
+        receiptReasons.push('Executable receipt is missing its execution record.');
+        if (Array.isArray(rec.reasons)) {
+          for (const r of rec.reasons) {
+            if (typeof r === 'string' && r) receiptReasons.push(r);
+          }
+        }
       } else {
-        const exec = rec.execution as ExecutionReceipt;
-        execution = exec;
-        receiptOutcome = typeof exec.outcome === 'string' ? exec.outcome : undefined;
-        if (exec.source?.head && revision === 'unavailable') revision = exec.source.head;
-        if (exec.runner) {
+        // Populate display metadata even if validation fails so reviewers can inspect evidence references.
+        const rawExec = rec.execution as Record<string, unknown>;
+        receiptOutcome = typeof rawExec.outcome === 'string' ? rawExec.outcome : undefined;
+        const rawSource = isPlainObject(rawExec.source) ? rawExec.source : undefined;
+        if (typeof rawSource?.head === 'string' && revision === 'unavailable') revision = rawSource.head;
+        if (typeof rawSource?.diff_sha256 === 'string') evidenceRefs.diffSha256 = rawSource.diff_sha256;
+        if (typeof rawSource?.tree_sha256 === 'string') evidenceRefs.treeSha256 = rawSource.tree_sha256;
+        if (typeof rawExec.report_sha256 === 'string') evidenceRefs.reportSha256 = rawExec.report_sha256;
+        const rawRunner = isPlainObject(rawExec.runner) ? rawExec.runner : undefined;
+        if (rawRunner) {
           runner = {
-            framework: exec.runner.framework ?? 'vitest',
-            version: exec.runner.version ?? 'unknown',
-            node_version: exec.runner.node_version ?? 'unknown',
+            framework: typeof rawRunner.framework === 'string' ? rawRunner.framework : 'vitest',
+            version: typeof rawRunner.version === 'string' ? rawRunner.version : 'unknown',
+            node_version: typeof rawRunner.node_version === 'string' ? rawRunner.node_version : 'unknown',
           };
         }
-        evidenceRefs.reportSha256 = exec.report_sha256;
-        evidenceRefs.diffSha256 = exec.source?.diff_sha256;
-        evidenceRefs.treeSha256 = exec.source?.tree_sha256;
-        const replay = rec.replay as { base_revision?: string } | null | undefined;
-        if (replay?.base_revision) evidenceRefs.replayBase = replay.base_revision;
+        const rawReplay = isPlainObject(rec.replay) ? rec.replay : undefined;
+        if (typeof rawReplay?.base_revision === 'string') evidenceRefs.replayBase = rawReplay.base_revision;
 
+        const invalidReasons: string[] = [];
         const staleReasons: string[] = [];
-        if (rec.change !== name) staleReasons.push(`receipt change "${String(rec.change)}" does not match "${name}"`);
-        if (rec.inputs && JSON.stringify(result.inputs) !== JSON.stringify(rec.inputs)) {
-          staleReasons.push('contract inputs changed since receipt was recorded');
-        }
-        if (exec.selection && JSON.stringify(validSelection) !== JSON.stringify(exec.selection)) {
-          staleReasons.push('test selection changed since receipt was recorded');
-        }
-        if (result.spec_source && rec.spec_source) {
-          if (JSON.stringify(result.spec_source) !== JSON.stringify(rec.spec_source)) {
-            staleReasons.push('approved spec_source binding changed');
+
+        const envParsed = executableReceiptSchema.safeParse(rec);
+        if (!envParsed.success) {
+          const issues = envParsed.error.issues.map(i => `${i.path.join('.') || 'receipt'}: ${i.message}`).slice(0, 5);
+          invalidReasons.push(`Receipt schema invalid (${issues.join('; ')})`);
+        } else {
+          const validRec = envParsed.data;
+          const exec = validRec.execution as ExecutionReceipt;
+          execution = exec;
+
+          if (validRec.change !== name) {
+            staleReasons.push(`receipt change "${validRec.change}" does not match "${name}"`);
           }
-        } else if (rec.spec_source && !result.spec_source) {
-          staleReasons.push('approved spec_source binding was removed');
-        }
-        if (!opts.skipGitCheck && hasGit && exec.source) {
-          try {
-            const currentSource = sourceBinding(root);
-            if (JSON.stringify(currentSource) !== JSON.stringify(exec.source)) {
-              staleReasons.push('git source binding changed since receipt was recorded');
+          if (JSON.stringify(result.inputs) !== JSON.stringify(validRec.inputs)) {
+            staleReasons.push('contract inputs changed since receipt was recorded');
+          }
+          if (JSON.stringify(compiled.selection) !== JSON.stringify(exec.selection)) {
+            staleReasons.push('test selection changed since receipt was recorded');
+          }
+          if (result.spec_source && validRec.spec_source) {
+            if (JSON.stringify(result.spec_source) !== JSON.stringify(validRec.spec_source)) {
+              staleReasons.push('approved spec_source binding changed');
             }
-          } catch {
-            // Non-git fixture: fall back to checking test file hashes directly below.
+          } else if (validRec.spec_source && !result.spec_source) {
+            staleReasons.push('approved spec_source binding was removed');
+          } else if (!validRec.spec_source && result.spec_source) {
+            staleReasons.push('approved spec_source binding was added');
           }
-        }
-        if (exec.tests && typeof exec.tests === 'object') {
+
+          if (!opts.skipGitCheck) {
+            if (!hasGit) {
+              invalidReasons.push('git source binding unavailable (.git directory not found); cannot confirm freshness');
+            } else {
+              try {
+                const currentSource = sourceBinding(root);
+                if (JSON.stringify(currentSource) !== JSON.stringify(exec.source)) {
+                  staleReasons.push('git source binding changed since receipt was recorded');
+                }
+              } catch {
+                invalidReasons.push('git source binding unavailable; cannot confirm freshness');
+              }
+            }
+          }
+
+          const checkedTests = new Set<string>();
+          for (const s of compiled.selection) {
+            if (!s.test) continue;
+            checkedTests.add(s.test);
+            const expectedHash = exec.tests[s.test];
+            if (typeof expectedHash !== 'string' || !expectedHash) {
+              invalidReasons.push(`test file hash binding missing: ${s.test}`);
+              continue;
+            }
+            try {
+              const actualHash = hashBytes(readFileSync(selectedFile(root, s.test)));
+              if (actualHash !== expectedHash) {
+                staleReasons.push(`test file changed: ${s.test}`);
+              }
+            } catch {
+              staleReasons.push(`test file unreadable: ${s.test}`);
+            }
+          }
           for (const [testPath, expectedHash] of Object.entries(exec.tests)) {
-            if (typeof expectedHash !== 'string' || !expectedHash) continue;
+            if (checkedTests.has(testPath) || typeof expectedHash !== 'string' || !expectedHash) continue;
             try {
               const actualHash = hashBytes(readFileSync(selectedFile(root, testPath)));
               if (actualHash !== expectedHash) {
@@ -329,12 +479,50 @@ export function buildVerificationReportData(
               staleReasons.push(`test file unreadable: ${testPath}`);
             }
           }
+
+          if (exec.report_sha256 !== hashBytes(exec.report)) {
+            invalidReasons.push('report_sha256 does not match recorded reporter payload');
+          }
+          const refusal = methodPassRefusal(root, exec);
+          if (refusal) {
+            invalidReasons.push(refusal);
+          }
+          if (!validateExecutionReceipt(root, exec)) {
+            invalidReasons.push(
+              exec.outcome === 'inconclusive'
+                ? 'execution outcome is inconclusive; not verified as pass or assertion-failure red'
+                : 'reporter payload failed offline validation (validateExecutionReceipt)',
+            );
+          }
+
+          if (exec.outcome === 'green') {
+            if (validRec.passed !== true || validRec.execution_verified !== true) {
+              invalidReasons.push('green execution receipt is missing passed or execution_verified confirmation');
+            }
+            if (validRec.replay === undefined) {
+              invalidReasons.push('receipt is missing replay field');
+            }
+            if (result.spec_source && !validRec.replay) {
+              staleReasons.push('lightweight spec_source receipt lacks RED/GREEN replay');
+            }
+          } else if (exec.outcome === 'red') {
+            if (validRec.passed === true || validRec.execution_verified === true) {
+              invalidReasons.push('red execution receipt cannot claim passed or execution_verified');
+            }
+          }
         }
-        if (staleReasons.length > 0) {
+
+        if (invalidReasons.length > 0) {
+          receiptState = 'invalid';
+          receiptReasons.push(...invalidReasons, ...staleReasons);
+        } else if (staleReasons.length > 0) {
           receiptState = 'stale';
           receiptReasons.push(...staleReasons);
         } else {
           receiptState = 'executable';
+          if (receiptOutcome === 'red') {
+            receiptReasons.push('Recorded executable run ended RED (one or more required assertions failed).');
+          }
         }
       }
     }
@@ -344,7 +532,7 @@ export function buildVerificationReportData(
   }
 
   const obligations: ReportObligationRow[] = result.obligations.map(o => {
-    const classified = classifyObligation(o, root, missingMappingIds, receiptState, execution);
+    const classified = classifyObligation(o, root, missingMappingIds, receiptState, receiptOutcome, execution);
     const source = o.source.line ? `${o.source.file}:${o.source.line}` : o.source.file;
     return {
       id: o.id,
@@ -401,6 +589,7 @@ h1, h2 { margin-top: 0; }
 .meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.5rem 1rem; font-size: 0.92rem; }
 .meta-label { color: #52525b; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.03em; }
 .banner.warn { border-color: #d97706; background: #fffbeb; color: #78350f; }
+.banner.fail { border-color: #dc2626; background: #fef2f2; color: #991b1b; }
 .counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.75rem; margin-bottom: 1rem; }
 .card { background: #fff; border: 1px solid #e4e4e7; border-radius: 8px; padding: 0.75rem; text-align: center; }
 .card .num { font-size: 1.5rem; font-weight: 700; display: block; }
@@ -421,6 +610,7 @@ footer { color: #52525b; font-size: 0.82rem; margin-top: 1.5rem; }
   body { background: #09090b; color: #f4f4f5; }
   .meta, .banner, section, .card { background: #18181b; border-color: #27272a; }
   .banner.warn { background: #2d1b06; border-color: #b45309; color: #fde68a; }
+  .banner.fail { background: #2d0d0d; border-color: #b91c1c; color: #fecaca; }
   th, td { border-color: #27272a; }
   .meta-label, .card .lbl, th, .muted, footer { color: #a1a1aa; }
 }
@@ -429,8 +619,10 @@ footer { color: #52525b; font-size: 0.82rem; margin-top: 1.5rem; }
 export function renderVerificationHtml(data: VerificationReportData): string {
   const e = escapeHtml;
   const banner = data.receiptState === 'coverage-only' || data.receiptState === 'stale' || data.receiptState === 'missing' || data.receiptState === 'invalid'
-    ? `<div class="banner warn"><strong>Receipt state: ${e(data.receiptState)}.</strong> ${e(data.receiptReasons.join(' | '))} Coverage-only, stale, skipped, and unverified records are never presented as executed passes.</div>`
-    : '';
+    ? `<div class="banner warn"><strong>Receipt state: ${e(data.receiptState)}.</strong> ${e(data.receiptReasons.join(' | '))} Coverage-only, stale, invalid, skipped, and unverified records are never presented as executed passes.</div>`
+    : data.receiptOutcome === 'red'
+      ? `<div class="banner fail"><strong>Receipt outcome: red.</strong> ${e(data.receiptReasons.join(' | '))}</div>`
+      : '';
 
   const rows = data.obligations.length === 0
     ? '<tr><td colspan="6" class="muted">No obligations found in contract inventory.</td></tr>'
@@ -496,6 +688,7 @@ ${data.seal.advisory_notes.length === 0 ? '' : `<h3>Advisory notes</h3><ul>${dat
   if (data.evidenceRefs.replayBase) evLines.push(`replay_base: ${data.evidenceRefs.replayBase}`);
 
   return `<!DOCTYPE html>
+${HTML_REPORT_MARKER}
 <html lang="en">
 <head>
 <meta charset="utf-8">

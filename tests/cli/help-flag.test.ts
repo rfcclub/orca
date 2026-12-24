@@ -24,7 +24,7 @@ const SUBCOMMANDS = [
   'check-contract', 'verify-receipt', 'spec-digest', 'record-red', 'property-probe',
   'check-outcomes', 'review-outcome', 'archive', 'publish', 'show', 'status', 'adapt',
   'self-check', 'gate-code', 'check', 'gate-plan', 'craft', 'gate-pipeline', 'learn',
-  'plan-json', 'task', 'issue', 'pr', 'gha', 'version',
+  'plan-json', 'task', 'issue', 'pr', 'gha', 'report', 'version',
 ];
 
 describe('CLI --help and -h handling across subcommands', () => {
