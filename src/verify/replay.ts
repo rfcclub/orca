@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { executeTests, frameworkOf, hashBytes, selectedFile, sourceBinding, type ExecutionReceipt, type TestSelection } from './execution.js';
 import { corpusPath } from '../property/corpus-path.js';
 import { MAVEN_FRAMEWORK } from './maven.js';
+import { resolveMavenModule } from './maven-reactor.js';
 import { DOTNET_FRAMEWORK } from './dotnet.js';
 import { GO_FRAMEWORK } from './golang.js';
 import { RUST_FRAMEWORK } from './rust.js';
@@ -64,10 +65,18 @@ export function replayTests(root: string, base: string, selection: TestSelection
   const cpp = framework === CPP_FRAMEWORK;
   const godot = framework === GODOT_FRAMEWORK;
   const node = !maven && !go && !rust && !dotnet && !cpp && !godot;
+  const modules = maven ? [...new Set(selection.map(s => resolveMavenModule(root, s.test)))] : [];
+  if (maven && modules.length !== 1) throw new Error('Maven selection must belong to one module');
   const harness = [...new Set(harnessPaths)].map(path => {
     const file = selectedFile(root, path);
     const canonical = relative(root, file);
-    if (!/^(tests|test|__tests__)\//.test(canonical) && !(maven && /^src\/test\//.test(canonical)) &&
+    if (maven) {
+      for (let current = resolve(root, path); current !== root && current.startsWith(`${root}/`); current = dirname(current)) {
+        if (lstatSync(current).isSymbolicLink()) throw new Error(`Replay harness follows a symlink: ${path}`);
+      }
+    }
+    const mavenTest = maven && canonical.startsWith(`${modules[0] === '.' ? '' : `${modules[0]}/`}src/test/`);
+    if (maven ? !mavenTest : !/^(tests|test|__tests__)\//.test(canonical) &&
         !(go && (/_test\.go$/.test(canonical) || /(^|\/)testdata\//.test(canonical))) &&
         !(godot && /(^|\/)tests?\//.test(canonical)) &&
         !/^(vitest|vite)\.config\.[cm]?[jt]s$/.test(canonical) &&
@@ -108,8 +117,22 @@ export function replayTests(root: string, base: string, selection: TestSelection
       rmSync(join(checkout, 'node_modules'), { recursive: true, force: true });
       symlinkSync(dependency_root, join(checkout, 'node_modules'), 'dir');
     }
-    const baseline = executeTests(checkout, baseSelection);
+    let moduleError = '';
+    if (maven) {
+      try {
+        if (baseSelection.some(s => resolveMavenModule(checkout, s.test) !== modules[0])) throw new Error('module differs');
+      } catch (error) { moduleError = `Base Maven module unavailable or invalid: ${(error as Error).message}`; }
+    }
+    const now = new Date().toISOString();
+    const baseline: ExecutionReceipt = moduleError ? {
+      version: 1, outcome: 'inconclusive', source: sourceBinding(checkout),
+      tests: Object.fromEntries(tests.map(test => [test.path, hashBytes(test.bytes)])),
+      runner: head.runner, selection: baseSelection,
+      command: { executable: '', args: [], exit_code: null, stdout: '', stderr: '' },
+      report: '', report_sha256: hashBytes(''), assertions: [], reasons: [moduleError], started_at: now, finished_at: now,
+    } : executeTests(checkout, baseSelection);
     const reasons: string[] = [];
+    if (moduleError) reasons.push(moduleError);
     if (frameworkOf(checkout) !== frameworkOf(root)) reasons.push('Base/head test framework differs');
     if (head.outcome !== 'green') reasons.push('Current source did not establish GREEN');
     if (baseline.outcome !== 'red') reasons.push('Base did not establish assertion-failure RED; setup failure is inconclusive');
