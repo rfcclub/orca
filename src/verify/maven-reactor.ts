@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 function contained(root: string, path: string): boolean {
@@ -61,8 +61,10 @@ export function resolveMavenModule(root: string, test: string): string {
   const selectedReal = realpathSync(selected);
   if (!contained(base, selected) || !contained(base, selectedReal)) throw new Error('test path escapes repository');
   const match = /^(?:(.*?)\/)?src\/test\/(?:java|kotlin)\/.+\.(?:java|kt)$/.exec(test);
-  if (!match) throw new Error('not a Maven test path');
+  if (!match) throw new Error(`junit-maven test must be a .java or .kt file under src/test/java or src/test/kotlin: ${test}`);
   const owner = match[1] || '.';
+  // A legacy single-module layout with no root POM is still valid: the repository is the module.
+  if (!existsSync(join(base, 'pom.xml'))) return owner === '.' ? '.' : (() => { throw new Error('test module is not listed in the reactor'); })();
   const seen = new Set<string>();
   let ownerReal: string | undefined;
   function visit(module: string): void {
@@ -72,7 +74,12 @@ export function resolveMavenModule(root: string, test: string): string {
     if (!contained(base, real)) throw new Error('module symlink escapes repository');
     if (seen.has(real)) throw new Error('duplicate or cyclic module');
     seen.add(real);
-    const pom = realpathSync(join(dir, 'pom.xml'));
+    const pomPath = join(dir, 'pom.xml');
+    if (!existsSync(pomPath)) {
+      if (dir === resolve(base, owner)) throw new Error(`test module ${owner} has no pom.xml`);
+      return;
+    }
+    const pom = realpathSync(pomPath);
     if (!contained(base, pom) || !contained(real, pom)) throw new Error('POM escapes module');
     if (dir === resolve(base, owner)) {
       if (!contained(real, selectedReal)) throw new Error('test escapes owning module');

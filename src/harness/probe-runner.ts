@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { frameworkOf } from '../verify/execution.js'
 import { bunBinary } from '../verify/bun.js'
@@ -151,14 +151,17 @@ export function probeRunner(root: string, testFile: string): ProbeRunner {
           timeout_ms: 300_000,
         }
       }
-      case MAVEN_FRAMEWORK:
-        if (resolveMavenModule(root, rel) !== '.' || moduleDeclarations(readFileSync(join(root, 'pom.xml'), 'utf8')).length > 0) return { skip: 'Maven reactor mutation probe cannot safely attribute assertion failures to the owning module' }
+      case MAVEN_FRAMEWORK: {
+        const pomPath = join(root, 'pom.xml');
+        const hasModules = existsSync(pomPath) && moduleDeclarations(readFileSync(pomPath, 'utf8')).length > 0;
+        if (resolveMavenModule(root, rel) !== '.' || hasModules) return { skip: 'Maven reactor mutation probe cannot safely attribute assertion failures to the owning module' }
         return {
           run_command: [mavenBinary(), ['--batch-mode', '--no-transfer-progress', 'test', `-Dtest=${testClassOf(root, rel)}`]],
           assertion_evidence: 'output-text',
           failure_pattern: JUNIT_ASSERTION,
           timeout_ms: 600_000,
         }
+      }
       case DOTNET_FRAMEWORK:
         return dotnetProbe(root, rel)
       default:
