@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
+import { resolveMavenModule } from './maven-reactor.js';
+import { kotlinTestClass } from './maven-kotlin.js';
 import { hashBytes, selectedFile, sourceBinding, withDiagnostics, type ExecutionReceipt, type TestSelection } from './execution.js';
 
 type Evidence = Pick<ExecutionReceipt, 'assertions' | 'reasons' | 'outcome'>;
@@ -36,7 +38,10 @@ export function mavenRunnerIdentity(): { entry: string; sha256: string; version:
 
 /** demo/CalcTest.java under src/test/java/ is the class demo.CalcTest. Anything else is not a Maven test class. */
 export function testClassOf(root: string, test: string): string {
-  const rel = relative(realpathSync(root), selectedFile(root, test)).split('\\').join('/');
+  const module = resolveMavenModule(root, test);
+  const file = selectedFile(root, test);
+  const rel = relative(realpathSync(join(root, module)), file).split('\\').join('/');
+  if (/^src\/test\/kotlin\/.+\.kt$/.test(rel)) return kotlinTestClass(readFileSync(file, 'utf8'));
   const match = /^src\/test\/java\/((?:[A-Za-z_$][\w$]*\/)*[A-Za-z_$][\w$]*)\.java$/.exec(rel);
   if (!match) throw new Error(`junit-maven test must be a .java file under ${TEST_ROOT}: ${test}`);
   return match[1].split('/').join('.');
@@ -124,12 +129,16 @@ function casesOf(files: Record<string, string>, nonce: string): { cases: MavenCa
       const status: MavenCase['status'] = kinds.some(k => /^(flaky|rerun)/.test(k)) ? 'flaky'
         : kinds.includes('error') ? 'error' : kinds.includes('failure') ? 'failed' : kinds.includes('skipped') ? 'skipped' : 'passed';
       const nested = className.split('$').slice(1);
+      const type = failure?.attrs.type ?? '';
+      // A JUnit failure element only proves an assertion when its exception type is an assertion failure.
+      // An IllegalStateException thrown by the test is an error path, never RED.
+      const assertionFailure = failure?.name === 'failure' && /(?:^|\.)(?:AssertionError|AssertionFailedError|ComparisonFailure)$/.test(type);
       cases.push({
         className: className.split('$')[0],
         fullName: [...nested, node.attrs.name ?? ''].join(' > '),
         status,
         // Only the kind and the exception type: a failure message can quote any value the test touched.
-        failures: failure ? [bounded(`${failure.name === 'failure' ? 'AssertionError' : 'Error'}: ${failure.attrs.type ?? 'unknown'}`)] : [],
+        failures: failure ? [bounded(`${assertionFailure ? 'AssertionError' : 'Error'}: ${type || 'unknown'}`)] : [],
       });
     }
   }
@@ -152,10 +161,23 @@ const ASSERTION_CALL = /(?:^|[^\w$])(?:assert\w*|fail|verify|then)\s*\(/;
 export function methodCallsAssertion(source: string, method: string): boolean {
   const code = codeOnly(source);
   const name = method.replace(/[^\w$]/g, '\\$&');
-  const declarations = [...code.matchAll(new RegExp(`(?:^|[^\\w$.])void\\s+${name}\\s*\\(`, 'g'))];
+  // A Kotlin `fun` may be named with backticks (`works with spaces`); Java never is.
+  // A backticked name is not wrapped in a backticked copy when it already contains backticks.
+  const kotlinName = /^[A-Za-z_$][\w$]*$/.test(method) ? '' : '|' + String.fromCharCode(96) + name + String.fromCharCode(96);
+  const declarations = [...code.matchAll(new RegExp(`(?:^|[^\\w$.])(?:void\\s+${name}|fun\\s+(?:${name}${kotlinName}))\\s*\\(`, 'g'))];
   if (declarations.length !== 1) return false;
-  let at = code.indexOf('{', declarations[0].index! + declarations[0][0].length);
-  if (at < 0 || /[;]/.test(code.slice(declarations[0].index! + declarations[0][0].length, at))) return false;
+  const declaration = declarations[0];
+  let at = declaration.index! + declaration[0].length;
+  let parentheses = 1;
+  while (at < code.length && parentheses > 0) {
+    if (code[at] === '(') parentheses++;
+    else if (code[at] === ')') parentheses--;
+    at++;
+  }
+  if (parentheses !== 0) return false;
+  const body = /^(?:\s+throws\s+[\w$.]+(?:\s*,\s*[\w$.]+)*)?(?:\s*:\s*[\w?.<>]+)?\s*(?:=\s*\w+(?:\([^()]*\))?\s*)?\{/.exec(code.slice(at));
+  if (!body) return false;
+  at += body[0].length - 1;
   const start = at;
   let depth = 0;
   for (; at < code.length; at++) {
@@ -175,6 +197,7 @@ const caseSchema = z.object({
 }).strict();
 const reportSchema = z.object({
   nonce: z.string().regex(/^orca[0-9a-f]{32}$/),
+  module: z.string(),
   reports: z.number().int().nonnegative(),
   error: z.string().max(MESSAGE_LIMIT).optional(),
   totals: z.object({ tests: z.number().int(), failures: z.number().int(), errors: z.number().int(), skipped: z.number().int() }).strict(),
@@ -186,15 +209,15 @@ const reportSchema = z.object({
  * line, plus the suite totals. Surefire XML can hold system properties, environment and captured test output,
  * so the raw reports never leave the machine that ran them.
  */
-export function summarizeSurefire(files: Record<string, string>, nonce: string): string {
+export function summarizeSurefire(files: Record<string, string>, nonce: string, module = '.'): string {
   const empty = { tests: 0, failures: 0, errors: 0, skipped: 0 };
   const reports = Object.keys(files).length;
   try {
     if (reports === 0) throw new Error('no Surefire report was written for this run');
     const { cases, totals } = casesOf(files, nonce);
-    return JSON.stringify({ nonce, reports, totals, cases });
+    return JSON.stringify({ nonce, module, reports, totals, cases });
   } catch (error) {
-    return JSON.stringify({ nonce, reports, error: bounded((error as Error).message), totals: empty, cases: [] });
+    return JSON.stringify({ nonce, module, reports, error: bounded((error as Error).message), totals: empty, cases: [] });
   }
 }
 
@@ -205,7 +228,8 @@ export function mavenEvidence(root: string, selection: TestSelection[], report: 
   let green = false;
   let red = false;
   try {
-    const { error, cases, totals } = reportSchema.parse(JSON.parse(report));
+    const { error, cases, totals, module } = reportSchema.parse(JSON.parse(report));
+    if (selection.some(s => resolveMavenModule(root, s.test) !== module)) throw new Error('Surefire report module does not match selection');
     if (error) throw new Error(error);
     const failedTotal = cases.filter(c => c.status === 'failed').length;
     const erroredTotal = cases.filter(c => c.status === 'error').length;
@@ -255,24 +279,33 @@ export function mavenEvidence(root: string, selection: TestSelection[], report: 
 export function executeMavenTests(root: string, selection: TestSelection[]): ExecutionReceipt {
   if (selection.some(s => s.property)) throw new Error('property receipts are not supported for tdd.framework junit-maven');
   if (!existsSync(join(root, 'pom.xml'))) throw new Error('tdd.framework junit-maven needs a pom.xml at the project root');
+  const modules = [...new Set(selection.map(s => resolveMavenModule(root, s.test)))];
+  if (modules.length !== 1) throw new Error('Maven selection must belong to one module');
+  const module = modules[0];
   const classes = [...new Set(selection.map(s => testClassOf(root, s.test)))];
   const tests = Object.fromEntries(selection.map(s => [s.test, hashBytes(readFileSync(selectedFile(root, s.test)))]));
   const runner = { ...mavenRunnerIdentity(), node_version: process.version, framework: 'junit-maven' as const };
   const entry = runner.entry;
   const source = sourceBinding(root);
   const nonce = `orca${randomUUID().replace(/-/g, '')}`;
-  const reports = join(root, REPORTS);
-  const ours = () => existsSync(reports) ? readdirSync(reports).filter(f => f.startsWith('TEST-') && f.endsWith(`-${nonce}.xml`)).sort() : [];
+  const moduleRoot = realpathSync(join(root, module));
+  const reports = join(moduleRoot, REPORTS);
+  const safeReports = () => {
+    if (!existsSync(reports) || lstatSync(join(moduleRoot, 'target')).isSymbolicLink() || lstatSync(reports).isSymbolicLink()) return false;
+    const rel = relative(moduleRoot, realpathSync(reports));
+    return rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
+  };
+  const ours = () => safeReports() ? readdirSync(reports).filter(f => f.startsWith('TEST-') && f.endsWith(`-${nonce}.xml`) && !lstatSync(join(reports, f)).isSymbolicLink() && statSync(join(reports, f)).isFile()).sort() : [];
   // Nested classes run with their outer class only when named; the $* pattern names them.
-  const args = ['--batch-mode', '--no-transfer-progress', 'test', `-Dtest=${classes.flatMap(c => [c, `${c}$*`]).join(',')}`,
-    '-Dsurefire.failIfNoSpecifiedTests=true', `-Dsurefire.reportNameSuffix=${nonce}`, '-DtrimStackTrace=false',
+  const args = ['--batch-mode', '--no-transfer-progress', ...(module === '.' ? [] : ['-pl', module, '-am']), 'test', `-Dtest=${classes.flatMap(c => [c, `${c}$*`]).join(',')}`,
+    `-Dsurefire.failIfNoSpecifiedTests=${module === '.' ? 'true' : 'false'}`, `-Dsurefire.reportNameSuffix=${nonce}`, '-DtrimStackTrace=false',
     '-Dsurefire.rerunFailingTestsCount=0', '-Dmaven.test.failure.ignore=false'];
   const started_at = new Date().toISOString();
   try {
     const run = spawnSync(entry, args, { cwd: root, encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024,
       env: { ...process.env, CI: 'true', MAVEN_ARGS: undefined } });
     const files = Object.fromEntries(ours().map(f => [f, readFileSync(join(reports, f), 'utf8')]));
-    const report = summarizeSurefire(files, nonce);
+    const report = summarizeSurefire(files, nonce, module);
     const reasons: string[] = [];
     if (run.error) reasons.push(`Runner failed: ${run.error.message}`);
     const evidence = mavenEvidence(root, selection, report, run.status);
@@ -291,7 +324,7 @@ export function executeMavenTests(root: string, selection: TestSelection[]): Exe
     { stdout: tail(run.stdout ?? ''), stderr: tail(run.stderr ?? '') });
   } finally {
     for (const file of ours()) rmSync(join(reports, file), { force: true });
-    for (const file of existsSync(reports) ? readdirSync(reports).filter(f => f.endsWith(`-${nonce}.txt`)) : []) {
+    for (const file of safeReports() ? readdirSync(reports).filter(f => f.endsWith(`-${nonce}.txt`)) : []) {
       rmSync(join(reports, file), { force: true });
     }
   }

@@ -8,6 +8,7 @@ import { bunBinary } from '../verify/bun.js'
 import { pythonBinary } from '../verify/python.js'
 import { checkLinesByTest, GO_FRAMEWORK, goBinary } from '../verify/golang.js'
 import { MAVEN_FRAMEWORK, mavenBinary, testClassOf } from '../verify/maven.js'
+import { moduleDeclarations, resolveMavenModule } from '../verify/maven-reactor.js'
 import { declaredClasses, declaresPartialType, DOTNET_FRAMEWORK, dotnetFilter, dotnetRunnerIdentity, evaluatedFrameworks,
   testProjectOf } from '../verify/dotnet.js'
 
@@ -151,6 +152,7 @@ export function probeRunner(root: string, testFile: string): ProbeRunner {
         }
       }
       case MAVEN_FRAMEWORK:
+        if (resolveMavenModule(root, rel) !== '.' || moduleDeclarations(readFileSync(join(root, 'pom.xml'), 'utf8')).length > 0) return { skip: 'Maven reactor mutation probe cannot safely attribute assertion failures to the owning module' }
         return {
           run_command: [mavenBinary(), ['--batch-mode', '--no-transfer-progress', 'test', `-Dtest=${testClassOf(root, rel)}`]],
           assertion_evidence: 'output-text',
