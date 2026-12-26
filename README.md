@@ -1,5 +1,7 @@
 # Orca
 
+[![Release](https://github.com/rfcclub/orca/actions/workflows/release.yml/badge.svg?branch=master)](https://github.com/rfcclub/orca/actions/workflows/release.yml)
+
 Intent-guided spec-driven design framework with TDD superpowers. For AI agents and humans.
 
 > Formerly LoomKit. Repos created with LoomKit keep working: the old `.loomkit-verify.json` and `loomkit/` workspace directory are still read.
