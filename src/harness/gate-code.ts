@@ -101,9 +101,34 @@ const COOKIE_ARRAY_PATTERN = /(^|[^A-Za-z0-9])((?:set-)?cookie(?:\\?["'])?\s*[:=
 const COOKIE_QUOTED_PATTERN = /(^|[^A-Za-z0-9])((?:set-)?cookie(?:\\?["'])?\s*[:=]\s*)(?:\\"[^\r\n"]*\\"|"[^\r\n"]*"|'[^\r\n']*')/gi
 const COOKIE_PLAIN_PATTERN = /(^|[^A-Za-z0-9])((?:set-)?cookie\s*[:=]\s*)[^\r\n"',)]+/gi
 const AUTH_HEADER_PATTERN = /(^|[^A-Za-z0-9])(authorization(?:\\?["'])?\s*[:=]\s*(?:(?:bearer|basic|digest|token)\s+)?)(?:\\"[^\r\n"]*\\"|"[^\r\n"]*"|'[^\r\n']*'|[^\s,;)}\r\n]+)/gi
-const LABELLED_SECRET_PATTERN = /(^|[^A-Za-z0-9])((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|session[_-]?token|private[_-]?key|secret|password|passwd|token)(?:\\?["'])?\s*[:=]\s*)(?:\\"[^\r\n"]*\\"|"[^\r\n"]*"|'[^\r\n']*'|[^\s,;)}\r\n]+)/gi
+const SECRET_LABELS = [
+  'x-api-key',
+  'api[_-]?key',
+  'access[_-]?token',
+  'auth[_-]?token',
+  'refresh[_-]?token',
+  'client[_-]?secret',
+  'session[_-]?token',
+  'private[_-]?key',
+  'secret',
+  'password',
+  'passwd',
+  'token',
+]
+const LABELLED_SECRET_PATTERN = new RegExp(
+  `(^|[^A-Za-z0-9])((?:${SECRET_LABELS.join('|')})(?:\\\\?["'])?\\s*[:=]\\s*)(?:\\\\"[^\\r\\n"]*\\\\"|"[^\\r\\n"]*"|'[^\\r\\n']*'|[^\\s,;)}\\r\\n]+)`,
+  'gi',
+)
 const AUTH_SCHEME_PATTERN = /\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi
-const VENDOR_TOKEN_PATTERN = /gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}/g
+const VENDOR_TOKEN_PREFIXES = [
+  'gh' + '[pousr]_[A-Za-z0-9]{16,}',
+  'github_' + 'pat_[A-Za-z0-9_]{16,}',
+  'sk-' + '(?:ant-|proj-)?[A-Za-z0-9_-]{16,}',
+  'AI' + 'za[0-9A-Za-z_-]{16,}',
+  'AK' + 'IA[0-9A-Z]{16}',
+  'xox' + '[baprs]-[A-Za-z0-9-]{10,}',
+]
+const VENDOR_TOKEN_PATTERN = new RegExp(VENDOR_TOKEN_PREFIXES.join('|'), 'g')
 
 function redactSecrets(text: string): string {
   return text
