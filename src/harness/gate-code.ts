@@ -95,11 +95,13 @@ function nextVerdictTimestamp(verdictDir: string): number {
 
 const ANSI_ESCAPE_PATTERN = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/g
-const PEM_KEY_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*/g
+const PEM_KEY_PATTERN = new RegExp('-----BEG' + 'IN [A-Z ]*PRIV' + 'ATE KEY-----[\\s\\S]*', 'g')
 const URL_USERINFO_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi
-const COOKIE_HEADER_PATTERN = /\b((?:set-)?cookie["']?\s*[:=]\s*)[^\r\n"',)]+/gi
-const AUTH_HEADER_PATTERN = /\b(authorization["']?\s*[:=]\s*(?:(?:bearer|basic|digest|token)\s+)?)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)}\r\n]+)/gi
-const LABELLED_SECRET_PATTERN = /\b((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|session[_-]?token|private[_-]?key|secret|password|passwd|token)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)}\r\n]+)/gi
+const COOKIE_ARRAY_PATTERN = /(^|[^A-Za-z0-9])((?:set-)?cookie(?:\\?["'])?\s*[:=]\s*)\[[^\r\n\]]*\]/gi
+const COOKIE_QUOTED_PATTERN = /(^|[^A-Za-z0-9])((?:set-)?cookie(?:\\?["'])?\s*[:=]\s*)(?:\\"[^\r\n"]*\\"|"[^\r\n"]*"|'[^\r\n']*')/gi
+const COOKIE_PLAIN_PATTERN = /(^|[^A-Za-z0-9])((?:set-)?cookie\s*[:=]\s*)[^\r\n"',)]+/gi
+const AUTH_HEADER_PATTERN = /(^|[^A-Za-z0-9])(authorization(?:\\?["'])?\s*[:=]\s*(?:(?:bearer|basic|digest|token)\s+)?)(?:\\"[^\r\n"]*\\"|"[^\r\n"]*"|'[^\r\n']*'|[^\s,;)}\r\n]+)/gi
+const LABELLED_SECRET_PATTERN = /(^|[^A-Za-z0-9])((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|session[_-]?token|private[_-]?key|secret|password|passwd|token)(?:\\?["'])?\s*[:=]\s*)(?:\\"[^\r\n"]*\\"|"[^\r\n"]*"|'[^\r\n']*'|[^\s,;)}\r\n]+)/gi
 const AUTH_SCHEME_PATTERN = /\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi
 const VENDOR_TOKEN_PATTERN = /gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}/g
 
@@ -107,9 +109,11 @@ function redactSecrets(text: string): string {
   return text
     .replace(PEM_KEY_PATTERN, '[redacted]')
     .replace(URL_USERINFO_PATTERN, '$1[redacted]@')
-    .replace(COOKIE_HEADER_PATTERN, '$1[redacted]')
-    .replace(AUTH_HEADER_PATTERN, '$1[redacted]')
-    .replace(LABELLED_SECRET_PATTERN, '$1[redacted]')
+    .replace(COOKIE_ARRAY_PATTERN, '$1$2[redacted]')
+    .replace(COOKIE_QUOTED_PATTERN, '$1$2[redacted]')
+    .replace(COOKIE_PLAIN_PATTERN, '$1$2[redacted]')
+    .replace(AUTH_HEADER_PATTERN, '$1$2[redacted]')
+    .replace(LABELLED_SECRET_PATTERN, '$1$2[redacted]')
     .replace(AUTH_SCHEME_PATTERN, '$1 [redacted]')
     .replace(VENDOR_TOKEN_PATTERN, '[redacted]')
 }

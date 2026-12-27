@@ -366,6 +366,148 @@ describe('runGateCode empty input and evaluator output diagnostics', () => {
     expect(serialized).toContain('status=401')
   })
 
+  it('redacts JSON-serialized cookie, Set-Cookie array, authorization, and escaped JSON cookie strings', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const c1 = 'json-' + 'cookie-val-111111'
+    const c2 = 'arr-' + 'cookie-val-222222'
+    const c3 = 'json-' + 'bearer-val-333333'
+    const c4 = 'esc-' + 'cookie-val-444444'
+    const payload = [
+      JSON.stringify({
+        status: 401,
+        headers: {
+          cookie: 'sid=' + c1 + '; theme=dark',
+          'Set-Cookie': ['csrf=' + c2 + '; HttpOnly'],
+          authorization: 'Bearer ' + c3,
+        },
+      }),
+      JSON.stringify({
+        raw: JSON.stringify({ cookie: 'esc=' + c4 }),
+      }),
+    ].join(' ')
+    const sealReviewFn = vi.fn(async () => {
+      throw new Error(payload)
+    })
+
+    let caught: Error | undefined
+    try {
+      await runGateCode({
+        changeDir,
+        projectRoot: tmpDir,
+        skipStateCheck: true,
+        formal: 'off',
+        sealReviewFn,
+      })
+    } catch (err) {
+      caught = err as Error
+    }
+
+    expect(caught).toBeDefined()
+    for (const secret of [c1, c2, c3, c4]) {
+      expect(caught!.message).not.toContain(secret)
+    }
+    expect(caught!.message).toContain('[redacted]')
+    expect(caught!.message).toContain('401')
+    expect(caught!.message.endsWith('(stage=seal-review)')).toBe(true)
+
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    const serialized = JSON.stringify(verdicts[0])
+    for (const secret of [c1, c2, c3, c4]) {
+      expect(serialized).not.toContain(secret)
+    }
+    expect(serialized).toContain('[redacted]')
+    expect(serialized).toContain('401')
+    expect(serialized).toContain('(stage=seal-review)')
+  })
+
+  it('redacts underscore-prefixed env vars like OPENAI_API_KEY and GITHUB_TOKEN', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const k1 = 'plain' + 'value123456-oai'
+    const k2 = 'plain' + 'value123456-gh'
+    const sealReviewFn = vi.fn(async () => {
+      throw new Error(`OPENAI_API_KEY=${k1} GITHUB_TOKEN=${k2}`)
+    })
+
+    let caught: Error | undefined
+    try {
+      await runGateCode({
+        changeDir,
+        projectRoot: tmpDir,
+        skipStateCheck: true,
+        formal: 'off',
+        sealReviewFn,
+      })
+    } catch (err) {
+      caught = err as Error
+    }
+
+    expect(caught).toBeDefined()
+    expect(caught!.message).not.toContain(k1)
+    expect(caught!.message).not.toContain(k2)
+    expect(caught!.message).toContain('OPENAI_API_KEY=[redacted]')
+    expect(caught!.message).toContain('GITHUB_TOKEN=[redacted]')
+    expect(caught!.message.endsWith('(stage=seal-review)')).toBe(true)
+
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    const serialized = JSON.stringify(verdicts[0])
+    expect(serialized).not.toContain(k1)
+    expect(serialized).not.toContain(k2)
+    expect(serialized).toContain('OPENAI_API_KEY=[redacted]')
+    expect(serialized).toContain('GITHUB_TOKEN=[redacted]')
+    expect(serialized).toContain('(stage=seal-review)')
+  })
+
+  it('redacts runtime-assembled PEM private key blocks in thrown error and BLOCK receipt', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const pemBody = 'fake-pem-' + 'body-999999'
+    const pemBlock = '-----BEG' + 'IN PRIVATE KEY-----\n' + pemBody + '\n-----END ' + 'PRIVATE KEY-----'
+    const sealReviewFn = vi.fn(async () => {
+      throw new Error(`adapter failed loading key:\n${pemBlock}`)
+    })
+
+    let caught: Error | undefined
+    try {
+      await runGateCode({
+        changeDir,
+        projectRoot: tmpDir,
+        skipStateCheck: true,
+        formal: 'off',
+        sealReviewFn,
+      })
+    } catch (err) {
+      caught = err as Error
+    }
+
+    expect(caught).toBeDefined()
+    expect(caught!.message).not.toContain(pemBody)
+    expect(caught!.message).toContain('[redacted]')
+    expect(caught!.message.endsWith('(stage=seal-review)')).toBe(true)
+
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    const serialized = JSON.stringify(verdicts[0])
+    expect(serialized).not.toContain(pemBody)
+    expect(serialized).toContain('[redacted]')
+    expect(serialized).toContain('(stage=seal-review)')
+  })
+
   it('withFailClosedWriteError redacts and bounds secondary write errors while preserving (stage=seal-review)', () => {
     const opaqueBearer = 'opaque-' + 'write-err-bearer-555555'
     const primary = new Error('review API failed (stage=seal-review)')
