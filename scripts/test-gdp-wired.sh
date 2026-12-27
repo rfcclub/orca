@@ -43,4 +43,34 @@ if ! grep -q "1 broken" <<<"$broken_out"; then
   exit 1
 fi
 
+STAGE_VALID="src/harness/gate-code-stage.ts"
+STAGE_BROKEN="tests/fixtures/gdp/gate-code-stage-broken.ts"
+
+echo "==> Positive fixture: $STAGE_VALID (expect exit 0, 8 of 8 proven)"
+stage_valid_out="$(gdp-wired check --no-propose "$STAGE_VALID" 2>&1)" || {
+  echo "$stage_valid_out"
+  echo "ERROR: stage positive fixture failed" >&2
+  exit 1
+}
+echo "$stage_valid_out"
+if ! grep -q "8 of 8 stated laws proven" <<<"$stage_valid_out"; then
+  echo "ERROR: stage positive fixture did not prove all 8 stated laws" >&2
+  exit 1
+fi
+
+echo "==> Negative fixture: $STAGE_BROKEN (expect exit 1, 1 broken)"
+set +e
+stage_broken_out="$(gdp-wired check --no-propose "$STAGE_BROKEN" 2>&1)"
+stage_broken_rc=$?
+set -e
+echo "$stage_broken_out"
+if [ "$stage_broken_rc" -ne 1 ]; then
+  echo "ERROR: stage negative fixture exited $stage_broken_rc (expected 1)" >&2
+  exit 1
+fi
+if ! grep -q "1 broken" <<<"$stage_broken_out"; then
+  echo "ERROR: stage negative fixture was not reported as broken" >&2
+  exit 1
+fi
+
 echo "gdp-wired isolated self-test passed."
