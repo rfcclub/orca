@@ -92,7 +92,45 @@ function nextVerdictTimestamp(verdictDir: string): number {
   return Math.max(Date.now(), maxExisting + 1)
 }
 
+const ANSI_ESCAPE_PATTERN = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/g
+const SECRET_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}/g
+
+/**
+ * Strips ANSI escapes and control characters, collapses whitespace, redacts obvious
+ * secret-shaped substrings, and bounds diagnostic length.
+ */
+export function sanitizeDiagnostic(text: string, maxChars = 400): string {
+  const cleaned = text
+    .replace(ANSI_ESCAPE_PATTERN, '')
+    .replace(CONTROL_CHAR_PATTERN, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(SECRET_PATTERN, '[redacted]')
+  if (cleaned.length > maxChars) {
+    return `${cleaned.slice(0, Math.max(0, maxChars))}...`
+  }
+  return cleaned
+}
+
+/**
+ * Returns true when `## Claims` contains non-empty, non-comment text that does not start
+ * with `- ` (i.e. prose claims that `parseSelfCheck` does not collect as bullet items).
+ */
+export function hasProseClaims(md: string): boolean {
+  const match = md.match(/## Claims\s*([\s\S]*?)(?=##|$)/)
+  if (!match) return false
+  const withoutComments = match[1]!.replace(/<!--[\s\S]*?-->/g, '')
+  return withoutComments
+    .split('\n')
+    .map(l => l.trim())
+    .some(l => l.length > 0 && l !== '-' && !l.startsWith('- '))
+}
+
 function validateSealReviewPayload(raw: unknown): { ok: true; value: SealReviewPayload } | { ok: false; reason: string } {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim().length === 0)) {
+    return { ok: false, reason: 'Seal review returned empty output' }
+  }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, reason: 'Seal review returned a non-object response' }
   }
@@ -507,7 +545,20 @@ export async function runGateCode(opts: {
     writeFileSync(trustMemoryPath, JSON.stringify(trustMemory.toJSON(), null, 2))
   }
 
+  type GateStage = 'seal-input' | 'seal-load' | 'regression-replay' | 'seal-review' | 'tw203' | 'mutation-probe' | 'formal-gate'
+  let stage: GateStage = 'seal-input'
+
   try {
+    if (sealOutput.trim().length === 0) {
+      const claimsDetail = hasProseClaims(selfCheckText)
+        ? 'prose under "## Claims" but no bullet ("- ...") items'
+        : 'no bullet ("- ...") claims under "## Claims"'
+      throw new Error(
+        `review output is empty (git diff HEAD is empty and self-check.md has ${claimsDetail}; stage changes before committing or add bullet claims) (stage=seal-input)`,
+      )
+    }
+
+    stage = 'seal-load'
     const sealGate = await import('seal-gate')
     const { Seal } = sealGate
     const mandatoryProperties = parseSpec(specContent ?? '').requirements.some(req =>
@@ -540,6 +591,7 @@ export async function runGateCode(opts: {
       }
     }
 
+    stage = 'regression-replay'
     const replay = liveRegressionReplay(opts.projectRoot ?? process.cwd(), opts.changeDir)
     regression = replay?.regression
     hasRegressionEvidence = Boolean(regression)
@@ -549,6 +601,7 @@ export async function runGateCode(opts: {
       else redGreenNote = `Live replay not delivered to Seal TW203: ${support.reason}`
     }
 
+    stage = 'seal-review'
     // Mandatory Property policy cannot be bypassed by a custom ordinary-review hook.
     if (!opts.sealReviewFn && typeof Seal?.review !== 'function') {
       throw new Error('Seal adapter contract unavailable: Seal.review is not a function')
@@ -579,6 +632,7 @@ export async function runGateCode(opts: {
       throw new Error(`Unverifiable Seal adapter contract response: ${validated.reason}`)
     }
 
+    stage = 'tw203'
     const enforced = enforceMonotonicTw203(validated.value, diffOutput, testEvidence.testLog, Boolean(regression))
     sealResult = redGreenNote
       ? { ...enforced.result, advisory_notes: [...(enforced.result.advisory_notes ?? []), redGreenNote] }
@@ -588,6 +642,7 @@ export async function runGateCode(opts: {
     // Preserve Standard's review history even when later checks abort the gate.
     if (!lightweight) persistTrustMemory()
 
+    stage = 'mutation-probe'
     // Level 2b -- mutation-probe each plan task's test to confirm it pins its behavior.
     // Unpinned tests (mutation survived) fold a SPEC_UNTESTED advisory + trust drop into the result.
     resultWithProbe = await probePlanTasks(sealResult, opts.changeDir, {
@@ -596,6 +651,7 @@ export async function runGateCode(opts: {
       diffOutput,
     }, opts.probeDeps ?? {}, opts.projectRoot ?? process.cwd())
 
+    stage = 'formal-gate'
     // Level 2c -- hybrid gdp-wired formal check on annotated stateful source files.
     formalGateResult = await runFormalGate({
       mode: opts.formal ?? 'auto',
@@ -626,14 +682,20 @@ export async function runGateCode(opts: {
       }
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
+    const rawMessage = err instanceof Error ? err.message : String(err)
+    const safeMessage = sanitizeDiagnostic(rawMessage)
+    const stageTag = `(stage=${stage})`
+    const detail = safeMessage.endsWith(stageTag)
+      ? safeMessage
+      : `${safeMessage || 'empty error output'} ${stageTag}`
+    const wrapped = new Error(detail)
     try {
-      recordFailClosedBlock(`Seal adapter failure: ${message}`)
+      recordFailClosedBlock(`Seal adapter failure: ${detail}`)
     } catch (writeErr) {
       // Keep the SEAL error as the reported cause; the pending marker keeps the change blocked.
-      throw withFailClosedWriteError(err, writeErr)
+      throw withFailClosedWriteError(wrapped, writeErr)
     }
-    throw err
+    throw wrapped
   }
 
   // Replay and review run tests and tools; a tracked file they wrote would leave this verdict

@@ -1,0 +1,276 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
+import { execFileSync, spawnSync } from 'child_process'
+import { join, resolve } from 'path'
+import { tmpdir } from 'os'
+import { hasProseClaims, runGateCode, sanitizeDiagnostic } from '../../src/harness/gate-code.ts'
+import { recheckPendingPath } from '../../src/harness/gate-plan.ts'
+
+const CLI_ENTRY = resolve('dist/cli/index.js')
+
+let tmpDir: string
+let changeDir: string
+
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', args, { cwd, stdio: 'ignore' })
+}
+
+function readVerdicts(dir: string): Array<Record<string, unknown>> {
+  const verdictDir = join(dir, '.harness', 'gate-verdicts')
+  if (!existsSync(verdictDir)) return []
+  return readdirSync(verdictDir)
+    .filter(name => name.endsWith('.json'))
+    .sort()
+    .map(name => JSON.parse(readFileSync(join(verdictDir, name), 'utf8')) as Record<string, unknown>)
+}
+
+function listPendingMarkers(dir: string): string[] {
+  const pendingDir = recheckPendingPath(dir)
+  if (!existsSync(pendingDir)) return []
+  return readdirSync(pendingDir)
+}
+
+function makePassPayload() {
+  return {
+    verdict: 'PASS',
+    trust_score: 92,
+    blocking_issues: [],
+    next_action: 'Proceed',
+    advisory_notes: [],
+  }
+}
+
+beforeEach(() => {
+  tmpDir = join(tmpdir(), `orca-gate-code-empty-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  changeDir = join(tmpDir, 'openspec', 'changes', 'test-change')
+  mkdirSync(changeDir, { recursive: true })
+  writeFileSync(join(tmpDir, 'src.txt'), 'initial\n')
+  writeFileSync(join(changeDir, 'spec.md'), '# Spec\n\n## Requirements\n\n### Requirement: Works\n\nIt SHALL work.\n')
+  git(tmpDir, ['init'])
+  git(tmpDir, ['config', 'user.email', 'test@example.com'])
+  git(tmpDir, ['config', 'user.name', 'Test User'])
+  git(tmpDir, ['add', '.'])
+  git(tmpDir, ['commit', '-m', 'initial'])
+})
+
+afterEach(() => {
+  rmSync(tmpDir, { recursive: true, force: true })
+})
+
+describe('sanitizeDiagnostic', () => {
+  it('strips ANSI escapes, control chars, collapses whitespace, redacts secrets, and bounds length', () => {
+    const fakeToken = 'sk-ant-' + 'fixture-key-0123456789wxyz'
+    const fakeGhToken = 'ghp_' + 'AbCdEfGhIjKlMnOpQrSt1234'
+    const raw = `\x1b[31merror\x1b[0m:\tline1\n\x07${fakeToken} ${fakeGhToken} ` + 'x'.repeat(500)
+    const sanitized = sanitizeDiagnostic(raw, 120)
+    expect(sanitized).not.toContain('\x1b')
+    expect(sanitized).not.toContain('\x07')
+    expect(sanitized).not.toContain(fakeToken)
+    expect(sanitized).not.toContain(fakeGhToken)
+    expect(sanitized).toContain('[redacted]')
+    expect(sanitized).toMatch(/^error: line1 \[redacted\] \[redacted\] x+\.\.\.$/)
+    expect(sanitized.length).toBe(123)
+  })
+})
+
+describe('hasProseClaims', () => {
+  it('detects non-comment non-empty non-bullet lines under ## Claims', () => {
+    expect(hasProseClaims('# Self-Check\n\n## Claims\nImplemented the feature as a paragraph.\n\n## Evidence\n```json\n[]\n```\n')).toBe(true)
+    expect(hasProseClaims('# Self-Check\n\n## Claims\n- <!-- placeholder -->\n<!-- comment only -->\n\n## Evidence\n```json\n[]\n```\n')).toBe(false)
+    expect(hasProseClaims('# Self-Check\n\n## Claims\n- Bullet claim\n\n## Evidence\n```json\n[]\n```\n')).toBe(false)
+    expect(hasProseClaims('# Self-Check\n\n## Evidence\n```json\n[]\n```\n')).toBe(false)
+  })
+})
+
+describe('runGateCode empty input and evaluator output diagnostics', () => {
+  it('fails closed at stage=seal-input when git diff HEAD is empty and ## Claims is prose-only', async () => {
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\nImplemented the fix in prose without bullet markers.\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const sealReviewFn = vi.fn(async () => makePassPayload())
+
+    await expect(runGateCode({
+      changeDir,
+      projectRoot: tmpDir,
+      skipStateCheck: true,
+      formal: 'off',
+      sealReviewFn,
+    })).rejects.toThrow(/review output is empty.*git diff HEAD is empty.*prose under "## Claims" but no bullet.*\(stage=seal-input\)$/)
+
+    expect(sealReviewFn).not.toHaveBeenCalled()
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    expect(listPendingMarkers(changeDir)).toEqual([])
+
+    if (existsSync(CLI_ENTRY)) {
+      const cli = spawnSync(
+        process.execPath,
+        [CLI_ENTRY, 'gate-code', 'test-change', '--skip-state-check', '--formal', 'off'],
+        { cwd: tmpDir, encoding: 'utf8' },
+      )
+      expect(cli.status).not.toBe(0)
+      expect(cli.stderr).toContain('(stage=seal-input)')
+      expect(cli.stderr).toContain('git diff HEAD is empty')
+      expect(cli.stderr).toContain('prose under "## Claims"')
+    }
+  })
+
+  it('fails closed at stage=seal-input when git diff HEAD is empty and ## Claims section is absent', async () => {
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const sealReviewFn = vi.fn(async () => makePassPayload())
+
+    await expect(runGateCode({
+      changeDir,
+      projectRoot: tmpDir,
+      skipStateCheck: true,
+      formal: 'off',
+      sealReviewFn,
+    })).rejects.toThrow(/review output is empty.*git diff HEAD is empty.*no bullet.*\(stage=seal-input\)$/)
+
+    expect(sealReviewFn).not.toHaveBeenCalled()
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    expect(listPendingMarkers(changeDir)).toEqual([])
+  })
+
+  it.each([
+    ['empty string', ''],
+    ['whitespace string', '   \n\t  '],
+    ['null', null],
+    ['undefined', undefined],
+  ])('fails closed at stage=seal-review when sealReviewFn returns %s on a non-empty diff', async (_label, emptyOutput) => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const sealReviewFn = vi.fn(async () => emptyOutput)
+
+    await expect(runGateCode({
+      changeDir,
+      projectRoot: tmpDir,
+      skipStateCheck: true,
+      formal: 'off',
+      sealReviewFn,
+    })).rejects.toThrow(/empty output.*\(stage=seal-review\)$/)
+
+    expect(sealReviewFn).toHaveBeenCalledTimes(1)
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    expect(listPendingMarkers(changeDir)).toEqual([])
+  })
+
+  it('sanitizes, redacts, and bounds oversized ANSI/secret-bearing evaluator errors', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const fakeToken = 'sk-ant-' + 'fixture-key-0123456789wxyz'
+    const noisyError = `\x1b[31mboom\x1b[0m token=${fakeToken} ` + 'z'.repeat(700)
+    const sealReviewFn = vi.fn(async () => {
+      throw new Error(noisyError)
+    })
+
+    let caught: Error | undefined
+    try {
+      await runGateCode({
+        changeDir,
+        projectRoot: tmpDir,
+        skipStateCheck: true,
+        formal: 'off',
+        sealReviewFn,
+      })
+    } catch (err) {
+      caught = err as Error
+    }
+
+    expect(caught).toBeDefined()
+    expect(caught!.message).toContain('[redacted]')
+    expect(caught!.message).not.toContain(fakeToken)
+    expect(caught!.message).not.toContain('\x1b')
+    expect(caught!.message).toContain('... (stage=seal-review)')
+    expect(caught!.message.endsWith('(stage=seal-review)')).toBe(true)
+    expect(caught!.message.length).toBeLessThanOrEqual(403 + ' (stage=seal-review)'.length)
+
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    expect(listPendingMarkers(changeDir)).toEqual([])
+  })
+
+  it('reports empty error output when sealReviewFn throws new Error("")', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const sealReviewFn = vi.fn(async () => {
+      throw new Error('')
+    })
+
+    await expect(runGateCode({
+      changeDir,
+      projectRoot: tmpDir,
+      skipStateCheck: true,
+      formal: 'off',
+      sealReviewFn,
+    })).rejects.toThrow('empty error output (stage=seal-review)')
+
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    expect(listPendingMarkers(changeDir)).toEqual([])
+  })
+
+  it('still returns PASS with real verdict and trust_score on valid non-empty diff and evaluation', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const sealReviewFn = vi.fn(async () => makePassPayload())
+
+    const result = await runGateCode({
+      changeDir,
+      projectRoot: tmpDir,
+      skipStateCheck: true,
+      formal: 'off',
+      sealReviewFn,
+    })
+
+    expect(sealReviewFn).toHaveBeenCalledTimes(1)
+    expect(result.verdict).toBe('PASS')
+    expect(result.trust_score).toBe(92)
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('PASS')
+  })
+
+  it('still reaches sealReviewFn and returns PASS for empty diff with valid bullet claims', async () => {
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Verified existing behavior with no code diff\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const sealReviewFn = vi.fn(async () => makePassPayload())
+
+    const result = await runGateCode({
+      changeDir,
+      projectRoot: tmpDir,
+      skipStateCheck: true,
+      formal: 'off',
+      sealReviewFn,
+    })
+
+    expect(sealReviewFn).toHaveBeenCalledTimes(1)
+    expect(result.verdict).toBe('PASS')
+    expect(result.trust_score).toBe(92)
+  })
+})
