@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { execFileSync, spawnSync } from 'child_process'
 import { join, resolve } from 'path'
 import { tmpdir } from 'os'
-import { hasProseClaims, runGateCode, sanitizeDiagnostic } from '../../src/harness/gate-code.ts'
+import { hasProseClaims, runGateCode, sanitizeDiagnostic, withFailClosedWriteError } from '../../src/harness/gate-code.ts'
+import { decideGateCodeInputAction, decideGateCodeResponseAction } from '../../src/harness/gate-code-stage.ts'
 import { recheckPendingPath } from '../../src/harness/gate-plan.ts'
 
 const CLI_ENTRY = resolve('dist/cli/index.js')
@@ -272,5 +273,125 @@ describe('runGateCode empty input and evaluator output diagnostics', () => {
     expect(sealReviewFn).toHaveBeenCalledTimes(1)
     expect(result.verdict).toBe('PASS')
     expect(result.trust_score).toBe(92)
+  })
+
+  it('redacts opaque Authorization Bearer credential in both thrown error and persisted BLOCK receipt', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const opaqueBearer = 'opaque-' + 'bearer-value-987654321'
+    const sealReviewFn = vi.fn(async () => {
+      throw new Error(`HTTP 401 Authorization: Bearer ${opaqueBearer}`)
+    })
+
+    let caught: Error | undefined
+    try {
+      await runGateCode({
+        changeDir,
+        projectRoot: tmpDir,
+        skipStateCheck: true,
+        formal: 'off',
+        sealReviewFn,
+      })
+    } catch (err) {
+      caught = err as Error
+    }
+
+    expect(caught).toBeDefined()
+    expect(caught!.message).not.toContain(opaqueBearer)
+    expect(caught!.message).toContain('[redacted]')
+    expect(caught!.message.endsWith('(stage=seal-review)')).toBe(true)
+
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    const serialized = JSON.stringify(verdicts[0])
+    expect(serialized).not.toContain(opaqueBearer)
+    expect(serialized).toContain('[redacted]')
+    expect(serialized).toContain('(stage=seal-review)')
+  })
+
+  it('redacts multi-line x-api-key, api_key, Set-Cookie, and URL userinfo while keeping status=401', async () => {
+    writeFileSync(join(tmpDir, 'src.txt'), 'changed\n')
+    writeFileSync(
+      join(changeDir, 'self-check.md'),
+      '# Self-Check\n\n## Claims\n- Updated src.txt\n\n## Evidence\n```json\n[]\n```\n',
+    )
+    const v1 = 'hdr-' + 'opaque-key-111111'
+    const v2 = 'qry-' + 'opaque-key-222222'
+    const v3 = 'sid-' + 'opaque-cookie-333333'
+    const v4 = 'usr-' + 'opaque-pass-444444'
+    const multiLine = [
+      `x-api-key: ${v1}`,
+      `api_key=${v2}`,
+      `Set-Cookie: sid=${v3}; HttpOnly`,
+      `https://user:${v4}@example.com/path`,
+      'status=401',
+    ].join('\n')
+    const sealReviewFn = vi.fn(async () => {
+      throw new Error(multiLine)
+    })
+
+    let caught: Error | undefined
+    try {
+      await runGateCode({
+        changeDir,
+        projectRoot: tmpDir,
+        skipStateCheck: true,
+        formal: 'off',
+        sealReviewFn,
+      })
+    } catch (err) {
+      caught = err as Error
+    }
+
+    expect(caught).toBeDefined()
+    for (const secret of [v1, v2, v3, v4]) {
+      expect(caught!.message).not.toContain(secret)
+    }
+    expect(caught!.message).toContain('[redacted]')
+    expect(caught!.message).toContain('status=401')
+    expect(caught!.message.endsWith('(stage=seal-review)')).toBe(true)
+
+    const verdicts = readVerdicts(changeDir)
+    expect(verdicts).toHaveLength(1)
+    expect(verdicts[0]?.verdict).toBe('BLOCK')
+    const serialized = JSON.stringify(verdicts[0])
+    for (const secret of [v1, v2, v3, v4]) {
+      expect(serialized).not.toContain(secret)
+    }
+    expect(serialized).toContain('[redacted]')
+    expect(serialized).toContain('status=401')
+  })
+
+  it('withFailClosedWriteError redacts and bounds secondary write errors while preserving (stage=seal-review)', () => {
+    const opaqueBearer = 'opaque-' + 'write-err-bearer-555555'
+    const primary = new Error('review API failed (stage=seal-review)')
+    const secondary = new Error(`EACCES Authorization: Bearer ${opaqueBearer} ` + 'w'.repeat(700))
+
+    const combined = withFailClosedWriteError(primary, secondary)
+    expect(combined.message).toMatch(/^review API failed \(stage=seal-review\) \[the fail-closed BLOCK receipt could not be written: /)
+    expect(combined.message).not.toContain(opaqueBearer)
+    expect(combined.message).toContain('[redacted]')
+    expect(combined.message).toContain('...')
+    expect(combined.message.length).toBeLessThan(600)
+  })
+})
+
+describe('gate-code-stage pure decision helpers', () => {
+  it('decideGateCodeInputAction blocks only when both diff and bullet claims are absent', () => {
+    expect(decideGateCodeInputAction(0, 0)).toBe(1)
+    expect(decideGateCodeInputAction(1, 0)).toBe(0)
+    expect(decideGateCodeInputAction(0, 1)).toBe(0)
+    expect(decideGateCodeInputAction(1, 1)).toBe(0)
+  })
+
+  it('decideGateCodeResponseAction blocks empty or invalid responses and proceeds otherwise', () => {
+    expect(decideGateCodeResponseAction(1, 1)).toBe(2)
+    expect(decideGateCodeResponseAction(1, 0)).toBe(2)
+    expect(decideGateCodeResponseAction(0, 0)).toBe(2)
+    expect(decideGateCodeResponseAction(0, 1)).toBe(0)
   })
 })

@@ -19,6 +19,7 @@ import { executeTests, sourceBinding, validateExecutionReceipt, type ExecutionRe
 import { readTestContract } from '../verify/change.js'
 import { replayTests } from '../verify/replay.js'
 import { probeRunner } from './probe-runner.js'
+import { decideGateCodeInputAction, decideGateCodeResponseAction } from './gate-code-stage.js'
 
 export interface GateCodeResult {
   verdict: GateVerdict
@@ -68,8 +69,8 @@ const ABORTED_RUN_ISSUE: FailClosedIssue = {
  * Keeps the original failure as the reported error when the fail-closed receipt cannot be written
  * either, and attaches the write failure as context instead of replacing the original.
  */
-function withFailClosedWriteError(err: unknown, writeErr: unknown): Error {
-  const detail = writeErr instanceof Error ? writeErr.message : String(writeErr)
+export function withFailClosedWriteError(err: unknown, writeErr: unknown): Error {
+  const detail = sanitizeDiagnostic(writeErr instanceof Error ? writeErr.message : String(writeErr))
   const context = ` [the fail-closed BLOCK receipt could not be written: ${detail}; the pending recheck marker keeps this change blocked]`
   if (err instanceof Error) {
     err.message += context
@@ -94,23 +95,43 @@ function nextVerdictTimestamp(verdictDir: string): number {
 
 const ANSI_ESCAPE_PATTERN = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/g
-const SECRET_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}/g
+const PEM_KEY_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*/g
+const URL_USERINFO_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi
+const COOKIE_HEADER_PATTERN = /\b((?:set-)?cookie["']?\s*[:=]\s*)[^\r\n"',)]+/gi
+const AUTH_HEADER_PATTERN = /\b(authorization["']?\s*[:=]\s*(?:(?:bearer|basic|digest|token)\s+)?)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)}\r\n]+)/gi
+const LABELLED_SECRET_PATTERN = /\b((?:x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|session[_-]?token|private[_-]?key|secret|password|passwd|token)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;)}\r\n]+)/gi
+const AUTH_SCHEME_PATTERN = /\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi
+const VENDOR_TOKEN_PATTERN = /gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}/g
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(PEM_KEY_PATTERN, '[redacted]')
+    .replace(URL_USERINFO_PATTERN, '$1[redacted]@')
+    .replace(COOKIE_HEADER_PATTERN, '$1[redacted]')
+    .replace(AUTH_HEADER_PATTERN, '$1[redacted]')
+    .replace(LABELLED_SECRET_PATTERN, '$1[redacted]')
+    .replace(AUTH_SCHEME_PATTERN, '$1 [redacted]')
+    .replace(VENDOR_TOKEN_PATTERN, '[redacted]')
+}
 
 /**
- * Strips ANSI escapes and control characters, collapses whitespace, redacts obvious
- * secret-shaped substrings, and bounds diagnostic length.
+ * Strips ANSI escapes, redacts obvious secret shapes and labelled opaque credentials
+ * (while line breaks still separate headers), replaces control characters, collapses
+ * whitespace, and bounds diagnostic length.
  */
 export function sanitizeDiagnostic(text: string, maxChars = 400): string {
-  const cleaned = text
-    .replace(ANSI_ESCAPE_PATTERN, '')
+  const cleaned = redactSecrets(text.replace(ANSI_ESCAPE_PATTERN, ''))
     .replace(CONTROL_CHAR_PATTERN, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(SECRET_PATTERN, '[redacted]')
   if (cleaned.length > maxChars) {
     return `${cleaned.slice(0, Math.max(0, maxChars))}...`
   }
   return cleaned
+}
+
+function isEmptySealResponse(raw: unknown): boolean {
+  return raw === undefined || raw === null || (typeof raw === 'string' && raw.trim().length === 0)
 }
 
 /**
@@ -128,7 +149,7 @@ export function hasProseClaims(md: string): boolean {
 }
 
 function validateSealReviewPayload(raw: unknown): { ok: true; value: SealReviewPayload } | { ok: false; reason: string } {
-  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim().length === 0)) {
+  if (isEmptySealResponse(raw)) {
     return { ok: false, reason: 'Seal review returned empty output' }
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -549,7 +570,7 @@ export async function runGateCode(opts: {
   let stage: GateStage = 'seal-input'
 
   try {
-    if (sealOutput.trim().length === 0) {
+    if (decideGateCodeInputAction(diffOutput.trim().length > 0 ? 1 : 0, selfCheck.claims.length > 0 ? 1 : 0) === 1) {
       const claimsDetail = hasProseClaims(selfCheckText)
         ? 'prose under "## Claims" but no bullet ("- ...") items'
         : 'no bullet ("- ...") claims under "## Claims"'
@@ -628,6 +649,9 @@ export async function runGateCode(opts: {
     })
 
     const validated = validateSealReviewPayload(rawSealResult)
+    if (decideGateCodeResponseAction(isEmptySealResponse(rawSealResult) ? 1 : 0, validated.ok ? 1 : 0) !== 0) {
+      throw new Error(`Unverifiable Seal adapter contract response: ${validated.ok ? 'invalid response' : validated.reason}`)
+    }
     if (!validated.ok) {
       throw new Error(`Unverifiable Seal adapter contract response: ${validated.reason}`)
     }
