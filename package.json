@@ -60,7 +60,7 @@
   "devDependencies": {
     "@types/node": "^25.6.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.5",
+    "vitest": "^4.1.12",
     "@gotako/orca": "link:."
   },
   "publishConfig": {
@@ -72,7 +72,7 @@
     "fast-check": "4.10.2",
     "seal-gate": "file:vendor/seal-gate-0.6.1-ad2146e.tgz",
     "yaml": "^2.8.3",
-    "zod": "^4.3.6",
+    "zod": "^4.6.6",
     "@gotako/pilotfish": "file:vendor/gotako-pilotfish-0.2.0.tgz"
   },
   "bundledDependencies": [
