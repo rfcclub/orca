@@ -4,3 +4,10 @@ minimumReleaseAgeExclude:
   - '@gotako/hammerhead-debug@0.5.0-beta.0'
   - seal-gate@0.5.0-beta.0
   - seal-gate@0.5.0
+
+# Patched versions for open Dependabot advisories (issue #134). Both packages are
+# transitive here: vite arrives as a vitest peer dependency, source-map-js through
+# postcss, so neither can be raised from package.json.
+overrides:
+  vite: ^8.2.5
+  source-map-js: ^1.2.2
