@@ -126,6 +126,15 @@ never used. Orca deletes its own report files afterwards. `target/` must be
 ignored by Git: a build that writes into tracked or untracked source changes
 the source binding, and that run is inconclusive.
 
+Known limits for multi-module Maven (tracked in #127, which stays open):
+
+- The mutation probe does not run for a reactor project or a module test. It
+  is skipped, because it cannot yet attribute a failure to the owning module.
+- Every testcase classname must end in the run's report suffix. A real
+  upstream plus two selected modules fixture, including a Kotlin package that
+  differs from its directory, has not been shown to pass this check on this
+  head, so native receipts for such a layout are not claimed.
+
 An exact `assertion` is the method name, with nested classes in front
 (`Inner > deep`). Without one, the method name must contain the scenario id
 with every character that a Java name cannot hold turned into `_`
