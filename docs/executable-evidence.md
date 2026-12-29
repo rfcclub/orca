@@ -104,12 +104,21 @@ launcher's real path and sha256 and the whole `mvn --version` text, which names
 the Maven build, the JDK and the OS. Plugin and JUnit versions come from
 `pom.xml`, which is part of the source binding. Tested with Maven 3.9, JDK 17
 and 21, JUnit Jupiter 5.11 and Surefire 3.5. Windows is refused for now,
-because `mvn.cmd` needs a shell. Multi-module builds are not supported in this
-slice: the reports must land in the root's `target/surefire-reports`, and when
-they do not, the result is inconclusive.
+because `mvn.cmd` needs a shell. `ORCA_MVN` is the way to choose a trusted
+launcher; a `mvnw` inside the checkout is never run on its own.
 
-A mapped `test` must be a `.java` file under `src/test/java/`; its path names
-the class (`src/test/java/demo/CalcTest.java` is `demo.CalcTest`). Orca runs
+A mapped `test` is a `.java` or `.kt` file under `src/test/java/` or
+`src/test/kotlin/`, at the root or inside a module (`app/src/test/java/...`).
+A module counts only when the root `pom.xml`, directly or through a parent
+module, lists it as a literal `<module>`; profile or property based
+declarations, `..` and symlinks out of the repository are refused. A Java path
+names the class (`src/test/java/demo/CalcTest.java` is `demo.CalcTest`). A
+Kotlin class comes from the file's own `package` and `class` declaration, and
+Orca refuses a file where that is not one clear top-level class. Kotlin `fun`
+tests with a block or expression body and backtick names are read. For a module
+Orca runs `-pl <module> -am` with `failIfNoSpecifiedTests=false`, reads only
+that module's fresh report and fails when the selected test did not run. One
+run selects tests of one module. Orca runs
 `mvn --batch-mode test -Dtest=<class>,<class>$*` with a per-run
 `surefire.reportNameSuffix`, reruns turned off and full stack traces. Every
 testcase it reads must carry that suffix, so a report from another run is
