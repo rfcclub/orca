@@ -41,7 +41,7 @@ export function testClassOf(root: string, test: string): string {
   const module = resolveMavenModule(root, test);
   const file = selectedFile(root, test);
   const rel = relative(realpathSync(join(root, module)), file).split('\\').join('/');
-  if (/^src\/test\/kotlin\/.+\.kt$/.test(rel)) return kotlinTestClass(readFileSync(file, 'utf8'));
+  if (/^src\/test\/(?:kotlin|java)\/.+\.kt$/.test(rel)) return kotlinTestClass(readFileSync(file, 'utf8'));
   const match = /^src\/test\/java\/((?:[A-Za-z_$][\w$]*\/)*[A-Za-z_$][\w$]*)\.java$/.exec(rel);
   if (!match) throw new Error(`junit-maven test must be a .java file under ${TEST_ROOT}: ${test}`);
   return match[1].split('/').join('.');
