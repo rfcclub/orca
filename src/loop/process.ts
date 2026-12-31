@@ -27,7 +27,13 @@ export function processIdentity(pid: number): string {
  * recovery required' without removing it, so it cannot take over this version's live lock.
  */
 const IDENTITY_FORMAT = 'C/UTC';
-export function acquireProjectLock(root: string): () => void {
+/**
+ * Custody recorded inside the project lock, so it survives the owner's exit at the lock's own scope.
+ * `pending` is written first when a stop begins; only a confirmed outcome replaces it.
+ */
+export interface LockCustody { pending?: boolean; nested?: boolean; groups?: number[] }
+export type ProjectLock = (() => void) & { setCustody(custody: LockCustody): void };
+export function acquireProjectLock(root: string): ProjectLock {
   const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: root, encoding: 'utf8' }).trim();
   const path = safePath(gitDir, join(gitDir, 'orca-loop.lock'));
   const owner = { pid: process.pid, started: { [IDENTITY_FORMAT]: processIdentity(process.pid) }, key: randomUUID() };
@@ -35,11 +41,17 @@ export function acquireProjectLock(root: string): () => void {
     try {
       const fd = openSync(path, 'wx', 0o600);
       try { writeFileSync(fd, JSON.stringify(owner)); } finally { closeSync(fd); }
-      return () => {
+      const release = () => {
         const current = JSON.parse(readFileSync(path, 'utf8'));
         if (current.key !== owner.key) throw new Error('Loop lock ownership changed');
         unlinkSync(path);
       };
+      release.setCustody = (custody: LockCustody) => {
+        const current = JSON.parse(readFileSync(path, 'utf8'));
+        if (current.key !== owner.key) throw new Error('Loop lock ownership changed');
+        writeFileSync(path, JSON.stringify({ ...current, custody }), { mode: 0o600 });
+      };
+      return release;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       const previous = JSON.parse(readFileSync(path, 'utf8'));
@@ -53,6 +65,13 @@ export function acquireProjectLock(root: string): () => void {
       if (live && processIdentity(previous.pid) === (legacy ? previous.started : current)) throw new Error('Project loop already running: live lock owner');
       // An older Orca wrote `started` in its own locale and timezone, which cannot be recomputed:
       // a live owner of such a lock may still be running, so never remove it.
+      const custody = previous.custody as LockCustody | undefined;
+      if (custody) {
+        const groups = custody.groups;
+        const bad = custody.pending || custody.nested || !Array.isArray(groups) || groups.some(g => !Number.isSafeInteger(g) || g <= 0);
+        if (bad) throw new Error('Previous loop could not confirm its processes stopped; operator recovery required: verify none run, then remove the project loop lock');
+        if (groups!.some(groupAlive)) throw new Error('Previous loop processes may still be running; wait for them to exit, then run again');
+      }
       if (live && legacy) throw new Error('Project lock from an older Orca has a live owner; operator recovery required');
       unlinkSync(path);
     }
@@ -61,6 +80,11 @@ export function acquireProjectLock(root: string): () => void {
 }
 
 const liveGroups = new Set<number>();
+/** Exit status of a worker that could not confirm its own model processes stopped. */
+export const NESTED_UNCONFIRMED_EXIT = 75;
+let nestedUnconfirmed = false;
+/** True once any child exited with NESTED_UNCONFIRMED_EXIT; stays true for the life of the process. */
+export function hasNestedUnconfirmed(): boolean { return nestedUnconfirmed; }
 function groupAlive(pid: number): boolean {
   try { process.kill(-pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
 }
@@ -100,10 +124,11 @@ export function runBounded(opts: { command: string; args: string[]; cwd: string;
     let out = Buffer.alloc(0), err = Buffer.alloc(0), bytes = 0;
     const result: ProcessResult = { exit_code: null, stdout: '', stderr: '', timed_out: false, output_exceeded: false };
     const kill = () => {
-      if (child.pid) liveGroups.delete(child.pid);
       if (child.pid) try { process.kill(-child.pid, 'SIGKILL'); } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL');
       }
+      // Forget the group only once it is confirmed gone; otherwise it stays tracked for a later stop.
+      if (child.pid && !groupAlive(child.pid)) liveGroups.delete(child.pid);
     };
     const timer = setTimeout(() => { result.timed_out = true; kill(); }, opts.timeoutMs);
     const collect = (which: 'out' | 'err', data: Buffer) => {
@@ -117,6 +142,7 @@ export function runBounded(opts: { command: string; args: string[]; cwd: string;
     child.on('error', error => { clearTimeout(timer); kill(); reject(error); });
     child.on('close', code => {
       clearTimeout(timer); kill();
+      if (code === NESTED_UNCONFIRMED_EXIT) nestedUnconfirmed = true;
       result.exit_code = result.timed_out || result.output_exceeded ? null : code;
       result.stdout = out.toString('utf8'); result.stderr = err.toString('utf8'); accept(result);
     });

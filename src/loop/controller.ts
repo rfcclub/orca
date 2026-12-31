@@ -9,7 +9,7 @@ import { readPlanJson } from '../harness/plan-json.js';
 import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
 import type { PlanJson, PlanTask } from '../harness/types.js';
 import { hashBytes } from '../verify/execution.js';
-import { safePath, acquireProjectLock, terminateAllGroups, trackedGroups, anyGroupAlive } from './process.js';
+import { safePath, acquireProjectLock, terminateAllGroups, trackedGroups, hasNestedUnconfirmed, type ProjectLock } from './process.js';
 
 const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttempts: z.number().int().positive(),
   wallMs: z.number().int().positive(), tokenBudget: z.number().int().positive(), maxTokensPerAttempt: z.number().int().positive() });
@@ -117,7 +117,7 @@ function atomic(path: string, value: unknown): void {
 export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopResult> {
   const startTime = Date.now();
   let state: LoopState | undefined;
-  let release: (() => void) | undefined;
+  let release: ProjectLock | undefined;
   let writable = false;
   const dir = resolve(opts.changeDir), root = resolve(opts.root);
   const harness = join(dir, '.harness'), stateFile = join(harness, 'loop-state.json');
@@ -137,25 +137,30 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     return { status: 'stopped', reason, next_command: next, state };
   };
   const signals = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 } as const;
-  const custodyFile = join(harness, 'loop-custody.json');
   const onSignal = async (name: keyof typeof signals) => {
     if (stopping) return;
     stopping = true;
+    // Mark the lock first, before anything can fail: a lock marked pending is never reclaimed after this
+    // process exits, so a later failure to record the outcome leaves the next run blocked.
+    try { release?.setCustody({ pending: true }); } catch { /* the lock stays; a retained lock alone is not custody */ }
     // Stop the worker (whose own handler stops its model groups) so no token is spent while state is written.
     // A call already counted in state stays counted; a later run resumes from the saved state.
     let unresolved: number[] = [];
     try { unresolved = await terminateAllGroups({ termMs: 5000, killMs: 2000 }); } catch { unresolved = trackedGroups(); }
     writing = true;
+    const groups = unresolved.filter(g => Number.isSafeInteger(g) && g > 0);
+    const nested = hasNestedUnconfirmed();
+    const confirmed = !unresolved.length && !nested;
     let recorded = false;
     try {
-      if (unresolved.length) {
-        atomic(safePath(root, custodyFile), { groups: unresolved.filter(g => Number.isSafeInteger(g) && g > 0) });
+      if (!confirmed) {
+        release?.setCustody({ nested, groups });
         stop(`Interrupted by ${name}; process termination unconfirmed, the next run waits until those processes exit`);
       } else stop(`Interrupted by ${name}`);
       recorded = true;
     } catch { /* state stays as last saved */ }
-    // Without a written custody decision the lock stays: the next run cannot start over live processes.
-    if (recorded) { try { release?.(); release = undefined; } catch { /* lock already gone */ } }
+    // Only a recorded, confirmed stop frees the lock; any other outcome leaves the custody record in it.
+    if (recorded && confirmed) { try { release?.(); release = undefined; } catch { /* lock already gone */ } }
     process.exit(recorded ? 128 + signals[name] : 1);
   };
   const handlers = (Object.keys(signals) as (keyof typeof signals)[]).map(name => {
@@ -171,15 +176,6 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     release = acquireProjectLock(root);
     mkdirSync(harness, { recursive: true });
     writable = true;
-    // A predecessor that could not confirm its processes stopped leaves custody here; admit no work until they are gone.
-    const custodyPath = safePath(root, custodyFile);
-    if (existsSync(custodyPath)) {
-      const groups: unknown = JSON.parse(readFileSync(custodyPath, 'utf8')).groups;
-      if (!Array.isArray(groups) || groups.some(g => !Number.isSafeInteger(g) || g <= 0) || anyGroupAlive(groups as number[])) {
-        throw new Error('Previous loop processes may still be running; wait for them to exit, then run again');
-      }
-      unlinkSync(custodyPath);
-    }
     const budget = budgetsSchema.parse(opts.budgets);
     const currentBranch = branch(root);
     const intent = readFileSync(join(dir, 'intent.md'), 'utf8');
@@ -352,6 +348,11 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     return stop((error as Error).message);
   } finally {
     for (const [name, handler] of handlers) process.off(name, handler);
-    if (release && !stopping) release();
+    if (release && !stopping) {
+      // A worker that could not confirm its model stopped leaves custody in the lock instead of freeing it.
+      if (hasNestedUnconfirmed()) {
+        try { release.setCustody({ nested: true, groups: trackedGroups().filter(g => Number.isSafeInteger(g) && g > 0) }); } catch { /* lock stays */ }
+      } else release();
+    }
   }
 }
