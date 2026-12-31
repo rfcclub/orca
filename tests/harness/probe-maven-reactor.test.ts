@@ -1,59 +1,142 @@
-import { afterEach, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it } from 'vitest';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { probeRunner } from '../../src/harness/probe-runner.js';
+import { dirname, join } from 'node:path';
+import { probeRunner, type ProbeRunner } from '../../src/harness/probe-runner.js';
+import { probePlanTasks, type CheckTestPinsBehaviorFn, type ValidateWithProbeFn } from '../../src/harness/gate-code.js';
+import { writePlanJson } from '../../src/harness/plan-json.js';
 
 const roots: string[] = [];
-const previous = process.env.ORCA_MVN;
-afterEach(() => { process.env.ORCA_MVN = previous; for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const previous = { mvn: process.env.ORCA_MVN, java: process.env.JAVA_HOME };
+afterEach(() => {
+  process.env.ORCA_MVN = previous.mvn; process.env.JAVA_HOME = previous.java;
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
-function reactor() {
+const CALC = 'app/src/test/java/demo/CalcTest.java';
+function file(root: string, path: string, content: string) {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  writeFileSync(join(root, path), content);
+}
+function reactor(launcher: string) {
   const root = mkdtempSync(join(tmpdir(), 'orca-probe-reactor-'));
   roots.push(root);
-  mkdirSync(join(root, 'openspec'), { recursive: true });
-  writeFileSync(join(root, 'openspec/config.yaml'), 'schema: spec-driven\ntdd:\n  framework: junit-maven\n');
-  mkdirSync(join(root, 'app/src/test/java/demo'), { recursive: true });
-  writeFileSync(join(root, 'pom.xml'), '<project><modules><module>app</module><module>lib</module></modules></project>');
-  writeFileSync(join(root, 'app/pom.xml'), '<project/>');
-  mkdirSync(join(root, 'lib/src/test/java/demo'), { recursive: true });
-  writeFileSync(join(root, 'lib/pom.xml'), '<project/>');
-  process.env.ORCA_MVN = '/usr/bin/true';
+  file(root, 'openspec/config.yaml', 'schema: spec-driven\ntdd:\n  framework: junit-maven\n');
+  file(root, 'pom.xml', '<project><modules><module>app</module><module>lib</module></modules></project>');
+  file(root, 'app/pom.xml', '<project/>');
+  file(root, 'lib/pom.xml', '<project/>');
+  file(root, CALC, 'package demo;\nclass CalcTest {}');
+  file(root, 'launcher', launcher);
+  chmodSync(join(root, 'launcher'), 0o755);
+  process.env.ORCA_MVN = join(root, 'launcher');
   return root;
 }
-
-it('[issue-142] probes a module test with the module selection verification uses', () => {
-  const root = reactor();
-  const java = join(root, 'app/src/test/java/demo/CalcTest.java');
-  writeFileSync(java, 'package demo;\nclass CalcTest {}');
-  const runner = probeRunner(root, java) as { run_command: [string, string[]]; failure_pattern: RegExp; assertion_evidence: string };
-  expect('skip' in runner).toBe(false);
-  const args = runner.run_command[1];
-  expect(args).toEqual(expect.arrayContaining(['-pl', 'app', '-am', 'test', '-Dtest=demo.CalcTest', '-Dsurefire.failIfNoSpecifiedTests=false']));
-  expect(runner.assertion_evidence).toBe('output-text');
-  expect(runner.failure_pattern.test('[ERROR] org.opentest4j.AssertionFailedError: expected: <3> but was: <4>')).toBe(true);
-  expect(runner.failure_pattern.test('[ERROR] COMPILATION ERROR : cannot find symbol')).toBe(false);
-});
-
-it('[issue-142] a weak module test is killed only by an assertion failure, run through the real command shape', () => {
-  const root = reactor();
-  const java = join(root, 'app/src/test/java/demo/CalcTest.java');
-  writeFileSync(java, 'package demo;\nclass CalcTest {}');
-  const fake = join(root, 'fake-mvn.sh');
-  writeFileSync(fake, '#!/bin/sh\necho "[ERROR] org.opentest4j.AssertionFailedError: expected 3"\nexit 1\n', { mode: 0o755 });
-  process.env.ORCA_MVN = fake;
-  const runner = probeRunner(root, java) as { run_command: [string, string[]]; failure_pattern: RegExp };
+function runnerOf(root: string): Extract<ProbeRunner, { run_command: unknown }> {
+  const runner = probeRunner(root, join(root, CALC));
+  if ('skip' in runner) throw new Error(runner.skip);
+  return runner;
+}
+/** Runs the probe command the way Seal does: a kill is exit 1 plus the failure pattern in the output. */
+function killed(runner: ReturnType<typeof runnerOf>): boolean {
   const run = spawnSync(runner.run_command[0], runner.run_command[1], { encoding: 'utf8' });
-  expect(run.status).toBe(1);
-  expect(runner.failure_pattern.test(run.stdout)).toBe(true);
+  return run.status === 1 && !!runner.failure_pattern!.test(run.stdout + run.stderr);
+}
+// A launcher that prints an assertion failure to the console and writes one Surefire report in <dir>.
+const launcher = (dir: string, cls: string, failure: string, status = 1) => `#!/bin/sh
+for arg in "$@"; do case "$arg" in -Dsurefire.reportNameSuffix=*) nonce="\${arg#*=}";; esac; done
+echo "[ERROR] org.opentest4j.AssertionFailedError: expected 3"
+mkdir -p ${dir}/target/surefire-reports
+cat > ${dir}/target/surefire-reports/TEST-${cls}-$nonce.xml <<XML
+<testsuite tests="1" failures="1"><testcase name="CALC_001" classname="${cls}">${failure}</testcase></testsuite>
+XML
+exit ${status}
+`;
+const assertionFailure = '<failure type="org.opentest4j.AssertionFailedError" message="x"/>';
+
+describe('issue 142 reactor mutation probe', () => {
+  it('uses the verification module selection, including nested classes', () => {
+    const args = runnerOf(reactor('#!/bin/sh\nexit 0\n')).run_command[1];
+    expect(args).toEqual(expect.arrayContaining(['-pl', 'app', '-am', 'test', '-Dtest=demo.CalcTest,demo.CalcTest$*', '-Dsurefire.failIfNoSpecifiedTests=false']));
+  });
+
+  it('counts a kill only from the owning module report with an assertion failure', () => {
+    expect(killed(runnerOf(reactor(launcher('app', 'demo.CalcTest', assertionFailure))))).toBe(true);
+    expect(killed(runnerOf(reactor(launcher('app', 'demo.CalcTest$Inner', assertionFailure))))).toBe(true);
+  });
+
+  it('does not count console text, another module report, another class, an error or a clean exit', () => {
+    expect(killed(runnerOf(reactor(launcher('lib', 'demo.CalcTest', assertionFailure))))).toBe(false);
+    expect(killed(runnerOf(reactor(launcher('app', 'demo.OtherTest', assertionFailure))))).toBe(false);
+    expect(killed(runnerOf(reactor(launcher('app', 'demo.CalcTest', '<error type="java.lang.NullPointerException"/>'))))).toBe(false);
+    expect(killed(runnerOf(reactor(launcher('app', 'demo.CalcTest', assertionFailure, 0))))).toBe(false);
+    expect(killed(runnerOf(reactor('#!/bin/sh\necho "[ERROR] org.opentest4j.AssertionFailedError: expected 3"\nexit 1\n')))).toBe(false);
+  });
+
+  it('does not let a test print the kill marker', () => {
+    expect(killed(runnerOf(reactor('#!/bin/sh\necho ORCA_MAVEN_PROBE_KILL\nexit 1\n')))).toBe(false);
+  });
+
+  it('reports a probe as not probed when another module declares the same test class', async () => {
+    const root = reactor('#!/bin/sh\nexit 0\n');
+    file(root, 'lib/src/test/java/demo/CalcTest.java', 'package demo;\nclass CalcTest {}');
+    expect(probeRunner(root, join(root, CALC))).toEqual({ skip: expect.stringMatching(/reactor.*probe.*same test class demo\.CalcTest/i) });
+    const changeDir = join(root, 'openspec', 'changes', 'c');
+    mkdirSync(changeDir, { recursive: true });
+    writePlanJson(changeDir, { schema_version: '1.0', change_id: 'c', traces_to: { target: 'intent.md', status: 'RESOLVED' }, escalation: { max_improvement_iterations: 6 },
+      tasks: [{ id: 'T1', status: 'complete', behavior: 'b', acceptance: 'a', files: [], test: CALC, consumes: [], produces: [] }] });
+    const never = async () => { throw new Error('must not probe'); };
+    const { result } = await probePlanTasks({ advisory_notes: [] as string[], trust_score: 100 }, changeDir, { content: '# s', testLog: '', diffOutput: '' },
+      { validateWithProbe: never as unknown as ValidateWithProbeFn, checkTestPinsBehavior: never as unknown as CheckTestPinsBehaviorFn }, root);
+    expect(result.advisory_notes?.join('\n')).toMatch(/T1 .*not probed.*same test class/);
+  });
 });
 
-it('[issue-142] says why it cannot probe when another module declares the same test class', () => {
-  const root = reactor();
-  const app = join(root, 'app/src/test/java/demo/CalcTest.java');
-  writeFileSync(app, 'package demo;\nclass CalcTest {}');
-  writeFileSync(join(root, 'lib/src/test/java/demo/CalcTest.java'), 'package demo;\nclass CalcTest {}');
-  const runner = probeRunner(root, app);
-  expect(runner).toEqual({ skip: expect.stringMatching(/reactor.*probe.*same test class demo\.CalcTest/i) });
+const JAVA_HOME = process.env.JAVA_HOME ?? '/opt/homebrew/Cellar/openjdk/26.0.1/libexec/openjdk.jdk/Contents/Home';
+const toolchain = spawnSync('mvn', ['--version'], { encoding: 'utf8', env: { ...process.env, JAVA_HOME } }).status === 0;
+const jdk = spawnSync(join(JAVA_HOME, 'bin/javac'), ['-version']).status === 0;
+if (process.env.ORCA_REQUIRE_MAVEN === '1' && !(toolchain && jdk)) {
+  it('needs mvn and javac when ORCA_REQUIRE_MAVEN=1', () => { throw new Error('mvn and javac are required'); });
+}
+
+describe.runIf(toolchain && jdk)('issue 142 reactor mutation probe with real Maven', () => {
+  const pom = (body: string) => `<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>${body}</project>`;
+  const real = () => {
+    const root = reactor('#!/bin/sh\nexit 0\n');
+    process.env.JAVA_HOME = JAVA_HOME;
+    file(root, 'launcher', '#!/bin/sh\nexec mvn "$@"\n');
+    file(root, 'pom.xml', pom(`<groupId>demo</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>
+<modules><module>lib</module><module>app</module></modules>
+<properties><maven.compiler.release>17</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>
+<build><pluginManagement><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><version>3.14.0</version></plugin>
+<plugin><artifactId>maven-surefire-plugin</artifactId><version>3.5.4</version></plugin></plugins></pluginManagement></build>`));
+    file(root, 'lib/pom.xml', pom('<parent><groupId>demo</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>lib</artifactId>'));
+    file(root, 'lib/src/main/java/demo/Base.java', 'package demo;\npublic class Base { public static int one() { return 1; } }');
+    file(root, 'app/pom.xml', pom(`<parent><groupId>demo</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>app</artifactId>
+<dependencies><dependency><groupId>demo</groupId><artifactId>lib</artifactId><version>1</version></dependency>
+<dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.11.4</version><scope>test</scope></dependency></dependencies>`));
+    file(root, CALC, `package demo;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Test;
+class CalcTest {
+  @Test void sums() { assertEquals(3, Base.one() + 2); }
+  @Test void unchecked() { int unused = 7; }
+}
+`);
+    return root;
+  };
+  const probe = (root: string, from: string, to: string) => {
+    const path = join(root, CALC);
+    const source = readFileSync(path, 'utf8');
+    writeFileSync(path, source.replace(from, to));
+    try { return killed(runnerOf(root)); } finally { writeFileSync(path, source); }
+  };
+
+  it('kills a mutation the selected module test asserts on, and reports a surviving one', () => {
+    const root = real();
+    expect(killed(runnerOf(root))).toBe(false); // the unmutated test passes
+    expect(probe(root, 'assertEquals(3,', 'assertEquals(4,')).toBe(true); // killed by the executed assertion
+    expect(probe(root, 'int unused = 7', 'int unused = 8')).toBe(false); // survives
+    expect(probe(root, 'int unused = 7;', 'int unused = ;')).toBe(false); // compile error is not a kill
+  }, 300000);
 });

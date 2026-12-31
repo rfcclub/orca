@@ -8,9 +8,13 @@ import { bunBinary } from '../verify/bun.js'
 import { pythonBinary } from '../verify/python.js'
 import { checkLinesByTest, GO_FRAMEWORK, goBinary } from '../verify/golang.js'
 import { MAVEN_FRAMEWORK, mavenBinary, testClassOf } from '../verify/maven.js'
+import { MAVEN_PROBE_KILL, mavenProbeWrapper } from './maven-probe-wrapper.js'
 import { resolveMavenModule } from '../verify/maven-reactor.js'
 import { declaredClasses, declaresPartialType, DOTNET_FRAMEWORK, dotnetFilter, dotnetRunnerIdentity, evaluatedFrameworks,
   testProjectOf } from '../verify/dotnet.js'
+
+/** Surefire prints the assertion's exception class at the start of the failure's stack (standalone Maven projects). */
+const JUNIT_ASSERTION = /^\s*(?:\[ERROR\]\s+)?(?:org\.opentest4j\.AssertionFailedError|java\.lang\.AssertionError|org\.junit\.ComparisonFailure|junit\.framework\.(?:AssertionFailedError|ComparisonFailure))\b/m
 
 /**
  * How Seal's mutation probe runs one task's test for this project's tdd.framework.
@@ -63,8 +67,6 @@ function pythonProbeArgs(python: string): { args: string[]; cleanup: () => void 
   const own = mkdtempSync(join(tmpdir(), 'orca-probe-pyc-'))
   return { args: ['-B', '-X', `pycache_prefix=${join(own, 'empty')}`], cleanup: () => rmSync(own, { recursive: true, force: true }) }
 }
-/** Surefire prints the assertion's exception class at the start of the failure's stack. */
-const JUNIT_ASSERTION = /^\s*(?:\[ERROR\]\s+)?(?:org\.opentest4j\.AssertionFailedError|java\.lang\.AssertionError|org\.junit\.ComparisonFailure|junit\.framework\.(?:AssertionFailedError|ComparisonFailure))\b/m
 
 /**
  * `dotnet test` prints each failed test's message under `Error Message:`. The adapters' own assertion failures
@@ -173,12 +175,25 @@ export function probeRunner(root: string, testFile: string): ProbeRunner {
         const cls = testClassOf(root, rel)
         const twin = otherMavenTestWithClass(root, rel, cls)
         if (twin) return { skip: `Maven reactor mutation probe cannot attribute a failure to ${rel}: ${twin} declares the same test class ${cls}` }
+        if (module === '.') {
+          // A standalone project has one module, so Maven's own failure text attributes the kill.
+          return {
+            run_command: [mavenBinary(), ['--batch-mode', '--no-transfer-progress', 'test', `-Dtest=${cls}`, '-Dsurefire.failIfNoSpecifiedTests=true']],
+            assertion_evidence: 'output-text',
+            failure_pattern: JUNIT_ASSERTION,
+            timeout_ms: 600_000,
+          }
+        }
+        // A kill needs this run's own report from the owning module (see maven-probe-wrapper); console text never counts.
+        const wrapper = mavenProbeWrapper()
+        // Nested classes run with their outer class only when named, as in verification.
+        const args = ['--batch-mode', '--no-transfer-progress', '-pl', module, '-am', 'test', `-Dtest=${cls},${cls}$*`, '-Dsurefire.failIfNoSpecifiedTests=false']
         return {
-          run_command: [mavenBinary(), ['--batch-mode', '--no-transfer-progress', ...(module === '.' ? [] : ['-pl', module, '-am']), 'test',
-            `-Dtest=${cls}`, `-Dsurefire.failIfNoSpecifiedTests=${module === '.' ? 'true' : 'false'}`]],
+          run_command: [process.execPath, [wrapper.script, mavenBinary(), resolve(root), module, cls, ...args]],
           assertion_evidence: 'output-text',
-          failure_pattern: JUNIT_ASSERTION,
+          failure_pattern: new RegExp(`^${MAVEN_PROBE_KILL}$`, 'm'),
           timeout_ms: 600_000,
+          cleanup: wrapper.cleanup,
         }
       }
       case DOTNET_FRAMEWORK:
