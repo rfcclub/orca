@@ -9,7 +9,7 @@ import { readPlanJson } from '../harness/plan-json.js';
 import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
 import type { PlanJson, PlanTask } from '../harness/types.js';
 import { hashBytes } from '../verify/execution.js';
-import { safePath, acquireProjectLock } from './process.js';
+import { safePath, acquireProjectLock, killAllGroups } from './process.js';
 
 const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttempts: z.number().int().positive(),
   wallMs: z.number().int().positive(), tokenBudget: z.number().int().positive(), maxTokensPerAttempt: z.number().int().positive() });
@@ -131,6 +131,20 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     event('stopped', { reason, next_command: next });
     return { status: 'stopped', reason, next_command: next, state };
   };
+  const signals = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 } as const;
+  const onSignal = (name: keyof typeof signals) => {
+    // Kill the model's process groups first so no token is spent while state is written.
+    // A call already counted in state stays counted; a later run resumes from the saved state.
+    try { killAllGroups(); } catch { /* best effort */ }
+    try { stop(`Interrupted by ${name}`); } catch { /* state stays as last saved */ }
+    try { release?.(); release = undefined; } catch { /* lock already gone */ }
+    process.exit(128 + signals[name]);
+  };
+  const handlers = (Object.keys(signals) as (keyof typeof signals)[]).map(name => {
+    const handler = () => onSignal(name);
+    process.on(name, handler);
+    return [name, handler] as const;
+  });
   try {
     if (!dir.startsWith(root + sep) || !/^[a-z0-9][a-z0-9-]*$/.test(opts.name)) throw new Error('Invalid project/change path');
     safePath(root, harness);
@@ -308,6 +322,7 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     if (!writable) return { status: 'stopped', reason: (error as Error).message, next_command: command };
     return stop((error as Error).message);
   } finally {
+    for (const [name, handler] of handlers) process.off(name, handler);
     if (release) release();
   }
 }

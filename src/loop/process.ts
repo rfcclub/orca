@@ -60,6 +60,17 @@ export function acquireProjectLock(root: string): () => void {
   throw new Error('Project loop lock unavailable');
 }
 
+const liveGroups = new Set<number>();
+/** SIGKILL every process group runBounded started and has not seen close. Returns how many it signalled. */
+export function killAllGroups(): number {
+  let n = 0;
+  for (const pid of liveGroups) {
+    try { process.kill(-pid, 'SIGKILL'); n++; } catch { /* already gone */ }
+  }
+  liveGroups.clear();
+  return n;
+}
+
 export interface ProcessResult { exit_code: number | null; stdout: string; stderr: string; timed_out: boolean; output_exceeded: boolean }
 export function runBounded(opts: { command: string; args: string[]; cwd: string; timeoutMs: number;
   env?: Record<string, string>; maxOutputBytes?: number }): Promise<ProcessResult> {
@@ -68,9 +79,11 @@ export function runBounded(opts: { command: string; args: string[]; cwd: string;
   return new Promise((accept, reject) => {
     const child = spawn(opts.command, opts.args, { cwd: opts.cwd, detached: true,
       stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH ?? '', LANG: 'C.UTF-8', ...opts.env } });
+    if (child.pid) liveGroups.add(child.pid);
     let out = Buffer.alloc(0), err = Buffer.alloc(0), bytes = 0;
     const result: ProcessResult = { exit_code: null, stdout: '', stderr: '', timed_out: false, output_exceeded: false };
     const kill = () => {
+      if (child.pid) liveGroups.delete(child.pid);
       if (child.pid) try { process.kill(-child.pid, 'SIGKILL'); } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL');
       }

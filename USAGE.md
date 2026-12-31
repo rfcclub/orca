@@ -750,6 +750,14 @@ rechecks existing Lightweight evidence without replacing its receipt; use the
 named command with `--base` to generate or refresh that receipt. The
 task-driven `orca loop` is for Standard plans.
 
+On SIGINT, SIGTERM or SIGHUP, `orca loop` kills every model, reviewer and suite process
+group it started, writes state `stopped` with the reason and the next command, releases
+its lock and exits non-zero (128 plus the signal number). An attempt already counted stays
+counted, and the next `orca loop` run resumes from the saved state. Limit: SIGKILL (and a
+crash or power loss) cannot be handled, so the loop cannot clean up. The model's process
+group may keep running, the state may still say `running`, and the lock stays until the
+next run finds its owner dead.
+
 Do not add `proposal.md`, `design.md`, `tasks.md`, `plan.json`, `phase.json`,
 or a nested `specs/` tree to this lightweight change; mixed artifacts are
 rejected rather than silently ignored. Archive revalidates the executable

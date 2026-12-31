@@ -467,3 +467,27 @@ it('a passing final gate bound to code the reviewers did not pass leaves no pass
     expect(() => new TransitionGuard(f.dir).canEnter('finish')).toThrow(/BLOCK/);
   } finally { f.clean(); }
 }, 90000);
+
+it('loop CLI kills the model process, records stopped and frees the lock on SIGTERM', async () => {
+  const f = await fixture();
+  try {
+    const pidFile = join(f.root, 'driver.pid');
+    writeFileSync(join(f.root, 'driver.cjs'), `require('fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);`);
+    const child = spawn(process.execPath, [cli, 'loop', 'toy', '--config', f.configPath], { cwd: f.root, stdio: 'ignore' });
+    const exited = new Promise<number | null>(done => child.on('exit', code => done(code)));
+    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise(r => setTimeout(r, 100));
+    expect(existsSync(pidFile)).toBe(true);
+    const modelPid = Number(readFileSync(pidFile, 'utf8'));
+    child.kill('SIGTERM');
+    expect(await exited).not.toBe(0);
+    let alive = true;
+    try { process.kill(modelPid, 0); } catch { alive = false; }
+    expect(alive).toBe(false);
+    const state = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
+    expect(state.status).toBe('stopped');
+    expect(state.reason).toMatch(/SIGTERM/);
+    expect(state.next_command).toBeTruthy();
+    expect(state.attempts.T1).toBe(1);
+    expect(existsSync(join(f.root, '.git/orca-loop.lock'))).toBe(false);
+  } finally { f.clean(); }
+}, 60000);
