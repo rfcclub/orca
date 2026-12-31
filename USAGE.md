@@ -751,8 +751,11 @@ named command with `--base` to generate or refresh that receipt. The
 task-driven `orca loop` is for Standard plans.
 
 On SIGINT, SIGTERM or SIGHUP, `orca loop` kills every model, reviewer and suite process
-group it started, writes state `stopped` with the reason and the next command, releases
-its lock and exits non-zero (128 plus the signal number). An attempt already counted stays
+group it started and waits for them to exit (SIGTERM, then SIGKILL after 5 s). The
+worker stops its own model process group on the same signal. Only after exit is confirmed does
+it write state `stopped`, release its lock and exit non-zero (128 plus the signal number). If
+exit cannot be confirmed, it records `.harness/loop-custody.json` and the next `orca loop` run
+refuses to start until those processes are gone. An attempt already counted stays
 counted, and the next `orca loop` run resumes from the saved state. Limit: SIGKILL (and a
 crash or power loss) cannot be handled, so the loop cannot clean up. The model's process
 group may keep running, the state may still say `running`, and the lock stays until the

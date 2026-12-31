@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import type { PlanTask } from '../harness/types.js';
 import { readPlanJson } from '../harness/plan-json.js';
 import { executeTests, validateExecutionReceipt, selectedFile, hashBytes, type ExecutionReceipt } from '../verify/execution.js';
-import { runBounded, safePath, processIdentity } from './process.js';
+import { runBounded, safePath, processIdentity, terminateAllGroups } from './process.js';
 import { reviewersSchema, routesSchema } from './routes.js';
 
 const configSchema = z.object({
@@ -129,6 +129,12 @@ export async function runPilotfishAttempt(input: AttemptInput): Promise<{ status
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // The parent stops this worker with SIGTERM; the model runs in its own process group, so stop it here.
+  for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]] as const) {
+    process.on(name, () => {
+      terminateAllGroups({ termMs: 0, killMs: 2000 }).then(left => process.exit(left.length ? 1 : code), () => process.exit(1));
+    });
+  }
   runPilotfishAttempt(JSON.parse(readFileSync(process.argv[2], 'utf8')))
     .then(result => process.stdout.write(JSON.stringify(result) + '\n'))
     .catch(error => { console.error(`Pilotfish worker failed: ${(error as Error).message}`); process.exitCode = 1; });

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -9,7 +9,7 @@ import { readPlanJson } from '../harness/plan-json.js';
 import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
 import type { PlanJson, PlanTask } from '../harness/types.js';
 import { hashBytes } from '../verify/execution.js';
-import { safePath, acquireProjectLock, killAllGroups } from './process.js';
+import { safePath, acquireProjectLock, terminateAllGroups, anyGroupAlive } from './process.js';
 
 const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttempts: z.number().int().positive(),
   wallMs: z.number().int().positive(), tokenBudget: z.number().int().positive(), maxTokensPerAttempt: z.number().int().positive() });
@@ -132,16 +132,26 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     return { status: 'stopped', reason, next_command: next, state };
   };
   const signals = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 } as const;
-  const onSignal = (name: keyof typeof signals) => {
-    // Kill the model's process groups first so no token is spent while state is written.
+  const custodyFile = join(harness, 'loop-custody.json');
+  let stopping = false;
+  const onSignal = async (name: keyof typeof signals) => {
+    if (stopping) return;
+    stopping = true;
+    // Stop the worker (whose own handler stops its model groups) so no token is spent while state is written.
     // A call already counted in state stays counted; a later run resumes from the saved state.
-    try { killAllGroups(); } catch { /* best effort */ }
-    try { stop(`Interrupted by ${name}`); } catch { /* state stays as last saved */ }
+    let unresolved: number[] = [];
+    try { unresolved = await terminateAllGroups({ termMs: 5000, killMs: 2000 }); } catch { unresolved = [-1]; }
+    try {
+      if (unresolved.length) {
+        atomic(safePath(root, custodyFile), { groups: unresolved });
+        stop(`Interrupted by ${name}; process termination unconfirmed, the next run waits until those processes exit`);
+      } else stop(`Interrupted by ${name}`);
+    } catch { /* state stays as last saved */ }
     try { release?.(); release = undefined; } catch { /* lock already gone */ }
     process.exit(128 + signals[name]);
   };
   const handlers = (Object.keys(signals) as (keyof typeof signals)[]).map(name => {
-    const handler = () => onSignal(name);
+    const handler = () => { void onSignal(name); };
     process.on(name, handler);
     return [name, handler] as const;
   });
@@ -153,6 +163,15 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     release = acquireProjectLock(root);
     mkdirSync(harness, { recursive: true });
     writable = true;
+    // A predecessor that could not confirm its processes stopped leaves custody here; admit no work until they are gone.
+    const custodyPath = safePath(root, custodyFile);
+    if (existsSync(custodyPath)) {
+      const groups: unknown = JSON.parse(readFileSync(custodyPath, 'utf8')).groups;
+      if (!Array.isArray(groups) || groups.some(g => !Number.isSafeInteger(g) || g <= 0) || anyGroupAlive(groups as number[])) {
+        throw new Error('Previous loop processes may still be running; wait for them to exit, then run again');
+      }
+      unlinkSync(custodyPath);
+    }
     const budget = budgetsSchema.parse(opts.budgets);
     const currentBranch = branch(root);
     const intent = readFileSync(join(dir, 'intent.md'), 'utf8');

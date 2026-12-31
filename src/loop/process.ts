@@ -61,15 +61,30 @@ export function acquireProjectLock(root: string): () => void {
 }
 
 const liveGroups = new Set<number>();
-/** SIGKILL every process group runBounded started and has not seen close. Returns how many it signalled. */
-export function killAllGroups(): number {
-  let n = 0;
-  for (const pid of liveGroups) {
-    try { process.kill(-pid, 'SIGKILL'); n++; } catch { /* already gone */ }
-  }
-  liveGroups.clear();
-  return n;
+function groupAlive(pid: number): boolean {
+  try { process.kill(-pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
 }
+async function waitGone(ms: number): Promise<void> {
+  const until = Date.now() + ms;
+  for (;;) {
+    for (const pid of [...liveGroups]) if (!groupAlive(pid)) liveGroups.delete(pid);
+    if (!liveGroups.size || Date.now() >= until) return;
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+/**
+ * Stop every process group runBounded started: SIGTERM, wait up to `termMs`, then SIGKILL and wait
+ * up to `killMs`. Returns the group ids still alive; they stay registered because a signal is not
+ * confirmed termination.
+ */
+export async function terminateAllGroups(opts: { termMs: number; killMs: number }): Promise<number[]> {
+  const send = (sig: NodeJS.Signals) => { for (const pid of liveGroups) { try { process.kill(-pid, sig); } catch { /* already gone */ } } };
+  if (opts.termMs > 0) { send('SIGTERM'); await waitGone(opts.termMs); }
+  if (liveGroups.size) { send('SIGKILL'); await waitGone(opts.killMs); }
+  return [...liveGroups];
+}
+/** True when any of these process groups is still alive. */
+export function anyGroupAlive(pids: number[]): boolean { return pids.some(groupAlive); }
 
 export interface ProcessResult { exit_code: number | null; stdout: string; stderr: string; timed_out: boolean; output_exceeded: boolean }
 export function runBounded(opts: { command: string; args: string[]; cwd: string; timeoutMs: number;
