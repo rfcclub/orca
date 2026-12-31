@@ -22,9 +22,11 @@ function fixture(reactor: boolean) {
   return { root, test };
 }
 
-it('[issue-127] fails closed for a root test in a reactor', () => {
+it('[issue-142] probes a root test in a reactor with the plain root selection', () => {
   const { root, test } = fixture(true);
-  expect(probeRunner(root, test)).toEqual({ skip: expect.stringMatching(/reactor.*probe/i) });
+  const runner = probeRunner(root, test) as { run_command: [string, string[]] };
+  expect('skip' in runner).toBe(false);
+  expect(runner.run_command[1]).not.toContain('-pl');
 });
 
 it('[issue-127] retains the standalone Java probe', () => {
