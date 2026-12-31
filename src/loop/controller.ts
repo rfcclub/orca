@@ -9,7 +9,7 @@ import { readPlanJson } from '../harness/plan-json.js';
 import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
 import type { PlanJson, PlanTask } from '../harness/types.js';
 import { hashBytes } from '../verify/execution.js';
-import { safePath, acquireProjectLock, terminateAllGroups, anyGroupAlive } from './process.js';
+import { safePath, acquireProjectLock, terminateAllGroups, trackedGroups, anyGroupAlive } from './process.js';
 
 const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttempts: z.number().int().positive(),
   wallMs: z.number().int().positive(), tokenBudget: z.number().int().positive(), maxTokensPerAttempt: z.number().int().positive() });
@@ -122,10 +122,15 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
   const dir = resolve(opts.changeDir), root = resolve(opts.root);
   const harness = join(dir, '.harness'), stateFile = join(harness, 'loop-state.json');
   const command = opts.resumeCommand ?? `orca loop ${opts.name}`;
-  const event = (kind: string, detail: unknown) => appendFileSync(safePath(root, join(harness, 'loop-events.jsonl')),
-    JSON.stringify({ timestamp: new Date().toISOString(), kind, detail }) + '\n');
-  const save = () => { if (state) atomic(safePath(root, stateFile), state); };
+  // Once a signal arrives only the signal handler may write state or events or release the lock; every
+  // ordinary continuation that reaches one of those calls is parked until the process exits.
+  let stopping = false, writing = false;
+  const fence = () => { if (stopping && !writing) throw new Error('Interrupted'); };
+  const event = (kind: string, detail: unknown) => { fence(); appendFileSync(safePath(root, join(harness, 'loop-events.jsonl')),
+    JSON.stringify({ timestamp: new Date().toISOString(), kind, detail }) + '\n'); };
+  const save = () => { fence(); if (state) atomic(safePath(root, stateFile), state); };
   const stop = (reason: string, next = command): LoopResult => {
+    fence();
     if (state) { state.status = 'stopped'; state.reason = reason; state.next_command = next; save(); }
     atomic(safePath(root, join(harness, 'loop-handoff.json')), { status: 'stopped', reason, next_command: next });
     event('stopped', { reason, next_command: next });
@@ -133,22 +138,25 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
   };
   const signals = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 } as const;
   const custodyFile = join(harness, 'loop-custody.json');
-  let stopping = false;
   const onSignal = async (name: keyof typeof signals) => {
     if (stopping) return;
     stopping = true;
     // Stop the worker (whose own handler stops its model groups) so no token is spent while state is written.
     // A call already counted in state stays counted; a later run resumes from the saved state.
     let unresolved: number[] = [];
-    try { unresolved = await terminateAllGroups({ termMs: 5000, killMs: 2000 }); } catch { unresolved = [-1]; }
+    try { unresolved = await terminateAllGroups({ termMs: 5000, killMs: 2000 }); } catch { unresolved = trackedGroups(); }
+    writing = true;
+    let recorded = false;
     try {
       if (unresolved.length) {
-        atomic(safePath(root, custodyFile), { groups: unresolved });
+        atomic(safePath(root, custodyFile), { groups: unresolved.filter(g => Number.isSafeInteger(g) && g > 0) });
         stop(`Interrupted by ${name}; process termination unconfirmed, the next run waits until those processes exit`);
       } else stop(`Interrupted by ${name}`);
+      recorded = true;
     } catch { /* state stays as last saved */ }
-    try { release?.(); release = undefined; } catch { /* lock already gone */ }
-    process.exit(128 + signals[name]);
+    // Without a written custody decision the lock stays: the next run cannot start over live processes.
+    if (recorded) { try { release?.(); release = undefined; } catch { /* lock already gone */ } }
+    process.exit(recorded ? 128 + signals[name] : 1);
   };
   const handlers = (Object.keys(signals) as (keyof typeof signals)[]).map(name => {
     const handler = () => { void onSignal(name); };
@@ -196,6 +204,7 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       throw new Error('Saved token reservations disagree with spent attempts');
     }
     const check = () => {
+      fence();
       deps.admission?.();
       if (!state || state.version !== 1 || state.config_sha256 !== configHash || state.branch !== branch(root)) throw new Error('Loop configuration or branch changed');
       const currentIntent = readFileSync(join(dir, 'intent.md'), 'utf8');
@@ -338,10 +347,11 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       if (halt) return halt;
     }
   } catch (error) {
+    if (stopping && !writing) await new Promise<never>(() => { /* the signal handler ends the process */ });
     if (!writable) return { status: 'stopped', reason: (error as Error).message, next_command: command };
     return stop((error as Error).message);
   } finally {
     for (const [name, handler] of handlers) process.off(name, handler);
-    if (release) release();
+    if (release && !stopping) release();
   }
 }

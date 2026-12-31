@@ -132,7 +132,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   // The parent stops this worker with SIGTERM; the model runs in its own process group, so stop it here.
   for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]] as const) {
     process.on(name, () => {
-      terminateAllGroups({ termMs: 0, killMs: 2000 }).then(left => process.exit(left.length ? 1 : code), () => process.exit(1));
+      terminateAllGroups({ termMs: 0, killMs: 2000 }).then(left => process.exit(left.length ? 75 : code), () => process.exit(75));
     });
   }
   runPilotfishAttempt(JSON.parse(readFileSync(process.argv[2], 'utf8')))

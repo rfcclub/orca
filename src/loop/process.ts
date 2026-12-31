@@ -83,6 +83,8 @@ export async function terminateAllGroups(opts: { termMs: number; killMs: number 
   if (liveGroups.size) { send('SIGKILL'); await waitGone(opts.killMs); }
   return [...liveGroups];
 }
+/** Process groups started by runBounded that are not yet confirmed gone. */
+export function trackedGroups(): number[] { return [...liveGroups]; }
 /** True when any of these process groups is still alive. */
 export function anyGroupAlive(pids: number[]): boolean { return pids.some(groupAlive); }
 

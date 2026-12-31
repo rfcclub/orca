@@ -494,6 +494,13 @@ it('loop CLI stops the worker and its model, records stopped and frees the lock 
     expect(state.reason).not.toMatch(/unconfirmed/);
     expect(state.next_command).toBeTruthy();
     expect(state.attempts.T1).toBe(1);
+    // The model exit that follows the signal must not start another attempt or rewrite the stopped state.
+    await new Promise(r => setTimeout(r, 1500));
+    expect(readFileSync(pidFile, 'utf8')).toBe(`${modelPid} ${workerPid}`);
+    const later = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
+    expect(later.status).toBe('stopped');
+    expect(later.reason).toBe(state.reason);
+    expect(later.attempts.T1).toBe(1);
     expect(existsSync(join(f.dir, '.harness/loop-custody.json'))).toBe(false);
     expect(existsSync(join(f.root, '.git/orca-loop.lock'))).toBe(false);
     // Resume with a harmless driver: the saved attempt stays counted and no earlier process remains.
