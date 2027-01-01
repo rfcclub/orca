@@ -83,6 +83,10 @@ const liveGroups = new Set<number>();
 /** Exit status of a worker that could not confirm its own model processes stopped. */
 export const NESTED_UNCONFIRMED_EXIT = 75;
 let nestedUnconfirmed = false;
+let stopInProgress = false;
+let unreceipted = false;
+/** True when a child was ended by a signal during a stop: it never gave a positive receipt of its own stop. */
+export function hasUnreceiptedStop(): boolean { return unreceipted; }
 /** True once any child exited with NESTED_UNCONFIRMED_EXIT; stays true for the life of the process. */
 export function hasNestedUnconfirmed(): boolean { return nestedUnconfirmed; }
 function groupAlive(pid: number): boolean {
@@ -102,6 +106,7 @@ async function waitGone(ms: number): Promise<void> {
  * confirmed termination.
  */
 export async function terminateAllGroups(opts: { termMs: number; killMs: number }): Promise<number[]> {
+  stopInProgress = true;
   const send = (sig: NodeJS.Signals) => { for (const pid of liveGroups) { try { process.kill(-pid, sig); } catch { /* already gone */ } } };
   if (opts.termMs > 0) { send('SIGTERM'); await waitGone(opts.termMs); }
   if (liveGroups.size) { send('SIGKILL'); await waitGone(opts.killMs); }
@@ -143,6 +148,8 @@ export function runBounded(opts: { command: string; args: string[]; cwd: string;
     child.on('close', code => {
       clearTimeout(timer); kill();
       if (code === NESTED_UNCONFIRMED_EXIT) nestedUnconfirmed = true;
+      // A worker that exits by signal while a stop runs was forced down before its handler could report.
+      if (stopInProgress && code === null) unreceipted = true;
       result.exit_code = result.timed_out || result.output_exceeded ? null : code;
       result.stdout = out.toString('utf8'); result.stderr = err.toString('utf8'); accept(result);
     });

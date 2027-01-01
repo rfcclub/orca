@@ -71,4 +71,29 @@ describe('project lock custody survives the owner exit', () => {
       expect(hasNestedUnconfirmed()).toBe(true);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  it('a worker forced down by the stop gives no receipt and is unconfirmed', async () => {
+    const { runBounded, terminateAllGroups, hasUnreceiptedStop } = await import('../../src/loop/process.js');
+    const { root } = repo();
+    try {
+      expect(hasUnreceiptedStop()).toBe(false);
+      const run = runBounded({ command: process.execPath, args: ['-e', "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"], cwd: root, timeoutMs: 30000 });
+      await new Promise(r => setTimeout(r, 300));
+      expect(await terminateAllGroups({ termMs: 200, killMs: 3000 })).toEqual([]);
+      expect((await run).exit_code).toBeNull();
+      expect(hasUnreceiptedStop()).toBe(true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('a lock marked pending at start is not reclaimed after the owner dies', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { root, lock } = repo();
+    try {
+      const release = acquireProjectLock(root);
+      release.setCustody({ pending: true });
+      const held = JSON.parse(readFileSync(lock, 'utf8'));
+      writeFileSync(lock, JSON.stringify({ ...held, pid: 2147483646 }));
+      expect(() => acquireProjectLock(root)).toThrow(/operator recovery required/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });

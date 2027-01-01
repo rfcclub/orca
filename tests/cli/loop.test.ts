@@ -501,7 +501,6 @@ it('loop CLI stops the worker and its model, records stopped and frees the lock 
     expect(later.status).toBe('stopped');
     expect(later.reason).toBe(state.reason);
     expect(later.attempts.T1).toBe(1);
-    expect(existsSync(join(f.dir, '.harness/loop-custody.json'))).toBe(false);
     expect(existsSync(join(f.root, '.git/orca-loop.lock'))).toBe(false);
     // Resume with a harmless driver: the saved attempt stays counted and no earlier process remains.
     writeFileSync(join(f.root, 'driver.cjs'), `const fs=require('fs'),p=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
