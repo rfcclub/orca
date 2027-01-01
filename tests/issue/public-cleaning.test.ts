@@ -12,7 +12,7 @@ describe('public cleaning patterns', () => {
   });
 
   it('replaces a translation note', () => {
-    const r = cleanPublicText('Translated from Vietnamese: "làm cho sạch issues"');
+    const r = cleanPublicText('Translated from Vietnamese: "clean up the issues"');
     expect(r.text).toBe('The owner asked for this in a private conversation.');
   });
 

@@ -16,7 +16,7 @@ function setupRepo(withChange = true): string {
   dirs.push(root)
   writeFileSync(join(root, 'rate.ts'), 'export function allow(n: number) { return n <= 5 }\n')
   writeFileSync(join(root, 'rate.test.ts'), 'expect(allow(5)).toBe(true)\n')
-  execSync('git init -q && git config user.email t@e.com && git config user.name t && git add . && git commit -qm base', { cwd: root })
+  execSync('git init -q && git config user.email 123456+fixture@users.noreply.github.com && git config user.name t && git add . && git commit -qm base', { cwd: root })
   if (withChange) {
     writeFileSync(join(root, 'rate.ts'), 'export function allow(n: number) { return n >= 0 && n <= 5 }\n')
   }

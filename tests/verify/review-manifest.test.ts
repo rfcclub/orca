@@ -169,7 +169,7 @@ describe('reviewer input manifests (#8 P1)', () => {
   });
 
   it('RM-012 each conversion edge binds to its parent\'s bytes, and the lineage ends at the recorded output without a loop', () => {
-    const translation = 'Người 1: migration đã chạy trên staging.';
+    const translation = 'Speaker 1: migration ran on staging.';
     const chained = () => {
       const f = fixture();
       f.manifest.items.push({
