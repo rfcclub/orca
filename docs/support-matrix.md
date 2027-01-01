@@ -4,8 +4,22 @@
 
 Each row is a combination that `pnpm corpus` ran. A framework without a fixture is not listed.
 
-| Framework | Mapped requirement | RED | GREEN | Base replay |
-| --- | --- | --- | --- | --- |
-| bun | value-two | yes | yes | RED → GREEN |
-| python-unittest | value-two | yes | yes | refused |
-| vitest | value-two | yes | yes | RED → GREEN |
+| Fixture | Framework | Mapped requirement | RED | GREEN | Base replay |
+| --- | --- | --- | --- | --- | --- |
+| bun | bun | value-two | yes | yes | RED → GREEN |
+| junit-maven-java | junit-maven | value-two | yes | yes | RED → GREEN |
+| junit-maven-kotlin-modules | junit-maven | value-two | yes | yes | RED → GREEN |
+| junit-maven-kotlin-under-java | junit-maven | value-two | yes | yes | RED → GREEN |
+| python-unittest | python-unittest | value-two | yes | yes | refused |
+| vitest | vitest | value-two | yes | yes | RED → GREEN |
+
+## Refused cases
+
+Each case passes only when `orca verify` refuses it with the message shown.
+
+| Fixture | Framework | Expected message |
+| --- | --- | --- |
+| junit-maven-refused-filter-matches-nothing | junit-maven | no Surefire report was written for this run |
+| junit-maven-refused-module-not-listed | junit-maven | test module is not listed in the reactor |
+| junit-maven-refused-same-class-two-modules | junit-maven | Maven selection must belong to one module |
+| junit-maven-refused-stale-report | junit-maven | no Surefire report was written for this run |

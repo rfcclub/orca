@@ -47,11 +47,23 @@ describe.skipIf(!existsSync(join(repo, 'dist/cli/index.js')))('verify corpus scr
     expect(result.stdout).toMatch(/FAIL python-unittest: BASE REPLAY: refusal message missing/);
   }, 300000);
 
+  it('fails when a refusal fixture names another message', () => {
+    const root = corpusCopy();
+    const file = join(root, 'corpus/junit-maven-refused-stale-report/fixture.json');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('no Surefire report', 'a different report'));
+    const result = run('--fixtures', join(root, 'corpus'), '--matrix', join(root, 'matrix.md'));
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toMatch(/FAIL junit-maven-refused-stale-report: REFUSAL: message missing/);
+  }, 300000);
+
   it('lists only the combinations that ran', () => {
     const matrix = readFileSync(join(repo, 'docs/support-matrix.md'), 'utf8');
     expect(matrix).toContain('| vitest |');
     expect(matrix).toContain('| bun |');
     expect(matrix).toContain('| python-unittest |');
-    expect(matrix).not.toMatch(/maven|go-test|cargo|dotnet|cmake|godot/i);
+    for (const fixture of ['junit-maven-java', 'junit-maven-kotlin-modules', 'junit-maven-kotlin-under-java']) {
+      expect(matrix).toContain(`| ${fixture} | junit-maven |`);
+    }
+    expect(matrix).not.toMatch(/go-test|cargo|dotnet|cmake|godot/i);
   });
 });

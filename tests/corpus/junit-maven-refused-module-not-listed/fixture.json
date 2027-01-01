@@ -1,0 +1,10 @@
+{
+  "framework": "junit-maven",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": [
+    "mvn",
+    "--version"
+  ],
+  "expectRefusal": "test module is not listed in the reactor"
+}

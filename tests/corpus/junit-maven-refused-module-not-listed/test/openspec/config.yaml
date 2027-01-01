@@ -1,0 +1,4 @@
+schema: spec-driven
+tdd:
+  framework: junit-maven
+  accept_method_pass: true
