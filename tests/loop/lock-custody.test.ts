@@ -85,15 +85,35 @@ describe('project lock custody survives the owner exit', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('a lock marked pending at start is not reclaimed after the owner dies', async () => {
+  it('a lock without custody is reclaimed after the owner dies (no marker at start)', async () => {
     const { acquireProjectLock } = await import('../../src/loop/process.js');
     const { root, lock } = repo();
     try {
-      const release = acquireProjectLock(root);
-      release.setCustody({ pending: true });
+      acquireProjectLock(root);
       const held = JSON.parse(readFileSync(lock, 'utf8'));
       writeFileSync(lock, JSON.stringify({ ...held, pid: 2147483646 }));
-      expect(() => acquireProjectLock(root)).toThrow(/operator recovery required/);
+      const next = acquireProjectLock(root);
+      expect(JSON.parse(readFileSync(lock, 'utf8')).pid).toBe(process.pid);
+      next();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('group gone but completion receipt outstanding keeps custody; arrival confirms', async () => {
+    const { runBounded, terminateAllGroups, confirmStop, outstandingReceipts } = await import('../../src/loop/process.js');
+    const { root } = repo();
+    try {
+      // The worker's group ends, but a grandchild in its own group keeps the output pipe open, so `close` is delayed.
+      const script = "const {spawn}=require('node:child_process');spawn(process.execPath,['-e','setTimeout(()=>{},2500)'],{detached:true,stdio:['ignore','inherit','ignore']}).unref();setInterval(()=>{},1000)";
+      const run = runBounded({ command: process.execPath, args: ['-e', script], cwd: root, timeoutMs: 60000 });
+      await new Promise(r => setTimeout(r, 500));
+      const unresolved = await terminateAllGroups({ termMs: 1000, killMs: 3000 });
+      expect(unresolved).toEqual([]);
+      expect(outstandingReceipts()).toBe(1);
+      const held = await confirmStop(unresolved, 100);
+      expect(held.confirmed).toBe(false);
+      expect(held.nested).toBe(true);
+      await run;
+      expect(outstandingReceipts()).toBe(0);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

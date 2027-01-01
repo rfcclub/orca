@@ -9,7 +9,7 @@ import { readPlanJson } from '../harness/plan-json.js';
 import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
 import type { PlanJson, PlanTask } from '../harness/types.js';
 import { hashBytes } from '../verify/execution.js';
-import { safePath, acquireProjectLock, terminateAllGroups, trackedGroups, hasNestedUnconfirmed, hasUnreceiptedStop, type ProjectLock } from './process.js';
+import { safePath, acquireProjectLock, terminateAllGroups, trackedGroups, confirmStop, hasNestedUnconfirmed, type ProjectLock } from './process.js';
 
 const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttempts: z.number().int().positive(),
   wallMs: z.number().int().positive(), tokenBudget: z.number().int().positive(), maxTokensPerAttempt: z.number().int().positive() });
@@ -148,9 +148,7 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     let unresolved: number[] = [];
     try { unresolved = await terminateAllGroups({ termMs: 5000, killMs: 2000 }); } catch { unresolved = trackedGroups(); }
     writing = true;
-    const groups = unresolved.filter(g => Number.isSafeInteger(g) && g > 0);
-    const nested = hasNestedUnconfirmed() || hasUnreceiptedStop();
-    const confirmed = !unresolved.length && !nested;
+    const { confirmed, nested, groups } = await confirmStop(unresolved, 2000);
     let recorded = false;
     try {
       if (!confirmed) {
@@ -174,9 +172,6 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     safePath(root, join(dir, 'intent.md')); safePath(root, join(dir, 'plan.json'));
     safePath(root, stateFile);
     release = acquireProjectLock(root);
-    // Durable pending custody before any child work: a plain lock of a dead owner is reclaimed, so a
-    // failure to write this marker must stop the run rather than be ignored.
-    release.setCustody({ pending: true });
     mkdirSync(harness, { recursive: true });
     writable = true;
     const budget = budgetsSchema.parse(opts.budgets);

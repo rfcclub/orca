@@ -755,9 +755,10 @@ group it started and waits for them to exit (SIGTERM, then SIGKILL after 5 s). T
 worker stops its own model process group on the same signal. Only after exit is confirmed does
 it write state `stopped`, release its lock and exit non-zero (128 plus the signal number). If
 exit cannot be confirmed, it keeps the project lock with a custody record inside it, and the next `orca loop` run
-refuses to start until those processes are gone. The record is written as pending when the
-run starts, before any child runs, so a failed later write still blocks a new owner. A worker
-that the parent had to force down gives no stop receipt and counts as unconfirmed. An attempt already counted stays
+refuses to start until those processes are gone. The record is written as pending as soon as a stop
+begins, so a failed later write still blocks a new owner. A worker
+that the parent had to force down, or whose completion receipt has not arrived within 2 s
+after its group is gone, counts as unconfirmed. An attempt already counted stays
 counted, and the next `orca loop` run resumes from the saved state. Limit: SIGKILL (and a
 crash or power loss) cannot be handled, so the loop cannot clean up. The model's process
 group may keep running, the state may still say `running`, and the lock stays until the

@@ -29,7 +29,7 @@ export function processIdentity(pid: number): string {
 const IDENTITY_FORMAT = 'C/UTC';
 /**
  * Custody recorded inside the project lock, so it survives the owner's exit at the lock's own scope.
- * `pending` is written first when a stop begins; only a confirmed outcome replaces it.
+ * `pending` is written when a stop begins; only a confirmed outcome replaces it.
  */
 export interface LockCustody { pending?: boolean; nested?: boolean; groups?: number[] }
 export type ProjectLock = (() => void) & { setCustody(custody: LockCustody): void };
@@ -80,6 +80,24 @@ export function acquireProjectLock(root: string): ProjectLock {
 }
 
 const liveGroups = new Set<number>();
+/** Workers started by runBounded whose completion (`close`) has not yet been recorded. */
+const outstanding = new Set<symbol>();
+/** Number of worker completion receipts that have not arrived. */
+export function outstandingReceipts(): number { return outstanding.size; }
+async function waitReceipts(ms: number): Promise<void> {
+  const until = Date.now() + ms;
+  while (outstanding.size && Date.now() < until) await new Promise(r => setTimeout(r, 25));
+}
+/**
+ * Decide whether a stop is confirmed. Group disappearance alone is not enough: every worker's
+ * completion receipt must also have arrived within `receiptMs`, otherwise custody is retained.
+ */
+export async function confirmStop(unresolved: number[], receiptMs: number): Promise<{ confirmed: boolean; nested: boolean; groups: number[] }> {
+  await waitReceipts(receiptMs);
+  const groups = unresolved.filter(g => Number.isSafeInteger(g) && g > 0);
+  const nested = nestedUnconfirmed || unreceipted || outstanding.size > 0;
+  return { confirmed: !unresolved.length && !nested, nested, groups };
+}
 /** Exit status of a worker that could not confirm its own model processes stopped. */
 export const NESTED_UNCONFIRMED_EXIT = 75;
 let nestedUnconfirmed = false;
@@ -126,6 +144,8 @@ export function runBounded(opts: { command: string; args: string[]; cwd: string;
     const child = spawn(opts.command, opts.args, { cwd: opts.cwd, detached: true,
       stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH ?? '', LANG: 'C.UTF-8', ...opts.env } });
     if (child.pid) liveGroups.add(child.pid);
+    const receipt = Symbol('receipt');
+    outstanding.add(receipt);
     let out = Buffer.alloc(0), err = Buffer.alloc(0), bytes = 0;
     const result: ProcessResult = { exit_code: null, stdout: '', stderr: '', timed_out: false, output_exceeded: false };
     const kill = () => {
@@ -144,9 +164,9 @@ export function runBounded(opts: { command: string; args: string[]; cwd: string;
     };
     child.stdout.on('data', b => collect('out', b));
     child.stderr.on('data', b => collect('err', b));
-    child.on('error', error => { clearTimeout(timer); kill(); reject(error); });
+    child.on('error', error => { clearTimeout(timer); kill(); outstanding.delete(receipt); reject(error); });
     child.on('close', code => {
-      clearTimeout(timer); kill();
+      clearTimeout(timer); kill(); outstanding.delete(receipt);
       if (code === NESTED_UNCONFIRMED_EXIT) nestedUnconfirmed = true;
       // A worker that exits by signal while a stop runs was forced down before its handler could report.
       if (stopInProgress && code === null) unreceipted = true;
