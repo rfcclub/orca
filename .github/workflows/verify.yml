@@ -57,4 +57,5 @@ jobs:
         env:
           ORCA_REQUIRE_CMAKE_GTEST: '1'
           ORCA_REQUIRE_GDP: '1'
+          ORCA_REQUIRE_MAVEN: '1'
       - run: node dist/cli/index.js verify
