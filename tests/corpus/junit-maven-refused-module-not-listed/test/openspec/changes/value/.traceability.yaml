@@ -1,0 +1,3 @@
+scenarios:
+  - scenario: value-two
+    test: two/src/test/java/demo/CalcTest.java

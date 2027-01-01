@@ -1,0 +1,12 @@
+{
+  "framework": "junit-maven",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": [
+    "mvn",
+    "--version"
+  ],
+  "baseReplay": {
+    "expect": "pass"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "framework": "junit-maven",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": [
+    "mvn",
+    "--version"
+  ],
+  "expectRefusal": "no Surefire report was written for this run"
+}

@@ -1,0 +1,10 @@
+{
+  "framework": "junit-maven",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": [
+    "mvn",
+    "--version"
+  ],
+  "expectRefusal": "Maven selection must belong to one module"
+}
