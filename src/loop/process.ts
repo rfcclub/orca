@@ -36,6 +36,7 @@ export type ProjectLock = (() => void) & { setCustody(custody: LockCustody): voi
 export function acquireProjectLock(root: string): ProjectLock {
   const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: root, encoding: 'utf8' }).trim();
   const path = safePath(gitDir, join(gitDir, 'orca-loop.lock'));
+  const sidecar = `${path}.custody`;
   const owner = { pid: process.pid, started: { [IDENTITY_FORMAT]: processIdentity(process.pid) }, key: randomUUID() };
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -45,17 +46,23 @@ export function acquireProjectLock(root: string): ProjectLock {
         const current = JSON.parse(readFileSync(path, 'utf8'));
         if (current.key !== owner.key) throw new Error('Loop lock ownership changed');
         unlinkSync(path);
+        try { unlinkSync(sidecar); } catch { /* none written */ }
       };
       release.setCustody = (custody: LockCustody) => {
         const current = JSON.parse(readFileSync(path, 'utf8'));
         if (current.key !== owner.key) throw new Error('Loop lock ownership changed');
         const next = JSON.stringify({ ...current, custody });
-        try { writeFileSync(path, next, { mode: 0o600 }); } catch {
-          // An in-place write can fail on a read-only file; replacing it through a rename needs only the folder.
+        try { writeFileSync(path, next, { mode: 0o600 }); return; } catch { /* try the next channel */ }
+        // An in-place write can fail on a read-only file; replacing it through a rename needs only the folder.
+        try {
           const temporary = `${path}.${randomUUID()}.tmp`;
           writeFileSync(temporary, next, { mode: 0o600 });
           renameSync(temporary, path);
-        }
+          return;
+        } catch { /* try the sidecar */ }
+        // Last channel: a separate file bound to this owner's key, read by the next run. If this fails too,
+        // custody cannot be persisted and the error propagates so the stop is reported as unrecorded.
+        writeFileSync(sidecar, JSON.stringify({ key: owner.key, custody }), { mode: 0o600 });
       };
       return release;
     } catch (error) {
@@ -71,7 +78,14 @@ export function acquireProjectLock(root: string): ProjectLock {
       if (live && processIdentity(previous.pid) === (legacy ? previous.started : current)) throw new Error('Project loop already running: live lock owner');
       // An older Orca wrote `started` in its own locale and timezone, which cannot be recomputed:
       // a live owner of such a lock may still be running, so never remove it.
-      const custody = previous.custody as LockCustody | undefined;
+      let custody = previous.custody as LockCustody | undefined;
+      if (!custody) {
+        // Custody that could only be recorded in the sidecar still binds the next run, when it names this lock's owner.
+        try {
+          const side = JSON.parse(readFileSync(sidecar, 'utf8'));
+          if (side && side.key === previous.key && side.custody) custody = side.custody as LockCustody;
+        } catch { /* no sidecar */ }
+      }
       if (custody) {
         const groups = custody.groups;
         const bad = custody.pending || custody.nested || !Array.isArray(groups) || groups.some(g => !Number.isSafeInteger(g) || g <= 0);
@@ -80,6 +94,7 @@ export function acquireProjectLock(root: string): ProjectLock {
       }
       if (live && legacy) throw new Error('Project lock from an older Orca has a live owner; operator recovery required');
       unlinkSync(path);
+      try { unlinkSync(sidecar); } catch { /* none written */ }
     }
   }
   throw new Error('Project loop lock unavailable');

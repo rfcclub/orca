@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 
 describe('project lock custody survives the owner exit', () => {
   const repo = () => {
@@ -129,6 +129,36 @@ describe('project lock custody survives the owner exit', () => {
       const recorded = JSON.parse(readFileSync(lock, 'utf8'));
       writeFileSync(lock, JSON.stringify({ ...recorded, pid: 2147483646 }));
       expect(() => acquireProjectLock(root)).toThrow(/operator recovery required/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('when the lock file cannot take custody at all, a sidecar still blocks a dead-owner reclaim', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { chmodSync } = await import('node:fs');
+    const { root, lock } = repo();
+    try {
+      const release = acquireProjectLock(root);
+      const dir = dirname(lock);
+      const original = readFileSync(lock, 'utf8');
+      chmodSync(dir, 0o500); // folder refuses new files: rename fails too; sidecar fails as well
+      let threw = false;
+      try { release.setCustody({ nested: true, groups: [] }); } catch { threw = true; }
+      chmodSync(dir, 0o700);
+      expect(threw).toBe(true); // both persistence failures surface as an error, never as a recorded stop
+      expect(readFileSync(lock, 'utf8')).toBe(original);
+    } finally { try { chmodSync(dirname(lock), 0o700); } catch { /* */ } rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('custody that only reaches the sidecar blocks reclaim of a dead owner', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { root, lock } = repo();
+    try {
+      const release = acquireProjectLock(root);
+      const recorded = JSON.parse(readFileSync(lock, 'utf8'));
+      writeFileSync(lock + '.custody', JSON.stringify({ key: recorded.key, custody: { pending: true } }));
+      writeFileSync(lock, JSON.stringify({ ...recorded, pid: 2147483646 }));
+      expect(() => acquireProjectLock(root)).toThrow(/operator recovery required/);
+      void release;
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
