@@ -23,7 +23,7 @@ function initGit(root: string, files: Record<string, string>, branch = 'main', a
     mkdirSync(join(full, '..'), { recursive: true })
     writeFileSync(full, content)
   }
-  execSync(`git init -q -b ${branch} && git config user.email t@e.com && git config user.name "${author}" && git add . && git commit -qm base`, { cwd: realRoot })
+  execSync(`git init -q -b ${branch} && git config user.email 123456+fixture@users.noreply.github.com && git config user.name "${author}" && git add . && git commit -qm base`, { cwd: realRoot })
   return realRoot
 }
 
