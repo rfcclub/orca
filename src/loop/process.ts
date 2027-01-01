@@ -33,6 +33,14 @@ const IDENTITY_FORMAT = 'C/UTC';
  */
 export interface LockCustody { pending?: boolean; nested?: boolean; groups?: number[] }
 export type ProjectLock = (() => void) & { setCustody(custody: LockCustody): void };
+/**
+ * Filesystem calls used to persist custody; a seam so tests can inject exact faults per channel.
+ * Failure model: custody is written through up to three channels (in place, rename, sidecar). If all
+ * three fail, nothing can be recorded on this filesystem; setCustody throws, the lock is never released,
+ * and the caller reports an unrecorded stop. That residual case is accepted and is not made fail-closed,
+ * because a surviving lock of a dead owner with no record is also what a crash leaves, and it must stay recoverable.
+ */
+export const custodyIo = { write: writeFileSync as typeof writeFileSync, rename: renameSync as typeof renameSync };
 export function acquireProjectLock(root: string): ProjectLock {
   const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: root, encoding: 'utf8' }).trim();
   const path = safePath(gitDir, join(gitDir, 'orca-loop.lock'));
@@ -52,17 +60,17 @@ export function acquireProjectLock(root: string): ProjectLock {
         const current = JSON.parse(readFileSync(path, 'utf8'));
         if (current.key !== owner.key) throw new Error('Loop lock ownership changed');
         const next = JSON.stringify({ ...current, custody });
-        try { writeFileSync(path, next, { mode: 0o600 }); return; } catch { /* try the next channel */ }
+        try { custodyIo.write(path, next, { mode: 0o600 }); return; } catch { /* try the next channel */ }
         // An in-place write can fail on a read-only file; replacing it through a rename needs only the folder.
         try {
           const temporary = `${path}.${randomUUID()}.tmp`;
-          writeFileSync(temporary, next, { mode: 0o600 });
-          renameSync(temporary, path);
+          custodyIo.write(temporary, next, { mode: 0o600 });
+          custodyIo.rename(temporary, path);
           return;
         } catch { /* try the sidecar */ }
         // Last channel: a separate file bound to this owner's key, read by the next run. If this fails too,
         // custody cannot be persisted and the error propagates so the stop is reported as unrecorded.
-        writeFileSync(sidecar, JSON.stringify({ key: owner.key, custody }), { mode: 0o600 });
+        custodyIo.write(sidecar, JSON.stringify({ key: owner.key, custody }), { mode: 0o600 });
       };
       return release;
     } catch (error) {
@@ -81,10 +89,19 @@ export function acquireProjectLock(root: string): ProjectLock {
       let custody = previous.custody as LockCustody | undefined;
       if (!custody) {
         // Custody that could only be recorded in the sidecar still binds the next run, when it names this lock's owner.
-        try {
-          const side = JSON.parse(readFileSync(sidecar, 'utf8'));
-          if (side && side.key === previous.key && side.custody) custody = side.custody as LockCustody;
-        } catch { /* no sidecar */ }
+        let raw: string | undefined;
+        try { raw = readFileSync(sidecar, 'utf8'); } catch (e) {
+          // Only a genuinely absent sidecar means no record; any other read failure is unknown custody.
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Custody record unreadable; operator recovery required: verify no loop processes run, then remove the project loop lock and its .custody file');
+        }
+        if (raw !== undefined) {
+          let side: { key?: unknown; custody?: unknown } | undefined;
+          try { side = JSON.parse(raw); } catch { side = undefined; }
+          if (!side || typeof side !== 'object') throw new Error('Custody record malformed; operator recovery required: verify no loop processes run, then remove the project loop lock and its .custody file');
+          // A well-formed record bound to another owner says nothing about this lock's owner.
+          if (side.key === previous.key && side.custody && typeof side.custody === 'object') custody = side.custody as LockCustody;
+          else if (side.key === previous.key) throw new Error('Custody record malformed; operator recovery required: verify no loop processes run, then remove the project loop lock and its .custody file');
+        }
       }
       if (custody) {
         const groups = custody.groups;

@@ -117,36 +117,97 @@ describe('project lock custody survives the owner exit', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('a failed in-place custody write still records custody, and a dead owner is then not reclaimed', async () => {
-    const { acquireProjectLock } = await import('../../src/loop/process.js');
-    const { chmodSync } = await import('node:fs');
+  // Fault injection: fail writes to chosen targets with EACCES, leaving every other channel working.
+  const inject = async (fail: (target: string, op: 'write' | 'rename') => boolean) => {
+    const mod = await import('../../src/loop/process.js');
+    const real = { write: mod.custodyIo.write, rename: mod.custodyIo.rename };
+    const eacces = () => Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    mod.custodyIo.write = ((t: string, ...rest: unknown[]) => { if (fail(String(t), 'write')) throw eacces(); return (real.write as (...a: unknown[]) => void)(t, ...rest); }) as typeof real.write;
+    mod.custodyIo.rename = ((from: string, to: string) => { if (fail(String(to), 'rename')) throw eacces(); return real.rename(from, to); }) as typeof real.rename;
+    return { mod, restore: () => { mod.custodyIo.write = real.write; mod.custodyIo.rename = real.rename; } };
+  };
+
+  it('in-place write fails: the rename channel records custody and a dead owner is not reclaimed', async () => {
     const { root, lock } = repo();
+    const f = await inject((t, op) => op === 'write' && t === lock);
     try {
-      const release = acquireProjectLock(root);
-      chmodSync(lock, 0o400); // injected persistence failure: the in-place write is refused
+      const release = f.mod.acquireProjectLock(root);
       release.setCustody({ nested: true, groups: [] });
       expect(JSON.parse(readFileSync(lock, 'utf8')).custody).toEqual({ nested: true, groups: [] });
+      expect(existsSync(lock + '.custody')).toBe(false);
       const recorded = JSON.parse(readFileSync(lock, 'utf8'));
       writeFileSync(lock, JSON.stringify({ ...recorded, pid: 2147483646 }));
-      expect(() => acquireProjectLock(root)).toThrow(/operator recovery required/);
+      expect(() => f.mod.acquireProjectLock(root)).toThrow(/operator recovery required/);
+    } finally { f.restore(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('in-place write and rename fail: the sidecar records custody and blocks reclaim', async () => {
+    const { root, lock } = repo();
+    const f = await inject((t, op) => (op === 'write' && t === lock) || op === 'rename');
+    try {
+      const release = f.mod.acquireProjectLock(root);
+      release.setCustody({ pending: true });
+      expect(JSON.parse(readFileSync(lock + '.custody', 'utf8')).custody).toEqual({ pending: true });
+      const recorded = JSON.parse(readFileSync(lock, 'utf8'));
+      writeFileSync(lock, JSON.stringify({ ...recorded, pid: 2147483646 }));
+      expect(() => f.mod.acquireProjectLock(root)).toThrow(/operator recovery required/);
+    } finally { f.restore(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('all three channels fail: setCustody throws and the lock is left unchanged', async () => {
+    const { root, lock } = repo();
+    const f = await inject((t, op) => (op === 'write' && (t === lock || t === lock + '.custody')) || op === 'rename');
+    try {
+      const release = f.mod.acquireProjectLock(root);
+      const original = readFileSync(lock, 'utf8');
+      expect(() => release.setCustody({ nested: true, groups: [] })).toThrow();
+      expect(readFileSync(lock, 'utf8')).toBe(original);
+      expect(existsSync(lock + '.custody')).toBe(false);
+    } finally { f.restore(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('a malformed sidecar is unknown custody, not absence', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { root, lock } = repo();
+    try {
+      deadLock(lock);
+      writeFileSync(lock + '.custody', '{not json');
+      expect(() => acquireProjectLock(root)).toThrow(/malformed; operator recovery required/);
+      expect(existsSync(lock)).toBe(true);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('when the lock file cannot take custody at all, a sidecar still blocks a dead-owner reclaim', async () => {
+  it('a sidecar for this owner without a custody object is unknown custody', async () => {
     const { acquireProjectLock } = await import('../../src/loop/process.js');
-    const { chmodSync } = await import('node:fs');
     const { root, lock } = repo();
     try {
-      const release = acquireProjectLock(root);
-      const dir = dirname(lock);
-      const original = readFileSync(lock, 'utf8');
-      chmodSync(dir, 0o500); // folder refuses new files: rename fails too; sidecar fails as well
-      let threw = false;
-      try { release.setCustody({ nested: true, groups: [] }); } catch { threw = true; }
-      chmodSync(dir, 0o700);
-      expect(threw).toBe(true); // both persistence failures surface as an error, never as a recorded stop
-      expect(readFileSync(lock, 'utf8')).toBe(original);
-    } finally { try { chmodSync(dirname(lock), 0o700); } catch { /* */ } rmSync(root, { recursive: true, force: true }); }
+      deadLock(lock);
+      writeFileSync(lock + '.custody', JSON.stringify({ key: 'dead' }));
+      expect(() => acquireProjectLock(root)).toThrow(/malformed; operator recovery required/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('an unreadable sidecar is unknown custody, not absence', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { mkdirSync } = await import('node:fs');
+    const { root, lock } = repo();
+    try {
+      deadLock(lock);
+      mkdirSync(lock + '.custody'); // reading a directory fails with EISDIR, not ENOENT
+      expect(() => acquireProjectLock(root)).toThrow(/unreadable; operator recovery required/);
+      expect(existsSync(lock)).toBe(true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('a sidecar bound to another owner is ignored', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { root, lock } = repo();
+    try {
+      deadLock(lock);
+      writeFileSync(lock + '.custody', JSON.stringify({ key: 'someone-else', custody: { pending: true } }));
+      acquireProjectLock(root)();
+      expect(existsSync(lock)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('custody that only reaches the sidecar blocks reclaim of a dead owner', async () => {
