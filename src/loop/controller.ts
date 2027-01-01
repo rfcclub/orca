@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -9,7 +9,7 @@ import { readPlanJson } from '../harness/plan-json.js';
 import { graphContract, isDagPlan, nextTask, planBytesBeforeSkips, readyTasks, validatePlanGraph } from '../harness/plan-graph.js';
 import type { PlanJson, PlanTask } from '../harness/types.js';
 import { hashBytes } from '../verify/execution.js';
-import { safePath, acquireProjectLock } from './process.js';
+import { safePath, acquireProjectLock, terminateAllGroups, trackedGroups, confirmStop, hasNestedUnconfirmed, type ProjectLock } from './process.js';
 
 const budgetsSchema = z.object({ maxTasks: z.number().int().positive(), maxAttempts: z.number().int().positive(),
   wallMs: z.number().int().positive(), tokenBudget: z.number().int().positive(), maxTokensPerAttempt: z.number().int().positive() });
@@ -117,20 +117,63 @@ function atomic(path: string, value: unknown): void {
 export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopResult> {
   const startTime = Date.now();
   let state: LoopState | undefined;
-  let release: (() => void) | undefined;
+  let release: ProjectLock | undefined;
   let writable = false;
   const dir = resolve(opts.changeDir), root = resolve(opts.root);
   const harness = join(dir, '.harness'), stateFile = join(harness, 'loop-state.json');
   const command = opts.resumeCommand ?? `orca loop ${opts.name}`;
-  const event = (kind: string, detail: unknown) => appendFileSync(safePath(root, join(harness, 'loop-events.jsonl')),
-    JSON.stringify({ timestamp: new Date().toISOString(), kind, detail }) + '\n');
-  const save = () => { if (state) atomic(safePath(root, stateFile), state); };
+  // Once a signal arrives only the signal handler may write state or events or release the lock; every
+  // ordinary continuation that reaches one of those calls is refused for the whole stop, including the
+  // wait for worker receipts. `writing` is true only inside the handler's own synchronous write block.
+  let stopping = false, writing = false;
+  const fence = () => { if (stopping && !writing) throw new Error('Interrupted'); };
+  const event = (kind: string, detail: unknown) => { fence(); appendFileSync(safePath(root, join(harness, 'loop-events.jsonl')),
+    JSON.stringify({ timestamp: new Date().toISOString(), kind, detail }) + '\n'); };
+  const save = () => { fence(); if (state) atomic(safePath(root, stateFile), state); };
   const stop = (reason: string, next = command): LoopResult => {
+    fence();
     if (state) { state.status = 'stopped'; state.reason = reason; state.next_command = next; save(); }
     atomic(safePath(root, join(harness, 'loop-handoff.json')), { status: 'stopped', reason, next_command: next });
     event('stopped', { reason, next_command: next });
     return { status: 'stopped', reason, next_command: next, state };
   };
+  const signals = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 } as const;
+  const onSignal = async (name: keyof typeof signals) => {
+    if (stopping) return;
+    stopping = true;
+    // Mark the lock first, before anything can fail: a lock marked pending is never reclaimed after this
+    // process exits, so a later failure to record the outcome leaves the next run blocked.
+    let pendingMarked = false;
+    try { release?.setCustody({ pending: true }); pendingMarked = true; } catch { /* retried once the wait is over */ }
+    // Stop the worker (whose own handler stops its model groups) so no token is spent while state is written.
+    // A call already counted in state stays counted; a later run resumes from the saved state.
+    let unresolved: number[] = [];
+    try { unresolved = await terminateAllGroups({ termMs: 5000, killMs: 2000 }); } catch { unresolved = trackedGroups(); }
+    const { confirmed, nested, groups } = await confirmStop(unresolved, 2000);
+    let recorded = false;
+    // Everything below is synchronous, so no ordinary continuation can run between the grant and the revoke.
+    writing = true;
+    try {
+      if (!confirmed) {
+        // Unknown termination: the lock must carry custody. If it cannot be written, record nothing else
+        // and keep the lock (never release it), so the failure is visible as an unrecorded stop.
+        try { release?.setCustody({ nested, groups }); } catch (e) {
+          if (!pendingMarked) { try { release?.setCustody({ pending: true }); } catch { /* nothing more can be written */ } }
+          throw e;
+        }
+        stop(`Interrupted by ${name}; process termination unconfirmed, the next run waits until those processes exit`);
+      } else stop(`Interrupted by ${name}`);
+      recorded = true;
+    } catch { /* state stays as last saved */ }
+    // Only a recorded, confirmed stop frees the lock; any other outcome leaves the custody record in it.
+    if (recorded && confirmed) { try { release?.(); release = undefined; } catch { /* lock already gone */ } }
+    process.exit(recorded ? 128 + signals[name] : 1);
+  };
+  const handlers = (Object.keys(signals) as (keyof typeof signals)[]).map(name => {
+    const handler = () => { void onSignal(name); };
+    process.on(name, handler);
+    return [name, handler] as const;
+  });
   try {
     if (!dir.startsWith(root + sep) || !/^[a-z0-9][a-z0-9-]*$/.test(opts.name)) throw new Error('Invalid project/change path');
     safePath(root, harness);
@@ -163,6 +206,7 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       throw new Error('Saved token reservations disagree with spent attempts');
     }
     const check = () => {
+      fence();
       deps.admission?.();
       if (!state || state.version !== 1 || state.config_sha256 !== configHash || state.branch !== branch(root)) throw new Error('Loop configuration or branch changed');
       const currentIntent = readFileSync(join(dir, 'intent.md'), 'utf8');
@@ -305,9 +349,16 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
       if (halt) return halt;
     }
   } catch (error) {
+    if (stopping && !writing) await new Promise<never>(() => { /* the signal handler ends the process */ });
     if (!writable) return { status: 'stopped', reason: (error as Error).message, next_command: command };
     return stop((error as Error).message);
   } finally {
-    if (release) release();
+    for (const [name, handler] of handlers) process.off(name, handler);
+    if (release && !stopping) {
+      // A worker that could not confirm its model stopped leaves custody in the lock instead of freeing it.
+      if (hasNestedUnconfirmed()) {
+        try { release.setCustody({ nested: true, groups: trackedGroups().filter(g => Number.isSafeInteger(g) && g > 0) }); } catch { /* lock stays */ }
+      } else release();
+    }
   }
 }

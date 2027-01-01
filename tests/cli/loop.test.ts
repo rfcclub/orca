@@ -467,3 +467,52 @@ it('a passing final gate bound to code the reviewers did not pass leaves no pass
     expect(() => new TransitionGuard(f.dir).canEnter('finish')).toThrow(/BLOCK/);
   } finally { f.clean(); }
 }, 90000);
+
+it('loop CLI stops the worker and its model, records stopped and frees the lock on SIGTERM', async () => {
+  const f = await fixture();
+  const gone = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+  const pids: number[] = [];
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    const pidFile = join(f.root, 'driver.pid');
+    // The driver records its own pid and its parent (the Pilotfish worker), then idles.
+    writeFileSync(join(f.root, 'driver.cjs'), `require('fs').writeFileSync(${JSON.stringify(pidFile)},process.pid+' '+process.ppid);setInterval(()=>{},1000);`);
+    child = spawn(process.execPath, [cli, 'loop', 'toy', '--config', f.configPath], { cwd: f.root, stdio: 'ignore' });
+    const exited = new Promise<number | null>(done => child!.on('exit', code => done(code)));
+    for (let i = 0; i < 200 && !existsSync(pidFile); i++) await new Promise(r => setTimeout(r, 100));
+    expect(existsSync(pidFile)).toBe(true);
+    const [modelPid, workerPid] = readFileSync(pidFile, 'utf8').split(' ').map(Number);
+    pids.push(modelPid, workerPid);
+    expect(workerPid).not.toBe(child.pid);
+    child.kill('SIGTERM');
+    expect(await exited).not.toBe(0);
+    expect(gone(modelPid), 'model process is gone').toBe(true);
+    expect(gone(workerPid), 'worker process is gone').toBe(true);
+    const state = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
+    expect(state.status).toBe('stopped');
+    expect(state.reason).toMatch(/SIGTERM/);
+    expect(state.reason).not.toMatch(/unconfirmed/);
+    expect(state.next_command).toBeTruthy();
+    expect(state.attempts.T1).toBe(1);
+    // The model exit that follows the signal must not start another attempt or rewrite the stopped state.
+    await new Promise(r => setTimeout(r, 1500));
+    expect(readFileSync(pidFile, 'utf8')).toBe(`${modelPid} ${workerPid}`);
+    const later = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
+    expect(later.status).toBe('stopped');
+    expect(later.reason).toBe(state.reason);
+    expect(later.attempts.T1).toBe(1);
+    expect(existsSync(join(f.root, '.git/orca-loop.lock'))).toBe(false);
+    // Resume with a harmless driver: the saved attempt stays counted and no earlier process remains.
+    writeFileSync(join(f.root, 'driver.cjs'), `const fs=require('fs'),p=JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
+const t=p.call.task,n=t.id==='T1'?2:3;console.log(JSON.stringify({files:{[t.files[0]]:'export const value='+n+';'}}));`);
+    const resumed = f.run(['loop', 'toy', '--config', f.configPath]);
+    expect(resumed.status, resumed.stdout + resumed.stderr).toBe(0);
+    const after = JSON.parse(readFileSync(join(f.dir, '.harness/loop-state.json'), 'utf8'));
+    expect(after.attempts.T1).toBeGreaterThanOrEqual(2);
+    expect(gone(modelPid) && gone(workerPid)).toBe(true);
+  } finally {
+    for (const pid of pids) { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    if (child?.pid) { try { process.kill(child.pid, 'SIGKILL'); } catch { /* gone */ } }
+    f.clean();
+  }
+}, 90000);
