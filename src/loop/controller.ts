@@ -123,7 +123,8 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
   const harness = join(dir, '.harness'), stateFile = join(harness, 'loop-state.json');
   const command = opts.resumeCommand ?? `orca loop ${opts.name}`;
   // Once a signal arrives only the signal handler may write state or events or release the lock; every
-  // ordinary continuation that reaches one of those calls is parked until the process exits.
+  // ordinary continuation that reaches one of those calls is refused for the whole stop, including the
+  // wait for worker receipts. `writing` is true only inside the handler's own synchronous write block.
   let stopping = false, writing = false;
   const fence = () => { if (stopping && !writing) throw new Error('Interrupted'); };
   const event = (kind: string, detail: unknown) => { fence(); appendFileSync(safePath(root, join(harness, 'loop-events.jsonl')),
@@ -142,17 +143,24 @@ export async function runLoop(opts: LoopOptions, deps: LoopDeps): Promise<LoopRe
     stopping = true;
     // Mark the lock first, before anything can fail: a lock marked pending is never reclaimed after this
     // process exits, so a later failure to record the outcome leaves the next run blocked.
-    try { release?.setCustody({ pending: true }); } catch { /* the lock stays; a retained lock alone is not custody */ }
+    let pendingMarked = false;
+    try { release?.setCustody({ pending: true }); pendingMarked = true; } catch { /* retried once the wait is over */ }
     // Stop the worker (whose own handler stops its model groups) so no token is spent while state is written.
     // A call already counted in state stays counted; a later run resumes from the saved state.
     let unresolved: number[] = [];
     try { unresolved = await terminateAllGroups({ termMs: 5000, killMs: 2000 }); } catch { unresolved = trackedGroups(); }
-    writing = true;
     const { confirmed, nested, groups } = await confirmStop(unresolved, 2000);
     let recorded = false;
+    // Everything below is synchronous, so no ordinary continuation can run between the grant and the revoke.
+    writing = true;
     try {
       if (!confirmed) {
-        release?.setCustody({ nested, groups });
+        // Unknown termination: the lock must carry custody. If it cannot be written, record nothing else
+        // and keep the lock (never release it), so the failure is visible as an unrecorded stop.
+        try { release?.setCustody({ nested, groups }); } catch (e) {
+          if (!pendingMarked) { try { release?.setCustody({ pending: true }); } catch { /* nothing more can be written */ } }
+          throw e;
+        }
         stop(`Interrupted by ${name}; process termination unconfirmed, the next run waits until those processes exit`);
       } else stop(`Interrupted by ${name}`);
       recorded = true;

@@ -116,4 +116,29 @@ describe('project lock custody survives the owner exit', () => {
       expect(outstandingReceipts()).toBe(0);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  it('a failed in-place custody write still records custody, and a dead owner is then not reclaimed', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { chmodSync } = await import('node:fs');
+    const { root, lock } = repo();
+    try {
+      const release = acquireProjectLock(root);
+      chmodSync(lock, 0o400); // injected persistence failure: the in-place write is refused
+      release.setCustody({ nested: true, groups: [] });
+      expect(JSON.parse(readFileSync(lock, 'utf8')).custody).toEqual({ nested: true, groups: [] });
+      const recorded = JSON.parse(readFileSync(lock, 'utf8'));
+      writeFileSync(lock, JSON.stringify({ ...recorded, pid: 2147483646 }));
+      expect(() => acquireProjectLock(root)).toThrow(/operator recovery required/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('a confirmed-recovery control: a dead owner with no custody record is reclaimed', async () => {
+    const { acquireProjectLock } = await import('../../src/loop/process.js');
+    const { root, lock } = repo();
+    try {
+      deadLock(lock);
+      acquireProjectLock(root)();
+      expect(existsSync(lock)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });

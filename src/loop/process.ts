@@ -1,5 +1,5 @@
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, openSync, closeSync, writeFileSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, openSync, closeSync, writeFileSync, readFileSync, unlinkSync, renameSync } from 'node:fs';
 import { resolve, relative, sep, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -49,7 +49,13 @@ export function acquireProjectLock(root: string): ProjectLock {
       release.setCustody = (custody: LockCustody) => {
         const current = JSON.parse(readFileSync(path, 'utf8'));
         if (current.key !== owner.key) throw new Error('Loop lock ownership changed');
-        writeFileSync(path, JSON.stringify({ ...current, custody }), { mode: 0o600 });
+        const next = JSON.stringify({ ...current, custody });
+        try { writeFileSync(path, next, { mode: 0o600 }); } catch {
+          // An in-place write can fail on a read-only file; replacing it through a rename needs only the folder.
+          const temporary = `${path}.${randomUUID()}.tmp`;
+          writeFileSync(temporary, next, { mode: 0o600 });
+          renameSync(temporary, path);
+        }
       };
       return release;
     } catch (error) {
