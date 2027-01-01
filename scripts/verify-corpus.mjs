@@ -23,6 +23,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, sym
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { classifyRun } from './corpus-result.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const cli = join(repo, 'dist/cli/index.js');
@@ -42,7 +43,7 @@ env.PATH = (env.PATH ?? '').split(delimiter).filter(p => !/[\\/]node_modules[\\/
 
 function orca(cwd, ...a) {
   const run = spawnSync(process.execPath, [cli, ...a], { cwd, env, encoding: 'utf8', timeout: 180000 });
-  return { status: run.status, output: `${run.stdout}${run.stderr}` };
+  return { status: run.status, kind: classifyRun(run).kind, detail: classifyRun(run).detail, output: `${run.stdout}${run.stderr}` };
 }
 
 function toolAvailable(command) {
@@ -66,7 +67,8 @@ function runRefusal(dir, spec) {
     if (existsSync(join(dir, 'fix'))) cpSync(join(dir, 'fix'), root, { recursive: true });
 
     const run = orca(root, 'verify', spec.change);
-    if (run.status === 0) return fail('REFUSAL: expected verify to refuse, but it passed');
+    if (run.kind === 'interrupted') return fail(`REFUSAL: verify did not finish (${run.detail}).\n${run.output}`);
+    if (run.kind === 'passed') return fail('REFUSAL: expected verify to refuse, but it passed');
     if (!run.output.includes(spec.expectRefusal)) return fail(`REFUSAL: message missing "${spec.expectRefusal}"\n${run.output}`);
     const file = join(root, 'openspec/changes', spec.change, '.orca-verify.json');
     if (existsSync(file) && JSON.parse(readFileSync(file, 'utf8')).passed === true) return fail('REFUSAL: a passing receipt was written');
@@ -107,7 +109,8 @@ function runFixture(dir, spec) {
       if (r?.base?.outcome !== 'red' || r?.head?.outcome !== 'green') return fail('BASE REPLAY: expected a red base and a green head');
       replayCell = 'RED → GREEN';
     } else if (spec.baseReplay.expect === 'refused') {
-      if (replay.status === 0) return fail('BASE REPLAY: expected a refusal, but verify passed');
+      if (replay.kind === 'interrupted') return fail(`BASE REPLAY: verify did not finish (${replay.detail})\n${replay.output}`);
+      if (replay.kind === 'passed') return fail('BASE REPLAY: expected a refusal, but verify passed');
       if (!replay.output.includes(spec.baseReplay.message)) {
         return fail(`BASE REPLAY: refusal message missing "${spec.baseReplay.message}"\n${replay.output}`);
       }
