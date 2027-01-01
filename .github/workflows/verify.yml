@@ -59,3 +59,5 @@ jobs:
           ORCA_REQUIRE_GDP: '1'
           ORCA_REQUIRE_MAVEN: '1'
       - run: node dist/cli/index.js verify
+      - name: Verify corpus
+        run: node scripts/verify-corpus.mjs --check

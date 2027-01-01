@@ -1,0 +1,7 @@
+{
+  "framework": "bun",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": ["bun", "--version"],
+  "baseReplay": { "expect": "pass" }
+}

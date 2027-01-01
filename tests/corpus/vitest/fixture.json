@@ -1,0 +1,6 @@
+{
+  "framework": "vitest",
+  "change": "value",
+  "requirement": "value-two",
+  "baseReplay": { "expect": "pass" }
+}

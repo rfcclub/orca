@@ -8,6 +8,11 @@ needs a local Vitest installation), `bun`, `python-unittest`, `junit-maven`,
 `go-test`, `cargo-test`, `dotnet-test`, `cmake-gtest` and `godot-gut`. Any other value is
 refused before a runner starts.
 
+[support-matrix.md](support-matrix.md) lists the runner combinations that the
+fixture corpus in `tests/corpus` proved RED, GREEN and base replay for. It is
+written by `pnpm corpus` (`scripts/verify-corpus.mjs`) and checked in CI by
+`pnpm corpus:check`; do not edit it by hand.
+
 ## Bun
 
 ```yaml

@@ -1,0 +1,7 @@
+{
+  "framework": "python-unittest",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": ["python3", "--version"],
+  "baseReplay": { "expect": "refused", "message": "unsupported for tdd.framework python-unittest" }
+}

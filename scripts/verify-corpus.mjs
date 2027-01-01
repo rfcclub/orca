@@ -1,0 +1,143 @@
+#!/usr/bin/env node
+// Runs `orca verify` over every fixture in tests/corpus and writes docs/support-matrix.md from what ran.
+//
+// A fixture is a directory with:
+//   fixture.json  { framework, change, requirement, tool?, baseReplay }
+//   base/         files committed as the base revision (the source is wrong)
+//   test/         added on top of base: the test, openspec config and the change mapping the requirement
+//   fix/          copied over afterwards: the source that makes the test pass
+// Per fixture the script checks RED (verify fails, runner outcome red), GREEN (verify passes, outcome green)
+// and base replay (`verify --base <base commit>`), which either passes with a red base and a green head or is
+// refused with the message named in fixture.json. Any other result fails the script.
+//
+// A new framework only needs a new fixture directory. `tool` is a command that must run for the fixture to run.
+//
+// Usage: node scripts/verify-corpus.mjs [--check] [--fixtures <dir>] [--matrix <file>]
+//   --check   do not write the matrix; fail if the file differs from what ran
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const cli = join(repo, 'dist/cli/index.js');
+const args = process.argv.slice(2);
+const option = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
+const check = args.includes('--check');
+const fixturesDir = resolve(option('--fixtures') ?? join(repo, 'tests/corpus'));
+const matrixFile = resolve(option('--matrix') ?? join(repo, 'docs/support-matrix.md'));
+
+const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=corpus', '-c', 'user.email=corpus@example.invalid',
+  '-c', 'core.hooksPath=/dev/null', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+// Run with a small, fixed environment so a parent package manager or test runner does not change the result.
+// Package managers put node_modules/.bin first on PATH, which can shadow the installed bun with another version.
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(PATH|HOME|TMPDIR|LANG|LC_.*|USER|SHELL|ORCA_.*)$/.test(k)));
+env.PATH = (env.PATH ?? '').split(delimiter).filter(p => !/[\\/]node_modules[\\/]\.bin$/.test(p)).join(delimiter);
+
+function orca(cwd, ...a) {
+  const run = spawnSync(process.execPath, [cli, ...a], { cwd, env, encoding: 'utf8', timeout: 180000 });
+  return { status: run.status, output: `${run.stdout}${run.stderr}` };
+}
+
+function toolAvailable(command) {
+  if (!command) return true;
+  return spawnSync(command[0], command.slice(1), { env, stdio: 'ignore' }).status === 0;
+}
+
+function receipt(root, change) {
+  return JSON.parse(readFileSync(join(root, 'openspec/changes', change, '.orca-verify.json'), 'utf8'));
+}
+
+function runFixture(dir, spec) {
+  const root = mkdtempSync(join(tmpdir(), 'orca-corpus-'));
+  try {
+    cpSync(join(dir, 'base'), root, { recursive: true });
+    git(root, 'init', '-q');
+    git(root, 'add', '.');
+    git(root, 'commit', '-qm', 'base');
+    const base = git(root, 'rev-parse', 'HEAD').trim();
+    // Runners resolve their packages from the repository's own install.
+    symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
+    cpSync(join(dir, 'test'), root, { recursive: true });
+
+    const red = orca(root, 'verify', spec.change);
+    if (red.status === 0) return fail('RED: verify passed with the broken source');
+    const redOutcome = receipt(root, spec.change).execution?.outcome;
+    if (redOutcome !== 'red') return fail(`RED: runner outcome was ${redOutcome}, expected red\n${red.output}`);
+
+    cpSync(join(dir, 'fix'), root, { recursive: true });
+    const green = orca(root, 'verify', spec.change);
+    if (green.status !== 0) return fail(`GREEN: verify failed with the fixed source\n${green.output}`);
+    const greenReceipt = receipt(root, spec.change);
+    if (greenReceipt.execution?.outcome !== 'green' || greenReceipt.passed !== true) return fail('GREEN: receipt is not green');
+
+    const replay = orca(root, 'verify', spec.change, '--base', base);
+    let replayCell;
+    if (spec.baseReplay.expect === 'pass') {
+      if (replay.status !== 0) return fail(`BASE REPLAY: expected a pass\n${replay.output}`);
+      const r = receipt(root, spec.change).replay;
+      if (r?.base?.outcome !== 'red' || r?.head?.outcome !== 'green') return fail('BASE REPLAY: expected a red base and a green head');
+      replayCell = 'RED → GREEN';
+    } else if (spec.baseReplay.expect === 'refused') {
+      if (replay.status === 0) return fail('BASE REPLAY: expected a refusal, but verify passed');
+      if (!replay.output.includes(spec.baseReplay.message)) {
+        return fail(`BASE REPLAY: refusal message missing "${spec.baseReplay.message}"\n${replay.output}`);
+      }
+      replayCell = 'refused';
+    } else return fail(`unknown baseReplay.expect: ${spec.baseReplay.expect}`);
+    return { ok: true, row: { framework: spec.framework, requirement: spec.requirement, red: 'yes', green: 'yes', replay: replayCell } };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const fail = message => ({ ok: false, message });
+
+function matrix(rows) {
+  const lines = [
+    '# Verify support matrix',
+    '',
+    '<!-- Generated by scripts/verify-corpus.mjs from the fixtures in tests/corpus. Do not edit by hand. -->',
+    '',
+    'Each row is a combination that `pnpm corpus` ran. A framework without a fixture is not listed.',
+    '',
+    '| Framework | Mapped requirement | RED | GREEN | Base replay |',
+    '| --- | --- | --- | --- | --- |',
+    ...rows.map(r => `| ${r.framework} | ${r.requirement} | ${r.red} | ${r.green} | ${r.replay} |`),
+    '',
+  ];
+  return lines.join('\n');
+}
+
+if (!existsSync(cli)) { console.error('dist/cli/index.js is missing. Run `pnpm build` first.'); process.exit(1); }
+if (!existsSync(join(repo, 'node_modules'))) { console.error('node_modules is missing. Run `pnpm install` first.'); process.exit(1); }
+
+const names = readdirSync(fixturesDir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+if (!names.length) { console.error(`No fixtures in ${fixturesDir}`); process.exit(1); }
+
+const rows = [];
+let failures = 0;
+for (const name of names) {
+  const dir = join(fixturesDir, name);
+  const spec = JSON.parse(readFileSync(join(dir, 'fixture.json'), 'utf8'));
+  if (!toolAvailable(spec.tool)) {
+    console.log(`FAIL ${name}: required tool \`${spec.tool.join(' ')}\` is not available`);
+    failures++;
+    continue;
+  }
+  let result;
+  try { result = runFixture(dir, spec); } catch (error) { result = fail(String(error?.stack ?? error)); }
+  if (result.ok) { console.log(`ok   ${name}`); rows.push(result.row); }
+  else { console.log(`FAIL ${name}: ${result.message}`); failures++; }
+}
+
+if (failures) { console.error(`${failures} fixture(s) failed. The matrix was not written.`); process.exit(1); }
+
+const text = matrix(rows);
+if (check) {
+  const current = existsSync(matrixFile) ? readFileSync(matrixFile, 'utf8') : '';
+  if (current !== text) { console.error(`${matrixFile} is stale. Run \`pnpm corpus\` and commit the result.`); process.exit(1); }
+} else writeFileSync(matrixFile, text);
+console.log(check ? 'matrix is current' : `wrote ${matrixFile}`);

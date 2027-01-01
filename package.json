@@ -55,6 +55,8 @@
   "scripts": {
     "build": "tsc",
     "test": "vitest run",
+    "corpus": "node scripts/verify-corpus.mjs",
+    "corpus:check": "node scripts/verify-corpus.mjs --check",
     "test:watch": "vitest"
   },
   "devDependencies": {
