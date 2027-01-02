@@ -32,6 +32,11 @@ export type ProbeRunner =
       timeout_ms?: number
       /** Removes what this probe made outside the project; the caller runs it once every mutation has run. */
       cleanup?: () => void
+      /**
+       * Reasons of the runs whose evidence could not be read (Maven module tests: see maven-probe-wrapper). Such a
+       * run is neither a kill nor a survivor; the caller reads this before cleanup and reports it on its own.
+       */
+      invalid?: () => string[]
     }
   | { skip: string }
 
@@ -194,6 +199,7 @@ export function probeRunner(root: string, testFile: string): ProbeRunner {
           failure_pattern: new RegExp(`^${MAVEN_PROBE_KILL}$`, 'm'),
           timeout_ms: 600_000,
           cleanup: wrapper.cleanup,
+          invalid: wrapper.invalid,
         }
       }
       case DOTNET_FRAMEWORK:

@@ -959,6 +959,8 @@ export async function probePlanTasks<T extends { advisory_notes?: string[]; trus
   const probeOpts: Array<{ taskId: string; opt: ProbeOpt }> = []
   // What each probe made outside the project (a build or cache folder) goes once every mutation has run.
   const cleanups: Array<() => void> = []
+  // Runs whose evidence could not be read are reported apart from kills and survivors, per task, before cleanup.
+  const invalids: Array<{ taskId: string; read: () => string[] }> = []
   try {
     for (const task of testTasks) {
       const testFile = resolve(join(projectRoot, task.test))
@@ -972,8 +974,9 @@ export async function probePlanTasks<T extends { advisory_notes?: string[]; trus
         advisory.push(`mutation-probe: ${task.id} — not probed: ${runner.skip}`)
         continue
       }
-      const { cleanup, ...run } = runner
+      const { cleanup, invalid, ...run } = runner
       if (cleanup) cleanups.push(cleanup)
+      if (invalid) invalids.push({ taskId: task.id, read: invalid })
       probeOpts.push({
         taskId: task.id,
         opt: {
@@ -1029,6 +1032,14 @@ export async function probePlanTasks<T extends { advisory_notes?: string[]; trus
     }
 
   } finally {
+    for (const { taskId, read } of invalids) {
+      let runs: string[] = []
+      try { runs = read() } catch { /* an unreadable log adds no note */ }
+      if (runs.length) {
+        // One line per run; the count is of runs, the listed reasons are distinct.
+        advisory.push(`mutation-probe: ${taskId} — ${runs.length} probe run(s) had invalid Maven evidence and counted as neither kill nor survivor: ${[...new Set(runs)].join('; ')}`)
+      }
+    }
     for (const cleanup of cleanups) {
       try { cleanup() } catch { /* a folder that cannot be removed does not change the verdict */ }
     }
