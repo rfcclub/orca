@@ -756,7 +756,18 @@ worker stops its own model process group on the same signal. Only after exit is 
 it write state `stopped`, release its lock and exit non-zero (128 plus the signal number). If
 exit cannot be confirmed, it keeps the project lock with a custody record inside it, and the next `orca loop` run
 refuses to start until those processes are gone. The record is written as pending as soon as a stop
-begins, so a failed later write still blocks a new owner. A worker
+begins, so a failed later write still blocks a new owner. The lock is
+`orca-loop.lock` in the repository's git directory (usually `.git/orca-loop.lock`). When the
+record cannot be written into the lock, in place or by replacing the file, it goes to a separate
+file beside it, `orca-loop.lock.custody`, bound to the same owner. The next run reads that file
+too: if it exists but cannot be read or does not parse, the next run refuses with `Custody record
+unreadable` or `Custody record malformed`. To recover from any custody refusal, first check that
+no model, reviewer or suite process from the earlier loop still runs, then remove
+`orca-loop.lock` and, if it exists, `orca-loop.lock.custody`. If neither the lock nor the
+`.custody` file can be written at all, the stop is unrecorded: the loop exits with status 1, the
+saved state is left as it was (it may still say `running`), and the lock stays with no custody
+record in it. The next run then treats it like a lock left by a crash: once its owner is dead, the
+lock is taken over, so check for stray processes before starting again. A worker
 that the parent had to force down, or whose completion receipt has not arrived within 2 s
 after its group is gone, counts as unconfirmed. An attempt already counted stays
 counted, and the next `orca loop` run resumes from the saved state. Limit: SIGKILL (and a
