@@ -1,0 +1,7 @@
+schema: spec-driven
+tdd:
+  framework: dotnet-test
+  accept_method_pass: true
+scenarios:
+  - scenario: value-two
+    test: tests/Demo.Tests/ValueTests.cs

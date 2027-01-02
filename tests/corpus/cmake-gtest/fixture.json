@@ -1,0 +1,7 @@
+{
+  "framework": "cmake-gtest",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": ["cmake", "--version"],
+  "baseReplay": { "expect": "pass" }
+}

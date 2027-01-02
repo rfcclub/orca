@@ -14,10 +14,14 @@
 // and fix/ (if present), runs `orca verify` once, and passes only when verify exits non-zero, its output contains the
 // substring and no passing receipt exists. It does not need a runner outcome: a refused run can leave `execution: null`.
 //
-// A new framework only needs a new fixture directory. `tool` is a command that must run for the fixture to run.
+// A new framework only needs a new fixture directory. `tool` is a command that must run for the fixture to run; a word
+// written `$NAME` is read from that environment variable, and an unset variable counts as a missing tool.
+// `vendor` maps a path in the fixture to a directory named the same way (`{ "addons/gut": "$ORCA_TEST_GUT" }`): the
+// directory is copied in with base/ and committed with it, for a third-party dependency the repository does not carry.
 //
-// Usage: node scripts/verify-corpus.mjs [--check] [--fixtures <dir>] [--matrix <file>]
+// Usage: node scripts/verify-corpus.mjs [--check] [--fixtures <dir>] [--matrix <file>] [--only <name>[,<name>...]]
 //   --check   do not write the matrix; fail if the file differs from what ran
+//   --only    run only the named fixtures; the matrix is neither written nor checked, since the run is partial
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -32,6 +36,7 @@ const option = name => { const i = args.indexOf(name); return i >= 0 ? args[i + 
 const check = args.includes('--check');
 const fixturesDir = resolve(option('--fixtures') ?? join(repo, 'tests/corpus'));
 const matrixFile = resolve(option('--matrix') ?? join(repo, 'docs/support-matrix.md'));
+const only = option('--only')?.split(',').filter(Boolean);
 
 const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=corpus', '-c', 'user.email=corpus@example.invalid',
   '-c', 'core.hooksPath=/dev/null', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -46,9 +51,24 @@ function orca(cwd, ...a) {
   return { status: run.status, kind: classifyRun(run).kind, detail: classifyRun(run).detail, output: `${run.stdout}${run.stderr}` };
 }
 
+/** A fixture word: `$NAME` is the value of that environment variable (undefined when unset or empty). */
+const word = text => (text.startsWith('$') ? env[text.slice(1)] || undefined : text);
+
 function toolAvailable(command) {
   if (!command) return true;
-  return spawnSync(command[0], command.slice(1), { env, stdio: 'ignore' }).status === 0;
+  const words = command.map(word);
+  if (words.some(w => w === undefined)) return false;
+  return spawnSync(words[0], words.slice(1), { env, stdio: 'ignore' }).status === 0;
+}
+
+/** Copies base/ and the fixture's vendor directories into root, so both are in the base commit. */
+function copyBase(dir, spec, root) {
+  cpSync(join(dir, 'base'), root, { recursive: true });
+  for (const [target, source] of Object.entries(spec.vendor ?? {})) {
+    const from = word(source);
+    if (!from || !existsSync(from)) throw new Error(`vendor ${target}: ${source} is not set or does not exist`);
+    cpSync(from, join(root, target), { recursive: true });
+  }
 }
 
 function receipt(root, change) {
@@ -58,7 +78,7 @@ function receipt(root, change) {
 function runRefusal(dir, spec) {
   const root = mkdtempSync(join(tmpdir(), 'orca-corpus-'));
   try {
-    cpSync(join(dir, 'base'), root, { recursive: true });
+    copyBase(dir, spec, root);
     git(root, 'init', '-q');
     git(root, 'add', '.');
     git(root, 'commit', '-qm', 'base');
@@ -81,7 +101,7 @@ function runRefusal(dir, spec) {
 function runFixture(dir, spec) {
   const root = mkdtempSync(join(tmpdir(), 'orca-corpus-'));
   try {
-    cpSync(join(dir, 'base'), root, { recursive: true });
+    copyBase(dir, spec, root);
     git(root, 'init', '-q');
     git(root, 'add', '.');
     git(root, 'commit', '-qm', 'base');
@@ -151,7 +171,10 @@ function matrix(rows, refused) {
 if (!existsSync(cli)) { console.error('dist/cli/index.js is missing. Run `pnpm build` first.'); process.exit(1); }
 if (!existsSync(join(repo, 'node_modules'))) { console.error('node_modules is missing. Run `pnpm install` first.'); process.exit(1); }
 
-const names = readdirSync(fixturesDir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+const all = readdirSync(fixturesDir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name).sort();
+const unknown = (only ?? []).filter(n => !all.includes(n));
+if (unknown.length) { console.error(`No such fixture: ${unknown.join(', ')}`); process.exit(1); }
+const names = only ? all.filter(n => only.includes(n)) : all;
 if (!names.length) { console.error(`No fixtures in ${fixturesDir}`); process.exit(1); }
 
 const rows = [];
@@ -172,6 +195,8 @@ for (const name of names) {
 }
 
 if (failures) { console.error(`${failures} fixture(s) failed. The matrix was not written.`); process.exit(1); }
+
+if (only) { console.log(`${names.length} fixture(s) passed; partial run, matrix not checked`); process.exit(0); }
 
 const text = matrix(rows, refused);
 if (check) {

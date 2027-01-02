@@ -1,0 +1,8 @@
+{
+  "framework": "godot-gut",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": ["$ORCA_GODOT", "--headless", "--version"],
+  "vendor": { "addons/gut": "$ORCA_TEST_GUT" },
+  "baseReplay": { "expect": "pass" }
+}

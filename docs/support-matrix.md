@@ -7,6 +7,11 @@ Each row is a combination that `pnpm corpus` ran. A framework without a fixture 
 | Fixture | Framework | Mapped requirement | RED | GREEN | Base replay |
 | --- | --- | --- | --- | --- | --- |
 | bun | bun | value-two | yes | yes | RED → GREEN |
+| cargo-test | cargo-test | value-two | yes | yes | RED → GREEN |
+| cmake-gtest | cmake-gtest | value-two | yes | yes | RED → GREEN |
+| dotnet-test | dotnet-test | value-two | yes | yes | RED → GREEN |
+| go-test | go-test | value-two | yes | yes | RED → GREEN |
+| godot-gut | godot-gut | value-two | yes | yes | RED → GREEN |
 | junit-maven-java | junit-maven | value-two | yes | yes | RED → GREEN |
 | junit-maven-kotlin-modules | junit-maven | value-two | yes | yes | RED → GREEN |
 | junit-maven-kotlin-under-java | junit-maven | value-two | yes | yes | RED → GREEN |
