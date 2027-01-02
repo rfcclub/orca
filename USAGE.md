@@ -759,17 +759,28 @@ refuses to start until those processes are gone. The record is written as pendin
 begins, so a failed later write still blocks a new owner. The lock is
 `orca-loop.lock` in the repository's git directory (usually `.git/orca-loop.lock`). When the
 record cannot be written into the lock, in place or by replacing the file, it goes to a separate
-file beside it, `orca-loop.lock.custody`, bound to the same owner. The next run reads that file
-too: if it exists but cannot be read or does not parse, the next run refuses with `Custody record
-unreadable` or `Custody record malformed`. To recover from any custody refusal, first check that
-no model, reviewer or suite process from the earlier loop still runs, then remove
-`orca-loop.lock` and, if it exists, `orca-loop.lock.custody`. If neither the lock nor the
-`.custody` file can be written at all, the stop is unrecorded: the loop exits with status 1, the
-saved state is left as it was (it may still say `running`), and the lock stays with no custody
-record in it. The next run then treats it like a lock left by a crash: once its owner is dead, the
-lock is taken over, so check for stray processes before starting again. A worker
-that the parent had to force down, or whose completion receipt has not arrived within 2 s
-after its group is gone, counts as unconfirmed. An attempt already counted stays
+file beside it, `orca-loop.lock.custody`, bound to the same lock owner. The next run reads that
+file only when the lock itself holds no record, and ignores one bound to another owner. If the
+file exists but cannot be read, or does not parse, the next run refuses with
+`Custody record unreadable; operator recovery required` or
+`Custody record malformed; operator recovery required`.
+
+To recover from any custody refusal: make sure the earlier loop process (the `pid` in the lock)
+and its model, reviewer and suite processes no longer run, and that no other `orca loop` is
+starting in the same repository, then remove `orca-loop.lock` and, if it exists,
+`orca-loop.lock.custody`.
+
+A stop is unrecorded when its outcome cannot be written: the loop exits with status 1, the
+saved state is left as it was (it may still say `running`), and the lock is kept. If the pending
+record was written when the stop began, it still blocks the next run, which refuses with
+`Previous loop could not confirm its processes stopped; operator recovery required` until an
+operator recovers as above. Only if nothing could be written at all, neither into the lock nor
+into the `.custody` file, does the lock stay with no record; the next run then treats it like a
+lock left by a crash and takes it over once its owner is dead, so check for stray processes
+before starting again.
+
+A worker that the parent had to force down, or whose completion receipt has not arrived
+within 2 s after its group is gone, counts as unconfirmed. An attempt already counted stays
 counted, and the next `orca loop` run resumes from the saved state. Limit: SIGKILL (and a
 crash or power loss) cannot be handled, so the loop cannot clean up. The model's process
 group may keep running, the state may still say `running`, and the lock stays until the
