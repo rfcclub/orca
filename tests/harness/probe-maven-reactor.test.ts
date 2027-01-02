@@ -97,6 +97,10 @@ describe('issue 142 reactor mutation probe', () => {
       [launcher('app', 'demo.CalcTest', '<failure type="org.opentest4j.AssertionFailedError"><bogus/></failure>'), /invalid Surefire report: unknown Surefire element <bogus>/],
       [launcher('app', 'demo.CalcTest', assertionFailure, 0), /Maven passed but its Surefire report holds a failed test/],
       [launcher('app', 'demo.OtherTest', '', 0), /no test case of demo\.CalcTest ran/],
+      // A selected class whose only case was skipped ran no test.
+      [launcher('app', 'demo.CalcTest', '<skipped/>', 0, 'tests="1" failures="0" errors="0" skipped="1"'), /no test case of demo\.CalcTest ran \(skipped cases do not count\)/],
+      // A report that cannot be read (here a folder with a report's name) is invalid, not a crash of the wrapper.
+      [`#!/bin/sh\nfor arg in "$@"; do case "$arg" in -Dsurefire.reportNameSuffix=*) nonce="\${arg#*=}";; esac; done\nmkdir -p app/target/surefire-reports/TEST-demo.CalcTest-$nonce.xml\nexit 0\n`, /a Surefire report of this run could not be read: EISDIR/],
     ];
     for (const [script, reason] of cases) {
       const result = invalidRun(script);
@@ -116,15 +120,15 @@ describe('issue 142 reactor mutation probe', () => {
     mkdirSync(changeDir, { recursive: true });
     writePlanJson(changeDir, { schema_version: '1.0', change_id: 'c', traces_to: { target: 'intent.md', status: 'RESOLVED' }, escalation: { max_improvement_iterations: 6 },
       tasks: [{ id: 'T1', status: 'complete', behavior: 'b', acceptance: 'a', files: [], test: CALC, consumes: [], produces: [] }] });
-    // Stands in for Seal: runs the probe command once, as a baseline would, and finds nothing to count.
+    // Stands in for Seal: runs the probe command twice (a baseline and one mutation), each with the same invalid evidence.
     const runOnce = async (_spec: unknown, _log: unknown, _diff: unknown, opts: Array<{ run_command: [string, string[]] }>) => {
-      for (const opt of opts) spawnSync(opt.run_command[0], opt.run_command[1]);
+      for (const opt of opts) for (let i = 0; i < 2; i++) spawnSync(opt.run_command[0], opt.run_command[1]);
       return { issues: [], coverage: [] };
     };
     const never = async () => ({ skipped: true, reason: 'inconclusive' });
     const { result } = await probePlanTasks({ advisory_notes: [] as string[], trust_score: 100 }, changeDir, { content: '# s', testLog: '', diffOutput: '' },
       { validateWithProbe: runOnce as unknown as ValidateWithProbeFn, checkTestPinsBehavior: never as unknown as CheckTestPinsBehaviorFn }, root);
-    expect(result.advisory_notes).toEqual([expect.stringMatching(/^mutation-probe: T1 — 1 probe run\(s\) had invalid Maven evidence and counted as neither kill nor survivor: no Surefire report was written for this run$/)]);
+    expect(result.advisory_notes).toEqual([expect.stringMatching(/^mutation-probe: T1 — 2 probe run\(s\) had invalid Maven evidence and counted as neither kill nor survivor: no Surefire report was written for this run$/)]);
     expect(result.trust_score).toBe(100);
   });
 

@@ -1033,10 +1033,11 @@ export async function probePlanTasks<T extends { advisory_notes?: string[]; trus
 
   } finally {
     for (const { taskId, read } of invalids) {
-      let reasons: string[] = []
-      try { reasons = [...new Set(read())] } catch { /* an unreadable log adds no note */ }
-      if (reasons.length) {
-        advisory.push(`mutation-probe: ${taskId} — ${reasons.length} probe run(s) had invalid Maven evidence and counted as neither kill nor survivor: ${reasons.join('; ')}`)
+      let runs: string[] = []
+      try { runs = read() } catch { /* an unreadable log adds no note */ }
+      if (runs.length) {
+        // One line per run; the count is of runs, the listed reasons are distinct.
+        advisory.push(`mutation-probe: ${taskId} — ${runs.length} probe run(s) had invalid Maven evidence and counted as neither kill nor survivor: ${[...new Set(runs)].join('; ')}`)
       }
     }
     for (const cleanup of cleanups) {

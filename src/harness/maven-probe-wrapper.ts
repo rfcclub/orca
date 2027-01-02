@@ -46,11 +46,17 @@ function ours() {
 if (process.env.ORCA_PROBE_DEBUG) fs.writeSync(2, String(run.stdout) + String(run.stderr))
 const files = ours()
 const texts = {}
-for (const file of files) texts[path.basename(file)] = fs.readFileSync(file, 'utf8')
-for (const file of files) fs.rmSync(file, { force: true })
-let killed = false
 let invalid = null
-if (files.length === 0) {
+try {
+  for (const file of files) texts[path.basename(file)] = fs.readFileSync(file, 'utf8')
+} catch (error) {
+  invalid = 'a Surefire report of this run could not be read: ' + (error && error.code ? error.code : String(error))
+}
+for (const file of files) { try { fs.rmSync(file, { force: true, recursive: true }) } catch {} }
+let killed = false
+if (invalid !== null) {
+  // Reported below; nothing from an unreadable report counts.
+} else if (files.length === 0) {
   // A failed run with no report (a compile error) is neither a kill nor evidence of a survivor; Seal does not count it.
   if (run.status === 0) invalid = 'no Surefire report was written for this run'
 } else {
@@ -61,7 +67,7 @@ if (files.length === 0) {
   else if (!totalsAgree(summary.cases, summary.totals)) invalid = 'Surefire report totals do not match its test cases'
   else if (summary.cases.some(c => c.status === 'flaky')) invalid = 'Surefire reran a test; a rerun result is not evidence'
   else if (run.status === 0 && failed.length > 0) invalid = 'Maven passed but its Surefire report holds a failed test'
-  else if (run.status === 0 && mine.length === 0) invalid = 'no test case of ' + cls + ' ran'
+  else if (run.status === 0 && !mine.some(c => c.status === 'passed')) invalid = 'no test case of ' + cls + ' ran (skipped cases do not count)'
   else if (run.status === 1) {
     killed = mine.some(c => c.status === 'failed' && c.failures.some(f => ASSERTION.test(f.replace(/^[^:]*: /, ''))))
   }

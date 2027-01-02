@@ -141,8 +141,8 @@ mutation counts as killed only when this run's report from the owning module,
 read with the same strict reader and totals check as verification, shows an
 assertion failure in the selected class. A run whose report is missing
 although Maven passed, cannot be read, has totals that disagree with its
-cases, reran a test, holds a failed test although Maven passed, or shows no case
-of the selected class is neither a kill
+cases, reran a test, holds a failed test although Maven passed, or shows no
+case of the selected class that ran (skipped ones do not count) is neither a kill
 nor a survivor; `gate-code` lists it as an advisory note on the task.
 
 An exact `assertion` is the method name, with nested classes in front
