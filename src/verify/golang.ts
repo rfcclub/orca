@@ -142,6 +142,9 @@ const eventSchema = z.object({
     'build-output', 'build-fail']),
   Package: z.string().optional(), ImportPath: z.string().optional(), Test: z.string().optional(),
   Output: z.string().optional(), Elapsed: z.number().optional(), FailedBuild: z.string().optional(),
+  // Go 1.25 labels output lines: test framing, a failed check's message and its continuation. Nothing reads the label;
+  // a value Go does not document still refuses the report.
+  OutputType: z.enum(['frame', 'error', 'error-continue']).optional(),
 }).strict();
 const MESSAGE_LIMIT = 2000;
 const bounded = (text: string) => text.length > MESSAGE_LIMIT ? `${text.slice(0, MESSAGE_LIMIT)}… [truncated]` : text;

@@ -204,7 +204,8 @@ through a shell, from a project with `go.mod` at its root. It binds the
 binary's real path and sha256, `go version` and `GOROOT`. It sets
 `GOTOOLCHAIN=local`, so a `toolchain` line in `go.mod` cannot switch to a Go
 other than the one bound, and it drops `GOFLAGS` from the host. Tested with
-Go 1.24. Only a single module at the project root is supported.
+Go 1.24 and 1.27; Go 1.25 and later label output lines (`OutputType`), which
+Orca accepts and ignores. Only a single module at the project root is supported.
 
 A mapped `test` must be a `_test.go` file; its directory is the package. Orca
 reads the file first and finds the top-level `func TestX(t *testing.T)` the
