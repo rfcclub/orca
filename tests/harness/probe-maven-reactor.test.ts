@@ -201,4 +201,68 @@ class CalcTest {
     expect(probe(root, 'int unused = 7', 'int unused = 8')).toBe(false); // survives
     expect(probe(root, 'int unused = 7;', 'int unused = ;')).toBe(false); // compile error is not a kill
   }, 300000);
+
+  // #153: the complete probe path, Seal's own mutation run included, for Kotlin module tests.
+  const kotlinApp = (sourceDir: string) => pom(`<parent><groupId>demo</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>app</artifactId>
+<dependencies><dependency><groupId>demo</groupId><artifactId>lib</artifactId><version>1</version></dependency>
+<dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><version>5.11.4</version><scope>test</scope></dependency>
+<dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>2.1.10</version></dependency></dependencies>
+<build><plugins><plugin><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-maven-plugin</artifactId><version>2.1.10</version>
+<executions><execution><id>test-compile</id><phase>test-compile</phase><goals><goal>test-compile</goal></goals>
+<configuration><jvmTarget>17</jvmTarget><sourceDirs><sourceDir>${sourceDir}</sourceDir></sourceDirs></configuration></execution></executions></plugin></plugins></build>`);
+  // Seal's numeric operator bumps the first integer of 2 or more: in `asserted` an assertion reads it, in `unasserted` nothing does.
+  const kotlinTest = (pkg: string, cls: string, body: string) => `package ${pkg}
+import demo.Base
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Test
+class ${cls} {
+  @Test fun sums() { ${body} }
+}
+`;
+  const asserted = 'assertEquals(3, Base.one() + 2)';
+  const unasserted = 'val unused = 7; assertEquals(1, Base.one())';
+  const layouts = [
+    // A Kotlin test whose package and class differ from its path.
+    { name: 'src/test/kotlin, package and class differ from the path', path: 'app/src/test/kotlin/unrelated/Different.kt', pkg: 'demo.probe', cls: 'ProbeTest', dir: 'src/test/kotlin' },
+    { name: 'a .kt test under src/test/java', path: 'app/src/test/java/demo/CalcTest.kt', pkg: 'demo', cls: 'CalcTest', dir: 'src/test/java' },
+  ];
+  const kotlinRoot = (layout: typeof layouts[number], body: string) => {
+    const root = real();
+    rmSync(join(root, CALC));
+    file(root, 'app/pom.xml', kotlinApp(layout.dir));
+    file(root, layout.path, kotlinTest(layout.pkg, layout.cls, body));
+    return root;
+  };
+  const sealProbe = async (root: string, path: string) => {
+    const runner = probeRunner(root, join(root, path));
+    if ('skip' in runner) throw new Error(runner.skip);
+    const { cleanup, invalid, ...run } = runner;
+    const { checkTestPinsBehavior } = await import('seal-gate') as unknown as { checkTestPinsBehavior: CheckTestPinsBehaviorFn };
+    try {
+      const outcome = await checkTestPinsBehavior({ criterion: 'c', test_file: join(root, path), workdir: root, cap: 1, ...run } as never);
+      return { outcome, invalid: invalid!() };
+    } finally { cleanup!(); }
+  };
+
+  for (const layout of layouts) {
+    it(`[#153] ${layout.name}: Seal's probe is killed by an asserted mutation and reports an unasserted one`, async () => {
+      const pinned = await sealProbe(kotlinRoot(layout, asserted), layout.path);
+      expect(pinned).toEqual({ outcome: { pinned: true, survivors: [] }, invalid: [] });
+      const survived = await sealProbe(kotlinRoot(layout, unasserted), layout.path);
+      expect(survived.outcome).toMatchObject({ pinned: false });
+      expect(survived.invalid).toEqual([]);
+    }, 600000);
+  }
+
+  it('[#153] gate-code reports a Kotlin module test that does not pin its behavior, through Seal', async () => {
+    const [layout] = layouts;
+    const root = kotlinRoot(layout, unasserted);
+    const changeDir = join(root, 'openspec', 'changes', 'c');
+    mkdirSync(changeDir, { recursive: true });
+    writePlanJson(changeDir, { schema_version: '1.0', change_id: 'c', traces_to: { target: 'intent.md', status: 'RESOLVED' }, escalation: { max_improvement_iterations: 6 },
+      tasks: [{ id: 'T1', status: 'complete', behavior: 'b', acceptance: 'sums the values', files: [], test: layout.path, consumes: [], produces: [] }] });
+    const { result } = await probePlanTasks({ advisory_notes: [] as string[], trust_score: 100 }, changeDir, { content: '# s', testLog: '', diffOutput: '' }, {}, root);
+    expect(result.advisory_notes?.join('\n')).toMatch(/T1 — test does NOT pin its behavior/);
+    expect(result.trust_score).toBeLessThan(100);
+  }, 600000);
 });
