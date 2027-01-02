@@ -60,15 +60,31 @@ const decode = (text: string) => text.replace(/&(#\d+|#x[0-9a-f]+|amp|lt|gt|quot
   e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10))
     : ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[e.toLowerCase()]);
 
-/** A strict reader for the JUnit Bun writes: known elements, attributes, whitespace. Anything else throws. */
+/** Elements whose character data Bun 1.4 fills with the failure text; Bun 1.3 left them empty. Nothing reads it. */
+const TEXT_ELEMENTS = new Set(['failure', 'error']);
+const WELL_FORMED_TEXT = /^(?:[^&<]|&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos);)*$/;
+
+/**
+ * A strict reader for the JUnit Bun writes: known elements, attributes, whitespace, and escaped character data
+ * inside <failure> or <error> only. Anything else (text elsewhere, CDATA, comments, a raw `<`) throws.
+ */
 function parseJunit(xml: string): XmlNode {
   const source = xml.replace(/^\s*<\?xml[^?]*\?>/, '');
   const token = /\s*(?:<(\/?)([A-Za-z][\w-]*)((?:\s+[\w:-]+="[^"]*")*)\s*(\/?)>)/y;
+  const text = /[^<]+/y;
   const root: XmlNode = { name: '#root', attrs: {}, children: [] };
   const stack = [root];
   let at = 0;
   while (at < source.length) {
     if (/^\s*$/.test(source.slice(at))) break;
+    if (TEXT_ELEMENTS.has(stack[stack.length - 1].name) && source[at] !== '<') {
+      text.lastIndex = at;
+      const run = text.exec(source)![0];
+      // Opaque to classification, but it must still be well-formed: every `&` starts a known or numeric reference.
+      if (!WELL_FORMED_TEXT.test(run)) throw new Error(`malformed JUnit character data at ${at}`);
+      at = text.lastIndex;
+      continue;
+    }
     token.lastIndex = at;
     const m = token.exec(source);
     if (!m) throw new Error(`unexpected JUnit content at ${at}`);
