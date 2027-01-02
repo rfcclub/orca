@@ -221,7 +221,15 @@ class ${cls} {
 `;
   const asserted = 'assertEquals(3, Base.one() + 2)';
   const unasserted = 'val unused = 7; assertEquals(1, Base.one())';
+  const javaTest = (_pkg: string, _cls: string, body: string) => `package demo;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Test;
+class CalcTest {
+  @Test void sums() { ${body.replace('val unused = 7;', 'int unused = 7;')}; }
+}
+`;
   const layouts = [
+    { name: 'a Java test', path: CALC, pkg: 'demo', cls: 'CalcTest', dir: null as string | null },
     // A Kotlin test whose package and class differ from its path.
     { name: 'src/test/kotlin, package and class differ from the path', path: 'app/src/test/kotlin/unrelated/Different.kt', pkg: 'demo.probe', cls: 'ProbeTest', dir: 'src/test/kotlin' },
     { name: 'a .kt test under src/test/java', path: 'app/src/test/java/demo/CalcTest.kt', pkg: 'demo', cls: 'CalcTest', dir: 'src/test/java' },
@@ -229,6 +237,10 @@ class ${cls} {
   const kotlinRoot = (layout: typeof layouts[number], body: string) => {
     const root = real();
     rmSync(join(root, CALC));
+    if (layout.dir === null) {
+      file(root, layout.path, javaTest(layout.pkg, layout.cls, body));
+      return root;
+    }
     file(root, 'app/pom.xml', kotlinApp(layout.dir));
     file(root, layout.path, kotlinTest(layout.pkg, layout.cls, body));
     return root;
@@ -254,15 +266,21 @@ class ${cls} {
     }, 600000);
   }
 
-  it('[#153] gate-code reports a Kotlin module test that does not pin its behavior, through Seal', async () => {
-    const [layout] = layouts;
-    const root = kotlinRoot(layout, unasserted);
-    const changeDir = join(root, 'openspec', 'changes', 'c');
-    mkdirSync(changeDir, { recursive: true });
-    writePlanJson(changeDir, { schema_version: '1.0', change_id: 'c', traces_to: { target: 'intent.md', status: 'RESOLVED' }, escalation: { max_improvement_iterations: 6 },
-      tasks: [{ id: 'T1', status: 'complete', behavior: 'b', acceptance: 'sums the values', files: [], test: layout.path, consumes: [], produces: [] }] });
-    const { result } = await probePlanTasks({ advisory_notes: [] as string[], trust_score: 100 }, changeDir, { content: '# s', testLog: '', diffOutput: '' }, {}, root);
-    expect(result.advisory_notes?.join('\n')).toMatch(/T1 — test does NOT pin its behavior/);
-    expect(result.trust_score).toBeLessThan(100);
-  }, 600000);
+  it('[#153] gate-code adds nothing for a Kotlin module test that pins its behavior, and reports one that does not, through Seal', async () => {
+    const layout = layouts[1];
+    const gate = async (body: string) => {
+      const root = kotlinRoot(layout, body);
+      const changeDir = join(root, 'openspec', 'changes', 'c');
+      mkdirSync(changeDir, { recursive: true });
+      writePlanJson(changeDir, { schema_version: '1.0', change_id: 'c', traces_to: { target: 'intent.md', status: 'RESOLVED' }, escalation: { max_improvement_iterations: 6 },
+        tasks: [{ id: 'T1', status: 'complete', behavior: 'b', acceptance: 'sums the values', files: [], test: layout.path, consumes: [], produces: [] }] });
+      return (await probePlanTasks({ advisory_notes: [] as string[], trust_score: 100 }, changeDir, { content: '# s', testLog: '', diffOutput: '' }, {}, root)).result;
+    };
+    const pinned = await gate(asserted);
+    expect(pinned.advisory_notes).toEqual([]);
+    expect(pinned.trust_score).toBe(100);
+    const unpinned = await gate(unasserted);
+    expect(unpinned.advisory_notes?.join('\n')).toMatch(/T1 — test does NOT pin its behavior/);
+    expect(unpinned.trust_score).toBeLessThan(100);
+  }, 900000);
 });
