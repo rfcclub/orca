@@ -261,7 +261,7 @@ export async function runFormalGate(opts: FormalGateOptions): Promise<FormalGate
     runVerifier,
   } = await import('seal-gate/dist/formal/index.js')
 
-  const version = opts.gdpWired?.version ?? '0.73.0'
+  const version = opts.gdpWired?.version ?? '0.77.0'
   const adapter = gdpWiredAdapter({ version, ...(opts.gdpWired ?? {}) })
   const io = withGdp073CompatIO(opts.io ?? nodeVerifierIO())
   const evidenceList: FormalVerificationEvidence[] = []

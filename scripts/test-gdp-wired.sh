@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verifies the isolated gdp-wired@0.73.0 + typescript@5.9.3 install with both
+# Verifies the isolated gdp-wired@0.77.0 + typescript@5.9.3 install with both
 # a proven positive fixture (exit 0) and a broken negative control (exit 1).
 set -euo pipefail
 
@@ -70,6 +70,36 @@ if [ "$stage_broken_rc" -ne 1 ]; then
 fi
 if ! grep -q "1 broken" <<<"$stage_broken_out"; then
   echo "ERROR: stage negative fixture was not reported as broken" >&2
+  exit 1
+fi
+
+CPP_VALID="tests/fixtures/gdp/valid-budget.cpp"
+CPP_BROKEN="tests/fixtures/gdp/broken-budget.cpp"
+
+echo "==> Positive C++ fixture: $CPP_VALID (expect exit 0, proven)"
+cpp_valid_out="$(gdp-wired check --no-propose "$CPP_VALID" 2>&1)" || {
+  echo "$cpp_valid_out"
+  echo "ERROR: C++ positive fixture failed" >&2
+  exit 1
+}
+echo "$cpp_valid_out"
+if ! grep -q "1 of 1 stated laws proven" <<<"$cpp_valid_out"; then
+  echo "ERROR: C++ positive fixture did not prove its stated law" >&2
+  exit 1
+fi
+
+echo "==> Negative C++ fixture: $CPP_BROKEN (expect exit 1, broken)"
+set +e
+cpp_broken_out="$(gdp-wired check --no-propose "$CPP_BROKEN" 2>&1)"
+cpp_broken_rc=$?
+set -e
+echo "$cpp_broken_out"
+if [ "$cpp_broken_rc" -ne 1 ]; then
+  echo "ERROR: C++ negative fixture exited $cpp_broken_rc (expected 1)" >&2
+  exit 1
+fi
+if ! grep -q "1 broken" <<<"$cpp_broken_out"; then
+  echo "ERROR: C++ negative fixture was not reported as broken" >&2
   exit 1
 fi
 

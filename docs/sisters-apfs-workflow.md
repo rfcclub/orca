@@ -54,7 +54,7 @@ orca check --sisters-only --profile auto --require-isolation \
 
 If an existing launcher sets a custom env variable instead of `ORCA_ACTOR` or `AGENT_ID`, opt it in explicitly with `ORCA_ACTOR_ENV=MY_AGENT_VAR`. Without `--sisters-only`, advisory mode also checks repo-local `openspec/actors.yaml` and `.orca/sisters.json`, which are never trusted for enforcement.
 
-## 4. Formal Invariant Laws (`gdp-wired@0.73.0`)
+## 4. Formal Invariant Laws (`gdp-wired@0.77.0`)
 
 Whenever adding or modifying stateful logic, annotate the invariant directly in source:
 
@@ -69,3 +69,10 @@ ORCA_ACTOR=alice \
 ORCA_TRUSTED_ROSTER_PATH=/abs/path/to/host-roster.yaml \
 orca check --sisters-only --profile auto --test-cmd "npm test" --build-cmd "npm run build"
 ```
+
+C and C++: gdp-wired 0.77 reads a stated law on a class's methods (for example
+`// gdp: law spent never passes the limit: spent_ <= limit_` over the method) and
+proves or breaks it, as `scripts/test-gdp-wired.sh` shows. It writes no
+certificate for a C or C++ proof, so the formal gate cannot check one: it reports
+such a law as unknown and fails, never as proven. A broken C or C++ law fails the
+gate too.
