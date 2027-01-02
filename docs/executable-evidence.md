@@ -26,8 +26,10 @@ directly, never through a shell. It binds the binary's path, sha256 and
 `bun test` treats a bare argument as a substring filter. The run uses
 `--reporter=junit` and an Orca preload.
 
-Bun's JUnit labels every failure `AssertionError` and carries no message, so a
-crash looks like a failed expectation there. The preload wraps the matchers of
+Tested with Bun 1.3.14 and 1.4.5; CI runs 1.4.5. Bun's JUnit labels every
+failure `AssertionError`, so a crash looks like a failed expectation there. Bun
+1.4 also writes the failure text inside `<failure>`; Orca accepts that escaped
+text but never reads it. The preload wraps the matchers of
 `expect(x)` and `expect(x).not` (which also covers `.resolves`) so that a failing
 expectation's message starts with a per-run nonce. Bun prints each failed test
 as a `(fail) <describe > … > name>` line after its error. A failure counts as
