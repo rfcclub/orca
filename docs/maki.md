@@ -27,21 +27,56 @@ one of those folders in your project. Use `.agents/skills/` (or
 Each Orca skill is a folder `skills/<name>/SKILL.md` with a `name:` and a
 `description:` in its front matter. Keep the folder name equal to `name:`.
 
-Link (one source of truth, no second copy to maintain):
+Set the source once. Use an absolute path to a pinned Orca checkout (see
+"Updates, pinning, rollback"):
+
+```sh
+ORCA_CHECKOUT="/absolute/path/to/orca"
+```
+
+Before you link or copy, check for names that already exist. Stop if any line
+prints. Decide for each one: keep it, rename it, or remove it yourself.
 
 ```sh
 mkdir -p .agents/skills
-for d in <orca-checkout>/skills/*/; do
-  ln -sfn "$d" ".agents/skills/$(basename "$d")"
+for d in "$ORCA_CHECKOUT"/skills/*/; do
+  n="$(basename "$d")"
+  if [ -e ".agents/skills/$n" ] || [ -L ".agents/skills/$n" ]; then
+    echo "exists: .agents/skills/$n"
+  fi
 done
 ```
 
-Copy (use when your Maki does not follow links; check):
+Link (one source of truth, no second copy to maintain). It skips any name that
+exists and never overwrites:
 
 ```sh
-mkdir -p .agents/skills
-cp -R <orca-checkout>/skills/. .agents/skills/
+for d in "$ORCA_CHECKOUT"/skills/*/; do
+  n="$(basename "$d")"
+  if [ -e ".agents/skills/$n" ] || [ -L ".agents/skills/$n" ]; then
+    echo "skipped: $n"
+  else
+    ln -s "${d%/}" ".agents/skills/$n"
+  fi
+done
 ```
+
+Copy (use when your Maki does not follow links; check). Same rule, no
+overwrite:
+
+```sh
+for d in "$ORCA_CHECKOUT"/skills/*/; do
+  n="$(basename "$d")"
+  if [ -e ".agents/skills/$n" ] || [ -L ".agents/skills/$n" ]; then
+    echo "skipped: $n"
+  else
+    cp -R "${d%/}" ".agents/skills/$n"
+  fi
+done
+```
+
+A skipped name means Maki will not use the Orca skill of that name from this
+folder. Fix the clash, then run the loop again.
 
 ## Check discovery (do this before anything else)
 
@@ -55,10 +90,15 @@ cp -R <orca-checkout>/skills/. .agents/skills/
 
 ## Updates, pinning, rollback
 
-- Link: pin by checking out a fixed Orca tag or commit in `<orca-checkout>`.
-  Update by moving the checkout. Roll back by checking out the old tag.
-- Copy: copy again from a fixed tag. Roll back by copying the old tag over it.
-  Keep the tag in your project notes. Do not edit the copies.
+- Link: pin by checking out a fixed Orca tag or commit in `$ORCA_CHECKOUT`.
+  Update by moving the checkout. Roll back by checking out the old tag. Then
+  remove links whose target no longer exists:
+  `find .agents/skills -maxdepth 1 -type l ! -exec test -e {} \; -print`
+  lists them. Delete what it prints.
+- Copy: remove the Orca copies you made, then copy again from a fixed tag.
+  Copying over the old ones leaves stale skills when a name was removed. Roll
+  back the same way with the old tag. Keep the tag in your project notes. Do
+  not edit the copies.
 
 ## Name collisions
 
@@ -96,6 +136,9 @@ see [lightweight-quickstart.md](lightweight-quickstart.md) and
 
 ## Not done yet
 
+- The installed-version check required by #130 is still open. Maki was not
+  available, so no version is recorded. A PR with this page alone should say
+  `Refs #130`, not close it.
 - No run of a fixture on a real Maki (discovery, nested directories, missing
   or conflicting skills, headless with no saved session).
 - No Maki adapter. Context measurement belongs to #99.
