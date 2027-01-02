@@ -52,7 +52,8 @@ try {
 } catch (error) {
   invalid = 'a Surefire report of this run could not be read: ' + (error && error.code ? error.code : String(error))
 }
-for (const file of files) { try { fs.rmSync(file, { force: true, recursive: true }) } catch {} }
+// Remove only this run's regular report files; anything else with a report's name is left as it is.
+for (const file of files) { try { if (fs.lstatSync(file).isFile()) fs.rmSync(file, { force: true }) } catch {} }
 let killed = false
 if (invalid !== null) {
   // Reported below; nothing from an unreadable report counts.
@@ -61,6 +62,7 @@ if (invalid !== null) {
   if (run.status === 0) invalid = 'no Surefire report was written for this run'
 } else {
   const summary = JSON.parse(summarizeSurefire(texts, nonce, moduleDir))
+  // The reader folds a nested class (Outer$Inner) into its outer class, so @Nested cases belong to the selected class.
   const mine = summary.cases.filter(c => c.className === cls)
   const failed = summary.cases.filter(c => c.status === 'failed' || c.status === 'error')
   if (summary.error) invalid = 'invalid Surefire report: ' + summary.error

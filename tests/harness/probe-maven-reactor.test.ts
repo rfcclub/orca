@@ -109,9 +109,12 @@ describe('issue 142 reactor mutation probe', () => {
       expect(result.killed).toBe(false);
       expect(result.reasons).toEqual([expect.stringMatching(reason)]);
     }
-    // A passing run of the selected class with a valid report is a survivor run, with nothing invalid.
+    // A passing run of the selected class with a valid report is a survivor run, with nothing invalid,
+    // also when its only cases sit in a @Nested class (Surefire writes Outer$Inner).
     const passing = invalidRun(launcher('app', 'demo.CalcTest', '', 0));
     expect(passing).toEqual({ status: 0, killed: false, reasons: [] });
+    const nested = invalidRun(launcher('app', 'demo.CalcTest$Inner', '', 0));
+    expect(nested).toEqual({ status: 0, killed: false, reasons: [] });
   });
 
   it('[#152] probePlanTasks names invalid Maven evidence in an advisory note, with no trust change', async () => {
