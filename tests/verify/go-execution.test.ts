@@ -67,6 +67,24 @@ func helper(t *testing.T) { t.Error("no") }`));
     expect(bad.reasons.join()).toMatch(/invalid go test report/);
   });
 
+  it('reads the OutputType label Go 1.25 adds to output events, and refuses a value Go does not document', () => {
+    const root = project({ [TEST]: testFile(ADDS) }, null);
+    const pkg = 'example.com/demo/calc';
+    const stream = (type: string) => [
+      { Action: 'run', Package: pkg, Test: 'TestCALC_001_adds' },
+      { Action: 'output', Package: pkg, Test: 'TestCALC_001_adds', Output: '=== RUN   TestCALC_001_adds\n', OutputType: 'frame' },
+      { Action: 'output', Package: pkg, Test: 'TestCALC_001_adds', Output: '    calc_test.go:7: Add(2, 3) = -1, want 5\n', OutputType: type },
+      { Action: 'output', Package: pkg, Test: 'TestCALC_001_adds', Output: '--- FAIL: TestCALC_001_adds (0.00s)\n', OutputType: 'frame' },
+      { Action: 'fail', Package: pkg, Test: 'TestCALC_001_adds' },
+      { Action: 'fail', Package: pkg },
+    ].map(e => JSON.stringify(e)).join('\n');
+    const red = goEvidence(root, [{ id: 'CALC-001', test: TEST }], summarizeGoTest(stream('error'), '^(TestCALC_001_adds)$'), 1);
+    expect(red.outcome, red.reasons.join()).toBe('red');
+    const unknown = goEvidence(root, [{ id: 'CALC-001', test: TEST }], summarizeGoTest(stream('mystery'), '^(TestCALC_001_adds)$'), 1);
+    expect(unknown.outcome).toBe('inconclusive');
+    expect(unknown.reasons.join()).toMatch(/invalid go test report/);
+  });
+
   it('keeps what a test printed out of the saved report and labels a pass as method-pass', () => {
     const root = project({ [TEST]: testFile(ADDS) }, null);
     const secret = 'synthetic-private-value-4b8e';
