@@ -119,11 +119,16 @@ function casesOf(files: Record<string, string>, nonce: string): { cases: MavenCa
     totals.failures += count(suite.attrs.failures);
     totals.errors += count(suite.attrs.errors);
     totals.skipped += count(suite.attrs.skipped);
+    // Surefire up to 3.5.2 puts the suffix on every testcase classname; later versions put it only on the suite name.
+    const suiteTagged = (suite.attrs.name ?? '').endsWith(suffix);
     for (const node of suite.children) {
       if (node.name !== 'testcase') continue;
       const classname = node.attrs.classname ?? '';
-      if (!classname.endsWith(suffix)) throw new Error(`testcase ${node.attrs.name ?? ''} does not carry this run's report suffix`);
-      const className = classname.slice(0, -suffix.length);
+      const caseTagged = classname.endsWith(suffix);
+      // A classname tagged with another run's suffix never counts, whatever the suite says; a Java class name has no parentheses.
+      const otherTag = !caseTagged && /\([^()]*\)$/.test(classname);
+      if (otherTag || (!caseTagged && !suiteTagged)) throw new Error(`testcase ${node.attrs.name ?? ''} does not carry this run's report suffix`);
+      const className = caseTagged ? classname.slice(0, -suffix.length) : classname;
       const kinds = node.children.map(c => c.name);
       const failure = node.children.find(c => c.name === 'failure' || c.name === 'error');
       const status: MavenCase['status'] = kinds.some(k => /^(flaky|rerun)/.test(k)) ? 'flaky'
@@ -221,6 +226,32 @@ export function summarizeSurefire(files: Record<string, string>, nonce: string, 
   }
 }
 
+/** Whether a summary's suite totals agree with the statuses of the cases it lists. */
+function totalsAgree(cases: { status: string }[], totals: { tests: number; failures: number; errors: number; skipped: number }): boolean {
+  const of = (status: string) => cases.filter(c => c.status === status).length;
+  return totals.tests === cases.length && totals.failures === of('failed') && totals.errors === of('error') && totals.skipped === of('skipped');
+}
+
+/**
+ * The verifier's own Surefire reading (strict parse, this run's suffix on every case, bounded failure lines) and
+ * its totals check, as standalone JavaScript. The Maven mutation-probe wrapper is a plain script run by node, so
+ * it cannot import this module; it embeds this text instead, so the probe and verification read a report alike.
+ * Defines `summarizeSurefire(files, nonce, module)` and `totalsAgree(cases, totals)`.
+ */
+export function surefireReaderSource(): string {
+  return [
+    `const ELEMENTS = new Set(${JSON.stringify([...ELEMENTS])});`,
+    `const decode = ${decode.toString()};`,
+    `const MESSAGE_LIMIT = ${MESSAGE_LIMIT};`,
+    `const bounded = ${bounded.toString()};`,
+    `const count = ${count.toString()};`,
+    parseSurefire.toString(),
+    casesOf.toString(),
+    summarizeSurefire.toString(),
+    totalsAgree.toString(),
+  ].join('\n');
+}
+
 /** Evidence from a Maven receipt's report; the same rules as Vitest's, with RED from a JUnit failure, never an error. */
 export function mavenEvidence(root: string, selection: TestSelection[], report: string, exitCode: number | null): Evidence {
   const reasons: string[] = [];
@@ -233,10 +264,7 @@ export function mavenEvidence(root: string, selection: TestSelection[], report: 
     if (error) throw new Error(error);
     const failedTotal = cases.filter(c => c.status === 'failed').length;
     const erroredTotal = cases.filter(c => c.status === 'error').length;
-    if (totals.tests !== cases.length || totals.failures !== failedTotal || totals.errors !== erroredTotal ||
-        totals.skipped !== cases.filter(c => c.status === 'skipped').length) {
-      reasons.push('Reporter assertion totals are inconsistent');
-    }
+    if (!totalsAgree(cases, totals)) reasons.push('Reporter assertion totals are inconsistent');
     if (cases.some(c => c.status === 'flaky')) reasons.push('Surefire reran a flaky test; a rerun result is not evidence');
     for (const selected of selection) {
       const className = testClassOf(root, selected.test);

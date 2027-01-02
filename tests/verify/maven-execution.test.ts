@@ -97,6 +97,15 @@ describe('JAVA-002 report reading', () => {
     expect(r.reasons.join()).toMatch(/report suffix/);
   });
 
+  it('reads the Surefire 3.5.3+ form, with the suffix on the suite name only, and still refuses an untagged suite', () => {
+    const untagged = `<testcase name="CALC_001_adds" classname="demo.CalcTest"/>`;
+    const r = mavenEvidence(root(), [{ id: 'CALC-001', test: TEST }], report(untagged, 'tests="1" failures="0" errors="0" skipped="0"'), 0);
+    expect(r.outcome, r.reasons.join()).toBe('green');
+    const foreign = summarizeSurefire({ [`TEST-demo.CalcTest-${nonce}.xml`]: xml(untagged, 'tests="1" failures="0" errors="0" skipped="0"').replace(`(${nonce})`, '(orcaother)') }, nonce);
+    const refused = mavenEvidence(root(), [{ id: 'CALC-001', test: TEST }], foreign, 0);
+    expect(refused.reasons.join()).toMatch(/report suffix/);
+  });
+
   it('refuses inconsistent totals and unknown elements', () => {
     const r1 = mavenEvidence(root(), [{ id: 'CALC-001', test: TEST }],
       report(`<testcase name="CALC_001_adds" classname="demo.CalcTest(${nonce})"/>`, 'tests="2" failures="0" errors="0" skipped="0"'), 0);

@@ -129,19 +129,21 @@ that module's fresh report and fails when the selected test did not run. One
 run selects tests of one module. Orca runs
 `mvn --batch-mode test -Dtest=<class>,<class>$*` with a per-run
 `surefire.reportNameSuffix`, reruns turned off and full stack traces. Every
-testcase it reads must carry that suffix, so a report from another run is
-never used. Orca deletes its own report files afterwards. `target/` must be
-ignored by Git: a build that writes into tracked or untracked source changes
-the source binding, and that run is inconclusive.
+testcase it reads must carry that suffix, on its classname (Surefire up to
+3.5.2) or, when the classname carries no suffix, on its suite's name (later
+Surefire versions), so a report from another run is never used; a classname
+with another run's suffix is refused. Orca deletes its own report files
+afterwards. `target/` must be ignored by Git: a build that writes into tracked
+or untracked source changes the source binding, and that run is inconclusive.
 
-Known limits for multi-module Maven (tracked in #127, which stays open):
-
-- The mutation probe does not run for a reactor project or a module test. It
-  is skipped, because it cannot yet attribute a failure to the owning module.
-- Every testcase classname must end in the run's report suffix. A real
-  upstream plus two selected modules fixture, including a Kotlin package that
-  differs from its directory, has not been shown to pass this check on this
-  head, so native receipts for such a layout are not claimed.
+The Seal mutation probe runs a module test with the same module selection. A
+mutation counts as killed only when this run's report from the owning module,
+read with the same strict reader and totals check as verification, shows an
+assertion failure in the selected class. A run whose report is missing
+although Maven passed, cannot be read, has totals that disagree with its
+cases, reran a test, holds a failed test although Maven passed, or shows no case
+of the selected class is neither a kill
+nor a survivor; `gate-code` lists it as an advisory note on the task.
 
 An exact `assertion` is the method name, with nested classes in front
 (`Inner > deep`). Without one, the method name must contain the scenario id
