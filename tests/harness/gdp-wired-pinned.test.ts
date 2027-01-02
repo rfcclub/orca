@@ -40,7 +40,7 @@ function stageFixtureOutsideTestsDir(filename: string): string {
   return dir
 }
 
-describePinned('formal-gate with pinned tools/gdp (gdp-wired@0.73.0 + typescript@5.9.3)', () => {
+describePinned('formal-gate with pinned tools/gdp (gdp-wired@0.77.0 + typescript@5.9.3)', () => {
   it('proves the valid charge fixture through the real prover and checker', async () => {
     const gdpWired = requirePinnedGdpBins()
     const dir = stageFixtureOutsideTestsDir('valid-charge.ts')
@@ -68,7 +68,7 @@ describePinned('formal-gate with pinned tools/gdp (gdp-wired@0.73.0 + typescript
       gdpWired,
     })
 
-    // gdp-wired@0.73.0 omits `replayed` for standalone broken runs, so seal-gate
+    // gdp-wired (0.73 to 0.77) omits `replayed` for standalone broken runs, so seal-gate
     // records UNKNOWN ("a run breaks the rule...") and fails the gate with FM-004 / BLOCK.
     expect(result.status).toBe('FAILED')
     expect(result.proven).toBe(0)
@@ -79,4 +79,33 @@ describePinned('formal-gate with pinned tools/gdp (gdp-wired@0.73.0 + typescript
     expect(result.blocking_issues[0]?.rule_id).toBe('FM-004')
     expect(result.blocking_issues[0]?.evidence).toContain('a run breaks the rule')
   }, 60_000)
+
+  // #146: gdp-wired 0.77 reads a C++ class's stated law and proves or breaks it (scripts/test-gdp-wired.sh shows both),
+  // but it writes no certificate for a C++ proof, so Seal's checker cannot attest it. The gate must then say the law is
+  // unknown and fail, never report it proven.
+  it('reports a proven C++ law as unknown, not proven, because gdp-wired writes no certificate for it', async () => {
+    const gdpWired = requirePinnedGdpBins()
+    const dir = stageFixtureOutsideTestsDir('valid-budget.cpp')
+    const result = await runFormalGate({ mode: 'required', projectRoot: dir, files: ['valid-budget.cpp'], gdpWired, timeoutMs: 120_000 })
+
+    expect(result.status).toBe('FAILED')
+    expect(result.proven).toBe(0)
+    expect(result.unverified).toBe(1)
+    expect(result.blocking_issues).toHaveLength(1)
+    expect(result.blocking_issues[0]?.rule_id).toBe('FM-004')
+    expect(result.blocking_issues[0]?.evidence).toContain('reports it proven but wrote no certificate to check')
+  }, 180_000)
+
+  it('fails the broken C++ fixture and reports the breaking run', async () => {
+    const gdpWired = requirePinnedGdpBins()
+    const dir = stageFixtureOutsideTestsDir('broken-budget.cpp')
+    const result = await runFormalGate({ mode: 'required', projectRoot: dir, files: ['broken-budget.cpp'], gdpWired, timeoutMs: 120_000 })
+
+    expect(result.status).toBe('FAILED')
+    expect(result.proven).toBe(0)
+    expect(result.verdict_floor).toBe('BLOCK')
+    expect(result.blocking_issues).toHaveLength(1)
+    expect(result.blocking_issues[0]?.rule_id).toBe('FM-004')
+    expect(result.blocking_issues[0]?.evidence).toContain('a run breaks the rule')
+  }, 180_000)
 })
