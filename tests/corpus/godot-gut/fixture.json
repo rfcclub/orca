@@ -4,5 +4,6 @@
   "requirement": "value-two",
   "tool": ["$ORCA_GODOT", "--headless", "--version"],
   "vendor": { "addons/gut": "$ORCA_TEST_GUT" },
+  "nodeModules": false,
   "baseReplay": { "expect": "pass" }
 }

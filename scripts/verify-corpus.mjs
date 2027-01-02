@@ -18,6 +18,8 @@
 // written `$NAME` is read from that environment variable, and an unset variable counts as a missing tool.
 // `vendor` maps a path in the fixture to a directory named the same way (`{ "addons/gut": "$ORCA_TEST_GUT" }`): the
 // directory is copied in with base/ and committed with it, for a third-party dependency the repository does not carry.
+// Each fixture gets a `node_modules` link to the repository's install, so JavaScript runners resolve their packages;
+// `"nodeModules": false` leaves it out, for a runner that refuses a project holding symbolic links (godot-gut).
 //
 // Usage: node scripts/verify-corpus.mjs [--check] [--fixtures <dir>] [--matrix <file>] [--only <name>[,<name>...]]
 //   --check   do not write the matrix; fail if the file differs from what ran
@@ -82,7 +84,7 @@ function runRefusal(dir, spec) {
     git(root, 'init', '-q');
     git(root, 'add', '.');
     git(root, 'commit', '-qm', 'base');
-    symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
+    if (spec.nodeModules !== false) symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
     cpSync(join(dir, 'test'), root, { recursive: true });
     if (existsSync(join(dir, 'fix'))) cpSync(join(dir, 'fix'), root, { recursive: true });
 
@@ -107,7 +109,7 @@ function runFixture(dir, spec) {
     git(root, 'commit', '-qm', 'base');
     const base = git(root, 'rev-parse', 'HEAD').trim();
     // Runners resolve their packages from the repository's own install.
-    symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
+    if (spec.nodeModules !== false) symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'), 'dir');
     cpSync(join(dir, 'test'), root, { recursive: true });
 
     const red = orca(root, 'verify', spec.change);

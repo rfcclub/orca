@@ -42,8 +42,9 @@ derives the evidence again from that report. A test can read the nonce from the
 preload and forge it, just as a Vitest test can throw its own `AssertionError`;
 the guarantee is parity with Vitest, not more.
 
-Not supported on Bun yet: property receipts and `--base` replay. Both are
-refused with a reason and never fall back to Vitest.
+Not supported on Bun yet: property receipts. They are refused with a reason
+and never fall back to Vitest. `--base` replay runs Bun at both revisions, as
+the `bun` row of [support-matrix.md](support-matrix.md) shows.
 
 ## Python unittest
 
