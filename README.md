@@ -147,6 +147,7 @@ It does not require design or task files. See [Lightweight quick start](./docs/l
 |------|------|--------|
 | Claude Code | `adapters/claude-code/CLAUDE.md` | ✅ |
 | Codex | `adapters/codex/AGENTS.md` | ✅ |
+| Maki | none; link skills into `.agents/skills/`, see [docs/maki.md](docs/maki.md) (not yet run on Maki) | 📄 Docs only |
 | Claude Cowork | `adapters/claude-cowork/` | 🔮 Future |
 | Codex App | `adapters/codex-app/` | 🔮 Future |
 
