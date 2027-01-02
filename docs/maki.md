@@ -92,9 +92,19 @@ folder. Fix the clash, then run the loop again.
 
 - Link: pin by checking out a fixed Orca tag or commit in `$ORCA_CHECKOUT`.
   Update by moving the checkout. Roll back by checking out the old tag. Then
-  remove links whose target no longer exists:
-  `find .agents/skills -maxdepth 1 -type l ! -exec test -e {} \; -print`
-  lists them. Delete what it prints.
+  remove only the links this page installed, meaning links whose target is
+  inside `$ORCA_CHECKOUT/skills/` and no longer exists:
+
+  ```sh
+  for l in .agents/skills/*; do
+    [ -L "$l" ] || continue
+    case "$(readlink "$l")" in
+      "$ORCA_CHECKOUT"/skills/*) [ -e "$l" ] || { echo "removing: $l"; rm "$l"; } ;;
+    esac
+  done
+  ```
+
+  Other dangling links in that folder are not yours and stay.
 - Copy: remove the Orca copies you made, then copy again from a fixed tag.
   Copying over the old ones leaves stale skills when a name was removed. Roll
   back the same way with the old tag. Keep the tag in your project notes. Do
