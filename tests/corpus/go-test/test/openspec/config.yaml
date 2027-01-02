@@ -1,0 +1,7 @@
+schema: spec-driven
+tdd:
+  framework: go-test
+  accept_method_pass: true
+scenarios:
+  - scenario: value-two
+    test: value/value_test.go

@@ -1,0 +1,7 @@
+{
+  "framework": "dotnet-test",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": ["dotnet", "--version"],
+  "baseReplay": { "expect": "pass" }
+}

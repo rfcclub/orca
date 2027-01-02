@@ -1,0 +1,7 @@
+schema: spec-driven
+tdd:
+  framework: cargo-test
+  accept_method_pass: true
+scenarios:
+  - scenario: value-two
+    test: tests/value.rs

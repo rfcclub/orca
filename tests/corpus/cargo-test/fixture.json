@@ -1,0 +1,7 @@
+{
+  "framework": "cargo-test",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": ["cargo", "--version"],
+  "baseReplay": { "expect": "pass" }
+}

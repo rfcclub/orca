@@ -1,0 +1,7 @@
+schema: spec-driven
+tdd:
+  framework: cmake-gtest
+  accept_method_pass: true
+scenarios:
+  - scenario: value-two
+    test: tests/value_test.cpp

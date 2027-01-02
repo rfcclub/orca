@@ -1,0 +1,6 @@
+schema: spec-driven
+tdd:
+  framework: godot-gut
+scenarios:
+  - scenario: value-two
+    test: test/test_value.gd

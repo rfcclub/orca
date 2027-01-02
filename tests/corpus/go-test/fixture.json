@@ -1,0 +1,7 @@
+{
+  "framework": "go-test",
+  "change": "value",
+  "requirement": "value-two",
+  "tool": ["go", "version"],
+  "baseReplay": { "expect": "pass" }
+}
