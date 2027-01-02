@@ -95,8 +95,17 @@ describe('Bun JUnit report reading (#155)', () => {
   it('reads the failure text Bun 1.4 writes inside <failure> the same as the empty element Bun 1.3 writes', async () => {
     const older = await evidence(junit(`<failure ${attrs} />`));
     const newer = await evidence(junit(`<failure ${attrs}>AssertionError: expect(received).toBe(expected)&#10;&#10;Expected: 2&#10;Received: 1&#10;&#10;</failure>`));
-    expect(newer.reasons.join()).not.toMatch(/Missing or invalid Bun report/);
+    expect(older.outcome, older.reasons.join()).toBe('red');
+    expect(newer.outcome, newer.reasons.join()).toBe('red');
     expect(newer).toEqual(older);
+  });
+
+  it('refuses malformed character data inside <failure>: a bare ampersand or a cut-off reference', async () => {
+    for (const bad of ['Expected 1 & 2', 'Expected &#10', 'Expected &bogus;']) {
+      const result = await evidence(junit(`<failure ${attrs}>${bad}</failure>`));
+      expect(result.outcome).toBe('inconclusive');
+      expect(result.reasons.join()).toMatch(/Missing or invalid Bun report: malformed JUnit character data/);
+    }
   });
 
   it('still refuses text outside <failure> or <error>, and CDATA inside it', async () => {

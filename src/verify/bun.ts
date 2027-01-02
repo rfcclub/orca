@@ -62,6 +62,7 @@ const decode = (text: string) => text.replace(/&(#\d+|#x[0-9a-f]+|amp|lt|gt|quot
 
 /** Elements whose character data Bun 1.4 fills with the failure text; Bun 1.3 left them empty. Nothing reads it. */
 const TEXT_ELEMENTS = new Set(['failure', 'error']);
+const WELL_FORMED_TEXT = /^(?:[^&<]|&(?:#\d+|#x[0-9a-fA-F]+|amp|lt|gt|quot|apos);)*$/;
 
 /**
  * A strict reader for the JUnit Bun writes: known elements, attributes, whitespace, and escaped character data
@@ -78,7 +79,9 @@ function parseJunit(xml: string): XmlNode {
     if (/^\s*$/.test(source.slice(at))) break;
     if (TEXT_ELEMENTS.has(stack[stack.length - 1].name) && source[at] !== '<') {
       text.lastIndex = at;
-      text.exec(source);
+      const run = text.exec(source)![0];
+      // Opaque to classification, but it must still be well-formed: every `&` starts a known or numeric reference.
+      if (!WELL_FORMED_TEXT.test(run)) throw new Error(`malformed JUnit character data at ${at}`);
       at = text.lastIndex;
       continue;
     }
